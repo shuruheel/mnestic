@@ -74,6 +74,16 @@ changes were superseded by #100 and #102.
   affected. The file is now removed on every exit path. Files left by earlier
   versions, or by a process that died mid-build, are not swept. `storage/rocks.rs`
 
+- **FTS `candidates` on a tt-only relation take the logical key.** Postings
+  identify a row of a TxTime relation by its key without the engine-assigned
+  `tt` column, but the `candidates` parser checked values against the stored
+  key, `tt` included. On a relation keyed `{uid, tt}` every bare UID was refused
+  with "FTS candidates for a composite-key relation must be lists", and no list
+  could ever match a posting. MindGraph's Space-scoped searches on TxTime
+  `node`/`node_search` failed this way in production (2026-11-24 to 11-29).
+  Candidates now match the logical key: a bare value for a one-column key, a
+  list for a composite one. `data/program.rs`
+
 ## 0.20.0 — 2026-11-22
 
 Complete transaction-time (`TxTime`) current-belief indexing (FTS, HNSW, LSH, and B-tree), bounded exact `:as_of` vector search, commit-section triggers, cached `:graph` projections, and history-preserving export/import/backup — plus planner keyed access & stored negation, native parallel `hybrid_search`, HNSW/FTS query speedups, `query.missing_index` & `storage.relation_id_collision` warnings, and GCC 15+ RocksDB builds. No storage version change; existing databases open without migration. `mnestic-rocks` moves to `0.1.14`.

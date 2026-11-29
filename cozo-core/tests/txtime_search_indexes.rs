@@ -494,3 +494,67 @@ fn lsh_list_extractor_uses_hash_identity_for_json_signed_zero() {
         );
     });
 }
+
+/// `candidates:` names rows by their search-index identity, which omits the
+/// engine-assigned `tt` column. Bare values must work for a tt-only relation
+/// with a one-column logical key (MindGraph's scoped FTS on a TxTime `node`
+/// failed with "FTS candidates for a composite-key relation must be lists").
+#[test]
+fn fts_candidates_use_the_logical_key_of_tt_only_relations() {
+    engines(|db| {
+        create_doc(db);
+        create_indexes(db);
+        run(
+            db,
+            "?[id,body,v] <- [['a','old needle',[1,0]],['b','needle',[0,1]],['c','needle',[1,1]]] :put doc{id=>body,v}",
+        );
+        // A correction stamps a new tt; the candidate must still match.
+        run(
+            db,
+            "?[id,body,v] <- [['a','new needle',[2,0]]] :put doc{id=>body,v}",
+        );
+        assert_eq!(
+            rows(
+                db,
+                "?[id,body] := ~doc:text{id,body | query:'needle',k:50,candidates:['a','c']} :order id",
+            ),
+            json!([["a", "new needle"], ["c", "needle"]])
+        );
+        assert_eq!(
+            rows(
+                db,
+                "?[id] := ~doc:text{id | query:'needle',k:50,candidates:['zzz']}",
+            ),
+            json!([])
+        );
+
+        // A composite logical key still takes one list per candidate.
+        run(db, ":create pair {a:String,b:Int,tt:TxTime => body:String}");
+        run(
+            db,
+            "::fts create pair:text {extractor:body,tokenizer:Simple,filters:[Lowercase]}",
+        );
+        run(
+            db,
+            "?[a,b,body] <- [['x',1,'needle'],['x',2,'needle'],['y',1,'needle']] :put pair{a,b=>body}",
+        );
+        assert_eq!(
+            rows(
+                db,
+                "?[a,b] := ~pair:text{a,b | query:'needle',k:50,candidates:[['x',2],['y',1]]} :order a,b",
+            ),
+            json!([["x", 2], ["y", 1]])
+        );
+        let err = db
+            .run_script(
+                "?[a] := ~pair:text{a | query:'needle',k:50,candidates:['x']}",
+                BTreeMap::new(),
+                ScriptMutability::Immutable,
+            )
+            .unwrap_err();
+        assert!(
+            format!("{err:?}").contains("composite-key relation must be lists"),
+            "{err:?}"
+        );
+    });
+}
