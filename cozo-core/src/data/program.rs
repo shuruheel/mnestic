@@ -1583,7 +1583,10 @@ impl SearchInput {
                     DataValue::List(values) => values,
                     value => bail!("`candidates` for FTS must be a list, got {value:?}"),
                 };
-                let key_columns = &base_handle.metadata.keys;
+                // Postings carry the search-index identity, which omits the
+                // engine-assigned TxTime column of a tt-only relation; match
+                // candidates against that logical key, not the stored key.
+                let key_columns = &base_handle.metadata.keys[..base_handle.index_key_len()];
                 let mut set = FxHashSet::default();
                 for value in values {
                     let raw_key = if key_columns.len() == 1 {

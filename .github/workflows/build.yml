@@ -130,9 +130,12 @@ jobs:
   rocksdb:
     name: build (storage-rocksdb, C++ bridge)
     runs-on: ubuntu-24.04
-    env:
-      MNESTIC_ROCKSDB_CACHE_DIR: ${{ runner.temp }}/mnestic-rocksdb-cache
     steps:
+      # The `runner` context is not available in a job-level `env:` block (a
+      # workflow-file error that failed every run in 0s), so set the cache dir
+      # from a step; later steps see it as `env.MNESTIC_ROCKSDB_CACHE_DIR`.
+      - name: Set RocksDB cache dir
+        run: echo "MNESTIC_ROCKSDB_CACHE_DIR=$RUNNER_TEMP/mnestic-rocksdb-cache" >> "$GITHUB_ENV"
       - uses: actions/checkout@v4
         with:
           submodules: recursive
