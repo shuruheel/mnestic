@@ -9,8 +9,12 @@
 # five PyPI projects must have a trusted publisher configured pointing at this
 # repo, workflow file `python-publish.yml`, environment `pypi`.
 #
-# Triggered by `py-v*` tags (and manually). Build-only on workflow_dispatch unless
-# `publish=true` is passed.
+# Triggered by `py-v*` tags (publishes `mnestic` only, while still building and
+# testing all adapters against the candidate wheel) and manually via
+# `workflow_dispatch`. Build-only on workflow_dispatch unless `publish=true`
+# (for `mnestic`) and/or `publish_adapters=true` (for the four pure-Python
+# adapters) are explicitly passed. Keeping adapters off `py-v*` prevents banked
+# adapter version bumps from shipping inadvertently on an engine tag.
 
 name: python-publish
 
@@ -20,7 +24,11 @@ on:
   workflow_dispatch:
     inputs:
       publish:
-        description: "Publish to PyPI (else build artifacts only)"
+        description: "Publish mnestic engine package to PyPI (else build artifacts only)"
+        type: boolean
+        default: false
+      publish_adapters:
+        description: "Publish pure-Python adapter packages to PyPI"
         type: boolean
         default: false
 
@@ -347,8 +355,10 @@ jobs:
 
   publish-langchain-mnestic:
     # The adapters wrap the mnestic wheel — don't ship them off a broken wheel set.
+    # Adapter publication is opt-in via workflow_dispatch (`publish_adapters=true`)
+    # so banked adapter bumps do not ship inadvertently on engine `py-v*` tags.
     needs: [build-adapters, test-wheels, test-integrations]
-    if: github.event_name == 'push' || inputs.publish
+    if: github.event_name == 'workflow_dispatch' && inputs.publish_adapters
     runs-on: ubuntu-latest
     environment: pypi
     permissions:
@@ -363,7 +373,7 @@ jobs:
 
   publish-llama-index-vector-stores-mnestic:
     needs: [build-adapters, test-wheels, test-integrations]
-    if: github.event_name == 'push' || inputs.publish
+    if: github.event_name == 'workflow_dispatch' && inputs.publish_adapters
     runs-on: ubuntu-latest
     environment: pypi
     permissions:
@@ -378,7 +388,7 @@ jobs:
 
   publish-langgraph-store-mnestic:
     needs: [build-adapters, test-wheels, test-integrations]
-    if: github.event_name == 'push' || inputs.publish
+    if: github.event_name == 'workflow_dispatch' && inputs.publish_adapters
     runs-on: ubuntu-latest
     environment: pypi
     permissions:
@@ -393,7 +403,7 @@ jobs:
 
   publish-mnestic-mcp:
     needs: [build-adapters, test-wheels, test-integrations]
-    if: github.event_name == 'push' || inputs.publish
+    if: github.event_name == 'workflow_dispatch' && inputs.publish_adapters
     runs-on: ubuntu-latest
     environment: pypi
     permissions:
