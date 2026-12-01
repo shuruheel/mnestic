@@ -46,7 +46,10 @@ impl TxBuilder {
     #[inline]
     pub fn start(mut self) -> Tx {
         self.inner.pin_mut().start();
-        Tx { inner: self.inner }
+        Tx {
+            inner: self.inner,
+            mg_lock: std::sync::Mutex::new(()),
+        }
     }
     #[inline]
     pub fn set_snapshot(mut self, val: bool) -> Self {
@@ -86,6 +89,9 @@ impl TxBuilder {
 
 pub struct Tx {
     pub(crate) inner: UniquePtr<TxBridge>,
+    /// Serialises `multi_get`: the bridge keeps per-call scratch (pinned
+    /// values) inside the C++ object, so batch calls must not interleave.
+    mg_lock: std::sync::Mutex<()>,
 }
 
 impl Tx {
@@ -136,6 +142,40 @@ impl Tx {
             StatusCode::kNotFound => Ok(false),
             _ => Err(status),
         }
+    }
+    /// One non-locking batched read of `keys` through this transaction
+    /// (mnestic fork): its own uncommitted writes first, then the database,
+    /// exactly as a loop of `get(key, false)` would see them, with one RocksDB
+    /// `MultiGet` for the keys the write batch does not settle. Returns one
+    /// `Option<Vec<u8>>` per key, in order. A locking read has no batched
+    /// form; use `get(key, true)` per key.
+    pub fn multi_get(&self, keys: &[&[u8]]) -> Result<Vec<Option<Vec<u8>>>, RocksDbStatus> {
+        if keys.is_empty() {
+            return Ok(vec![]);
+        }
+        let mut concat = Vec::with_capacity(keys.iter().map(|k| k.len()).sum());
+        let mut lens = Vec::with_capacity(keys.len());
+        for k in keys {
+            concat.extend_from_slice(k);
+            lens.push(k.len() as u64);
+        }
+        let _guard = self.mg_lock.lock().unwrap_or_else(|e| e.into_inner());
+        let mut status = RocksDbStatus::default();
+        self.inner.multi_get(&concat, &lens, &mut status);
+        if !status.is_ok() {
+            return Err(status);
+        }
+        let mut out = Vec::with_capacity(keys.len());
+        for i in 0..keys.len() {
+            let mut val_status = RocksDbStatus::default();
+            let val = self.inner.multi_get_val(i as u64, &mut val_status);
+            match val_status.code {
+                StatusCode::kOk => out.push(Some(val.to_vec())),
+                StatusCode::kNotFound => out.push(None),
+                _ => return Err(val_status),
+            }
+        }
+        Ok(out)
     }
     #[inline]
     pub fn commit(&mut self) -> Result<(), RocksDbStatus> {

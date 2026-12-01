@@ -21,6 +21,12 @@ struct TxBridge {
     unique_ptr<OptimisticTransactionOptions> o_tx_opts;
     unique_ptr<TransactionOptions> p_tx_opts;
     ColumnFamilyHandle * cf_handle;
+    // multi_get scratch (mnestic fork): results stay pinned here between
+    // `multi_get` and the per-index `multi_get_val` reads, so values cross the
+    // FFI zero-copy, as in SnapshotReadBridge. The Rust wrapper serialises
+    // multi_get calls on one transaction.
+    mutable std::vector<PinnableSlice> mg_vals;
+    mutable std::vector<Status> mg_statuses;
 
     explicit TxBridge(TransactionDB *tdb_, ColumnFamilyHandle * cf_handle_) :
             odb(nullptr),
@@ -103,6 +109,38 @@ struct TxBridge {
             auto s = tx->Get(*r_opts, key_, &ret);
             write_status(s, status);
         }
+    }
+
+    // Batched non-locking read through the transaction (mnestic fork).
+    // Transaction::MultiGet reads the transaction's own write batch and then
+    // the DB (WriteBatchWithIndex::MultiGetFromBatchAndDB), with the same
+    // ReadOptions and column family as a non-locking `get`, so it returns what
+    // a loop of `get(key, false)` returns, with one batched DB lookup for the
+    // keys the batch does not settle. There is deliberately no locking
+    // variant: RocksDB's MultiGetForUpdate is itself a loop of locking gets.
+    // Keys arrive concatenated (`keys_concat`) with per-key lengths
+    // (`key_lens`); values are read back per index via `multi_get_val`.
+    inline void multi_get(RustBytes keys_concat, rust::Slice<const ::std::uint64_t> key_lens,
+                          RocksDbStatus &status) const {
+        const size_t n = key_lens.size();
+        std::vector<Slice> keys;
+        keys.reserve(n);
+        const char *base = reinterpret_cast<const char *>(keys_concat.data());
+        size_t off = 0;
+        for (size_t i = 0; i < n; ++i) {
+            keys.emplace_back(base + off, key_lens[i]);
+            off += key_lens[i];
+        }
+        mg_vals = std::vector<PinnableSlice>(n);
+        mg_statuses = std::vector<Status>(n);
+        tx->MultiGet(*r_opts, get_db()->DefaultColumnFamily(), n, keys.data(), mg_vals.data(),
+                     mg_statuses.data());
+        write_status(Status::OK(), status);
+    }
+
+    inline RustBytes multi_get_val(::std::uint64_t i, RocksDbStatus &status) const {
+        write_status(mg_statuses[i], status);
+        return convert_pinnable_slice_back(mg_vals[i]);
     }
 
     inline void put(RustBytes key, RustBytes val, RocksDbStatus &status) const {
