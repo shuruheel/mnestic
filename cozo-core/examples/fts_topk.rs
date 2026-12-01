@@ -46,6 +46,11 @@ const CLUSTERS: usize = 256;
 const TOPIC: usize = 200;
 const FILLERS: usize = 20;
 const K: i64 = 100;
+
+/// `FTS_TOPK_K=<n>` overrides K (mindgraph-rs asks for k = max(limit, 1000)).
+fn k() -> i64 {
+    std::env::var("FTS_TOPK_K").ok().and_then(|v| v.parse().ok()).unwrap_or(K)
+}
 const STOPWORDS: usize = 24;
 
 /// Share of documents carrying stop word `i` (geometric: 75% down to ~4%).
@@ -172,7 +177,7 @@ fn main() {
     let run = |q: &str| {
         let mut p = BTreeMap::new();
         p.insert("q".to_string(), DataValue::from(q));
-        p.insert("k".to_string(), DataValue::from(K));
+        p.insert("k".to_string(), DataValue::from(k()));
         db.run_script(script, p, ScriptMutability::Immutable).unwrap()
     };
     if let Ok(secs) = std::env::var("FTS_TOPK_MIXED") {
@@ -377,7 +382,7 @@ fn mixed(db: &DbInstance, queries: &[String], secs: u64, docs: usize) {
     while start.elapsed().as_secs() < secs {
         let mut p = BTreeMap::new();
         p.insert("q".to_string(), DataValue::from(queries[qi % queries.len()].as_str()));
-        p.insert("k".to_string(), DataValue::from(K));
+        p.insert("k".to_string(), DataValue::from(k()));
         let t = Instant::now();
         db.run_script(script, p, ScriptMutability::Immutable).unwrap();
         qlat.push(t.elapsed().as_secs_f64() * 1e3);
