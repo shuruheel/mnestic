@@ -71,8 +71,13 @@ provenance and licensing.
     path's old scalar loop widened each `f32` to `f64`; the kernel alone is
     about 40% faster. `f32` vectors are now summed in `f32`, as the bulk
     builder always did, so returned distances can differ in their last bits;
-    a vector's distance to itself stays exactly 0, and a vector whose sums
-    overflow is maximally distant (2.0) instead of NaN.
+    a vector's distance to itself stays exactly 0. When a kernel sum is not
+    finite, the distance is recomputed from `f64`-widened sums, as before: a
+    finite vector whose `f32` sums overflow keeps a finite distance, and a
+    vector holding an infinity keeps its non-finite one, which callers use to
+    refuse it. (A follow-up had clamped every non-finite distance to 2.0, so
+    such a vector was silently ranked last instead; MindGraph's
+    `semantic_neighbors_within_returns_non_finite_distances` caught it.)
   - Inside a write transaction a non-locking `multi_get` is one RocksDB
     `Transaction::MultiGet` (own write batch first, then the database) instead
     of a loop of single gets: 9–20% less per batch. Locking reads keep the
