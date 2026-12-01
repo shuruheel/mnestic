@@ -69,6 +69,7 @@ impl HnswIndexManifest {
     }
 }
 
+pub(crate) mod kernels;
 mod repair;
 pub(crate) use repair::PrecomputedLayerRemoval;
 
@@ -223,17 +224,19 @@ impl<'r, 's> VectorCache<'r, 's> {
         }
         self.cache.insert(k, v)
     }
+    /// Squared norm for cosine distance (0 for other distances), with the
+    /// same kernel as the dot products it is divided against.
     #[inline]
     pub(super) fn vec_norm_sq(&self, v: &Vector) -> f64 {
         match self.distance {
             HnswDistance::Cosine => match v {
                 Vector::F32(a) => a
                     .as_slice()
-                    .map(|s| s.iter().map(|&x| (x as f64) * (x as f64)).sum())
+                    .map(|s| kernels::dot_f32(s, s) as f64)
                     .unwrap_or_else(|| a.dot(a) as f64),
                 Vector::F64(a) => a
                     .as_slice()
-                    .map(|s| s.iter().map(|&x| x * x).sum())
+                    .map(|s| kernels::dot_f64(s, s))
                     .unwrap_or_else(|| a.dot(a)),
             },
             _ => 0.0,
@@ -251,117 +254,67 @@ impl<'r, 's> VectorCache<'r, 's> {
         v2: &Vector,
         v2_norm_sq: f64,
     ) -> f64 {
-        if self.distance == HnswDistance::Cosine {
-            count(Counter::HnswDist, 1);
+        if self.distance != HnswDistance::Cosine {
+            return self.dist_with_norm(v1, v1_norm_sq, v2);
         }
-        match self.distance {
-            HnswDistance::Cosine => match (v1, v2) {
-                (Vector::F32(a), Vector::F32(b)) => {
-                    if let (Some(sa), Some(sb)) = (a.as_slice(), b.as_slice()) {
-                        if sa.len() == sb.len() {
-                            let mut dot = 0.0f64;
-                            for (&x, &y) in sa.iter().zip(sb.iter()) {
-                                dot += (x as f64) * (y as f64);
-                            }
-                            return cosine_distance(v1_norm_sq, v2_norm_sq, dot);
-                        }
-                    }
-                    cosine_distance(v1_norm_sq, v2_norm_sq, a.dot(b) as f64)
-                }
-                (Vector::F64(a), Vector::F64(b)) => {
-                    if let (Some(sa), Some(sb)) = (a.as_slice(), b.as_slice()) {
-                        if sa.len() == sb.len() {
-                            let mut dot = 0.0f64;
-                            for (&x, &y) in sa.iter().zip(sb.iter()) {
-                                dot += x * y;
-                            }
-                            return cosine_distance(v1_norm_sq, v2_norm_sq, dot);
-                        }
-                    }
-                    cosine_distance(v1_norm_sq, v2_norm_sq, a.dot(b))
-                }
-                _ => panic!(
-                    "Cannot compute cosine distance between {:?} and {:?}",
-                    v1, v2
-                ),
+        count(Counter::HnswDist, 1);
+        let dot = match (v1, v2) {
+            (Vector::F32(a), Vector::F32(b)) => match (a.as_slice(), b.as_slice()) {
+                (Some(sa), Some(sb)) if sa.len() == sb.len() => kernels::dot_f32(sa, sb) as f64,
+                _ => a.dot(b) as f64,
             },
-            _ => self.dist_with_norm(v1, v1_norm_sq, v2),
-        }
+            (Vector::F64(a), Vector::F64(b)) => match (a.as_slice(), b.as_slice()) {
+                (Some(sa), Some(sb)) if sa.len() == sb.len() => kernels::dot_f64(sa, sb),
+                _ => a.dot(b),
+            },
+            _ => panic!(
+                "Cannot compute cosine distance between {:?} and {:?}",
+                v1, v2
+            ),
+        };
+        cosine_distance(v1_norm_sq, v2_norm_sq, dot)
     }
+    /// Distance from `v1`, whose squared norm the caller has computed with
+    /// [`Self::vec_norm_sq`], to `v2`. Cosine computes `v2`'s norm in the same
+    /// pass as the dot product.
     #[inline]
     fn dist_with_norm(&self, v1: &Vector, v1_norm_sq: f64, v2: &Vector) -> f64 {
         count(Counter::HnswDist, 1);
         match self.distance {
             HnswDistance::L2 => match (v1, v2) {
-                (Vector::F32(a), Vector::F32(b)) => {
-                    if let (Some(sa), Some(sb)) = (a.as_slice(), b.as_slice()) {
-                        if sa.len() == sb.len() {
-                            return sa
-                                .iter()
-                                .zip(sb.iter())
-                                .map(|(&x, &y)| {
-                                    let d = x - y;
-                                    d * d
-                                })
-                                .sum::<f32>() as f64;
-                        }
+                (Vector::F32(a), Vector::F32(b)) => match (a.as_slice(), b.as_slice()) {
+                    (Some(sa), Some(sb)) if sa.len() == sb.len() => {
+                        kernels::l2_sq_f32(sa, sb) as f64
                     }
-                    let diff = a - b;
-                    diff.dot(&diff) as f64
-                }
-                (Vector::F64(a), Vector::F64(b)) => {
-                    if let (Some(sa), Some(sb)) = (a.as_slice(), b.as_slice()) {
-                        if sa.len() == sb.len() {
-                            return sa
-                                .iter()
-                                .zip(sb.iter())
-                                .map(|(&x, &y)| {
-                                    let d = x - y;
-                                    d * d
-                                })
-                                .sum();
-                        }
+                    _ => {
+                        let diff = a - b;
+                        diff.dot(&diff) as f64
                     }
-                    let diff = a - b;
-                    diff.dot(&diff)
-                }
+                },
+                (Vector::F64(a), Vector::F64(b)) => match (a.as_slice(), b.as_slice()) {
+                    (Some(sa), Some(sb)) if sa.len() == sb.len() => kernels::l2_sq_f64(sa, sb),
+                    _ => {
+                        let diff = a - b;
+                        diff.dot(&diff)
+                    }
+                },
                 _ => panic!("Cannot compute L2 distance between {:?} and {:?}", v1, v2),
             },
             HnswDistance::Cosine => match (v1, v2) {
-                (Vector::F32(a), Vector::F32(b)) => {
-                    if let (Some(sa), Some(sb)) = (a.as_slice(), b.as_slice()) {
-                        if sa.len() == sb.len() {
-                            let mut dot = 0.0f64;
-                            let mut b_norm = 0.0f64;
-                            for (&x, &y) in sa.iter().zip(sb.iter()) {
-                                let xf = x as f64;
-                                let yf = y as f64;
-                                dot += xf * yf;
-                                b_norm += yf * yf;
-                            }
-                            return cosine_distance(v1_norm_sq, b_norm, dot);
-                        }
+                (Vector::F32(a), Vector::F32(b)) => match (a.as_slice(), b.as_slice()) {
+                    (Some(sa), Some(sb)) if sa.len() == sb.len() => {
+                        let (dot, b_norm) = kernels::dot_and_norm_f32(sa, sb);
+                        cosine_distance(v1_norm_sq, b_norm as f64, dot as f64)
                     }
-                    let b_norm = b.dot(b) as f64;
-                    let dot = a.dot(b) as f64;
-                    cosine_distance(v1_norm_sq, b_norm, dot)
-                }
-                (Vector::F64(a), Vector::F64(b)) => {
-                    if let (Some(sa), Some(sb)) = (a.as_slice(), b.as_slice()) {
-                        if sa.len() == sb.len() {
-                            let mut dot = 0.0f64;
-                            let mut b_norm = 0.0f64;
-                            for (&x, &y) in sa.iter().zip(sb.iter()) {
-                                dot += x * y;
-                                b_norm += y * y;
-                            }
-                            return cosine_distance(v1_norm_sq, b_norm, dot);
-                        }
+                    _ => cosine_distance(v1_norm_sq, b.dot(b) as f64, a.dot(b) as f64),
+                },
+                (Vector::F64(a), Vector::F64(b)) => match (a.as_slice(), b.as_slice()) {
+                    (Some(sa), Some(sb)) if sa.len() == sb.len() => {
+                        let (dot, b_norm) = kernels::dot_and_norm_f64(sa, sb);
+                        cosine_distance(v1_norm_sq, b_norm, dot)
                     }
-                    let b_norm = b.dot(b);
-                    let dot = a.dot(b);
-                    cosine_distance(v1_norm_sq, b_norm, dot)
-                }
+                    _ => cosine_distance(v1_norm_sq, b.dot(b), a.dot(b)),
+                },
                 _ => panic!(
                     "Cannot compute cosine distance between {:?} and {:?}",
                     v1, v2
@@ -369,26 +322,16 @@ impl<'r, 's> VectorCache<'r, 's> {
             },
             HnswDistance::InnerProduct => match (v1, v2) {
                 (Vector::F32(a), Vector::F32(b)) => {
-                    let dot = if let (Some(sa), Some(sb)) = (a.as_slice(), b.as_slice()) {
-                        if sa.len() == sb.len() {
-                            sa.iter().zip(sb.iter()).map(|(&x, &y)| x * y).sum::<f32>()
-                        } else {
-                            a.dot(b)
-                        }
-                    } else {
-                        a.dot(b)
+                    let dot = match (a.as_slice(), b.as_slice()) {
+                        (Some(sa), Some(sb)) if sa.len() == sb.len() => kernels::dot_f32(sa, sb),
+                        _ => a.dot(b),
                     };
                     1. - dot as f64
                 }
                 (Vector::F64(a), Vector::F64(b)) => {
-                    let dot = if let (Some(sa), Some(sb)) = (a.as_slice(), b.as_slice()) {
-                        if sa.len() == sb.len() {
-                            sa.iter().zip(sb.iter()).map(|(&x, &y)| x * y).sum::<f64>()
-                        } else {
-                            a.dot(b)
-                        }
-                    } else {
-                        a.dot(b)
+                    let dot = match (a.as_slice(), b.as_slice()) {
+                        (Some(sa), Some(sb)) if sa.len() == sb.len() => kernels::dot_f64(sa, sb),
+                        _ => a.dot(b),
                     };
                     1. - dot
                 }
@@ -1689,19 +1632,7 @@ impl SessionTx<'_> {
         vec_cache: &mut VectorCache<'_, '_>,
     ) -> Result<()> {
         let _search = timer(Counter::HnswSearch, Counter::HnswSearchNs);
-        let q_norm_sq = match vec_cache.distance {
-            HnswDistance::Cosine => match q {
-                Vector::F32(a) => a
-                    .as_slice()
-                    .map(|s| s.iter().map(|&x| (x as f64) * (x as f64)).sum())
-                    .unwrap_or_else(|| a.dot(a) as f64),
-                Vector::F64(a) => a
-                    .as_slice()
-                    .map(|s| s.iter().map(|&x| x * x).sum())
-                    .unwrap_or_else(|| a.dot(a)),
-            },
-            _ => 0.0,
-        };
+        let q_norm_sq = vec_cache.vec_norm_sq(q);
         let mut visited: FxHashSet<CompoundKey> = FxHashSet::default();
         // min queue
         let mut candidates: PriorityQueue<CompoundKey, Reverse<OrderedFloat<f64>>> =
