@@ -240,6 +240,7 @@ pub(crate) mod ffi {
             status: &mut RocksDbStatus,
         );
         fn multi_get_val<'a>(self: &'a TxBridge, i: u64, status: &mut RocksDbStatus) -> &'a [u8];
+        fn multi_get_clear(self: &TxBridge);
         fn put(self: &TxBridge, key: &[u8], val: &[u8], status: &mut RocksDbStatus);
         fn del(self: &TxBridge, key: &[u8], status: &mut RocksDbStatus);
         fn commit(self: Pin<&mut TxBridge>, status: &mut RocksDbStatus);

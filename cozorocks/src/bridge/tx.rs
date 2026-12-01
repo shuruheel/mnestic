@@ -166,16 +166,24 @@ impl Tx {
             return Err(status);
         }
         let mut out = Vec::with_capacity(keys.len());
+        let mut failed = None;
         for i in 0..keys.len() {
             let mut val_status = RocksDbStatus::default();
             let val = self.inner.multi_get_val(i as u64, &mut val_status);
             match val_status.code {
                 StatusCode::kOk => out.push(Some(val.to_vec())),
                 StatusCode::kNotFound => out.push(None),
-                _ => return Err(val_status),
+                _ => {
+                    failed = Some(val_status);
+                    break;
+                }
             }
         }
-        Ok(out)
+        self.inner.multi_get_clear();
+        match failed {
+            Some(status) => Err(status),
+            None => Ok(out),
+        }
     }
     #[inline]
     pub fn commit(&mut self) -> Result<(), RocksDbStatus> {

@@ -19,7 +19,8 @@
 //! exactly zero and every kernel is symmetric in its arguments.
 
 /// Eight-accumulator unrolled reduction of `f(a[i], b[i])` over two slices of
-/// equal length.
+/// equal length. Iterating fixed eight-element chunks leaves no bounds checks
+/// in the loop body, so the eight lanes vectorise.
 macro_rules! unrolled {
     ($a:expr, $b:expr, $t:ty, $f:expr) => {{
         let a = $a;
@@ -28,19 +29,22 @@ macro_rules! unrolled {
         let n = a.len().min(b.len());
         let (a, b) = (&a[..n], &b[..n]);
         let mut acc: [$t; 8] = [0.0; 8];
-        let chunks = n / 8;
-        for c in 0..chunks {
-            let i = c * 8;
+        let ca = a.chunks_exact(8);
+        let cb = b.chunks_exact(8);
+        let (ta, tb) = (ca.remainder(), cb.remainder());
+        for (x, y) in ca.zip(cb) {
+            let x: &[$t; 8] = x.try_into().unwrap();
+            let y: &[$t; 8] = y.try_into().unwrap();
             for j in 0..8 {
-                acc[j] += $f(a[i + j], b[i + j]);
+                acc[j] += $f(x[j], y[j]);
             }
         }
         let mut sum: $t = 0.0;
         for v in &acc {
             sum += *v;
         }
-        for i in chunks * 8..n {
-            sum += $f(a[i], b[i]);
+        for (x, y) in ta.iter().zip(tb) {
+            sum += $f(*x, *y);
         }
         sum
     }};
@@ -68,7 +72,7 @@ pub(crate) fn l2_sq_f64(a: &[f64], b: &[f64]) -> f64 {
 
 /// `(dot(a, b), dot(b, b))` in one pass. Each result is bit-identical to the
 /// corresponding single kernel: the two sums use separate accumulators of the
-/// same shape.
+/// same shape and the same reduction order.
 macro_rules! dot_and_norm {
     ($name:ident, $t:ty) => {
         #[inline]
@@ -78,12 +82,15 @@ macro_rules! dot_and_norm {
             let (a, b) = (&a[..n], &b[..n]);
             let mut dot: [$t; 8] = [0.0; 8];
             let mut norm: [$t; 8] = [0.0; 8];
-            let chunks = n / 8;
-            for c in 0..chunks {
-                let i = c * 8;
+            let ca = a.chunks_exact(8);
+            let cb = b.chunks_exact(8);
+            let (ta, tb) = (ca.remainder(), cb.remainder());
+            for (x, y) in ca.zip(cb) {
+                let x: &[$t; 8] = x.try_into().unwrap();
+                let y: &[$t; 8] = y.try_into().unwrap();
                 for j in 0..8 {
-                    dot[j] += a[i + j] * b[i + j];
-                    norm[j] += b[i + j] * b[i + j];
+                    dot[j] += x[j] * y[j];
+                    norm[j] += y[j] * y[j];
                 }
             }
             let (mut d, mut m): ($t, $t) = (0.0, 0.0);
@@ -91,9 +98,9 @@ macro_rules! dot_and_norm {
                 d += dot[j];
                 m += norm[j];
             }
-            for i in chunks * 8..n {
-                d += a[i] * b[i];
-                m += b[i] * b[i];
+            for (x, y) in ta.iter().zip(tb) {
+                d += x * y;
+                m += y * y;
             }
             (d, m)
         }

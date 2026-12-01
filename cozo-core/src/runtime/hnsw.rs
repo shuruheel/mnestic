@@ -77,11 +77,16 @@ pub(crate) type CompoundKey = (Tuple, usize, i32);
 
 #[inline]
 pub(crate) fn cosine_distance(a_norm_sq: f64, b_norm_sq: f64, dot: f64) -> f64 {
+    // A zero/invalid embedding must be maximally distant, finite, and JSON-safe.
+    // `f32` sums (shared kernels) overflow to infinity for components near 1e17
+    // and beyond; such a vector is invalid too, not 1.0 or NaN from anything.
+    if !(a_norm_sq.is_finite() && b_norm_sq.is_finite() && dot.is_finite()) {
+        return 2.0;
+    }
     let denominator = (a_norm_sq * b_norm_sq).sqrt();
     if denominator > 0.0 {
         1.0 - dot / denominator
     } else {
-        // A zero/invalid embedding must be maximally distant, finite, and JSON-safe.
         2.0
     }
 }
@@ -98,7 +103,15 @@ pub(crate) fn distance_is_farther(candidate: f64, current_furthest: f64) -> bool
 
 #[cfg(test)]
 mod distance_order_tests {
-    use super::{distance_is_closer, distance_is_farther};
+    use super::{cosine_distance, distance_is_closer, distance_is_farther};
+
+    #[test]
+    fn cosine_distance_stays_finite_when_f32_sums_overflow() {
+        assert_eq!(cosine_distance(f64::INFINITY, f64::INFINITY, f64::INFINITY), 2.0);
+        assert_eq!(cosine_distance(f64::INFINITY, 1.0, 1.0), 2.0);
+        assert_eq!(cosine_distance(0.0, 1.0, 0.0), 2.0);
+        assert_eq!(cosine_distance(4.0, 4.0, 4.0), 0.0);
+    }
 
     #[test]
     fn heap_comparisons_use_one_total_order_for_nan() {
@@ -2988,7 +3001,6 @@ pub(super) fn hnsw_edge_dist_and_deleted_fast(vvec: &[u8]) -> Option<(f64, bool)
     Some((dist, is_deleted))
 }
 
-#[inline]
 /// The destination `(key, field, sub-vector)` of an edge row, decoded from the
 /// part of its key after the scanned source prefix `[level, src..., field,
 /// sub]` (write-path plan, D3: the source half is never decoded). `key_len` is
@@ -3019,6 +3031,7 @@ pub(super) fn decode_edge_destination(suffix: &[u8], key_len: usize) -> Result<C
     Ok((vals, idx, sub))
 }
 
+#[inline]
 pub(super) fn hnsw_edge_is_deleted_fast(vvec: &[u8]) -> Option<bool> {
     hnsw_edge_dist_and_deleted_fast(vvec).map(|(_, del)| del)
 }

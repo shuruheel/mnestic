@@ -143,6 +143,14 @@ struct TxBridge {
         return convert_pinnable_slice_back(mg_vals[i]);
     }
 
+    // Releases the last batch's values and pinned block-cache handles once the
+    // caller has copied them, instead of holding them until the next batch or
+    // the end of the transaction.
+    inline void multi_get_clear() const {
+        mg_vals.clear();
+        mg_statuses.clear();
+    }
+
     inline void put(RustBytes key, RustBytes val, RocksDbStatus &status) const {
         write_status(tx->Put(convert_slice(key), convert_slice(val)), status);
     }
