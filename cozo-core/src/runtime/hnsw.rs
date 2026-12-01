@@ -6,6 +6,7 @@
  * You can obtain one at https://mozilla.org/MPL/2.0/.
  */
 
+use crate::counters::{add as count, timer, Counter};
 use crate::data::expr::{eval_bytecode_pred, Bytecode};
 use crate::data::program::HnswSearch;
 use crate::data::relation::VecElementType;
@@ -250,6 +251,9 @@ impl<'r, 's> VectorCache<'r, 's> {
         v2: &Vector,
         v2_norm_sq: f64,
     ) -> f64 {
+        if self.distance == HnswDistance::Cosine {
+            count(Counter::HnswDist, 1);
+        }
         match self.distance {
             HnswDistance::Cosine => match (v1, v2) {
                 (Vector::F32(a), Vector::F32(b)) => {
@@ -286,6 +290,7 @@ impl<'r, 's> VectorCache<'r, 's> {
     }
     #[inline]
     fn dist_with_norm(&self, v1: &Vector, v1_norm_sq: f64, v2: &Vector) -> f64 {
+        count(Counter::HnswDist, 1);
         match self.distance {
             HnswDistance::L2 => match (v1, v2) {
                 (Vector::F32(a), Vector::F32(b)) => {
@@ -415,6 +420,8 @@ impl<'r, 's> VectorCache<'r, 's> {
         tx: &SessionTx<'_>,
     ) -> Result<()> {
         if !self.cache.contains_key(key) {
+            let _fetch = timer(Counter::HnswVecFetch, Counter::HnswVecFetchNs);
+            count(Counter::HnswVecFetchKeys, 1);
             let found = if let Some((ref shared, token)) = self.shadow {
                 let encoded = crate::data::tuple::TupleT::encode_as_key(&key.0, handle.id);
                 match crate::runtime::txtime_index::lookup_shadow_pending(shared, token, &encoded)?
@@ -487,6 +494,8 @@ impl<'r, 's> VectorCache<'r, 's> {
             }
             return Ok(());
         }
+        let _fetch = timer(Counter::HnswVecFetch, Counter::HnswVecFetchNs);
+        count(Counter::HnswVecFetchKeys, missing.len() as u64);
         let key_slices: Vec<&[DataValue]> = missing.iter().map(|k| k.0.as_slice()).collect();
         let tuples = match self.base_tx {
             Some(base_tx) => handle.get_current_batch(base_tx, &key_slices)?,
@@ -522,6 +531,17 @@ impl<'r, 's> VectorCache<'r, 's> {
             _ => bail!("Cannot interpret {} as vector", field),
         }
         Ok(())
+    }
+}
+
+#[cfg(feature = "test-hooks")]
+impl VectorCache<'_, '_> {
+    /// Benchmark access to the kernel (`measurement::hnsw_distance_kernel_ns`).
+    pub(crate) fn bench_norm_sq(&self, v: &Vector) -> f64 {
+        self.vec_norm_sq(v)
+    }
+    pub(crate) fn bench_dist_with_norm(&self, v1: &Vector, v1_norm_sq: f64, v2: &Vector) -> f64 {
+        self.dist_with_norm(v1, v1_norm_sq, v2)
     }
 }
 
@@ -987,9 +1007,14 @@ impl SessionTx<'_> {
             canary_tuple.push(DataValue::from(idx as i64));
             canary_tuple.push(DataValue::from(subidx as i64));
         }
-        if let Some(v) = idx_table.get(self, &canary_tuple)? {
+        let existing_self_row = {
+            let _t = timer(Counter::HnswHashCheck, Counter::HnswHashCheckNs);
+            idx_table.get(self, &canary_tuple)?
+        };
+        if let Some(v) = existing_self_row {
             if let DataValue::Bytes(b) = &v[tuple_key.len() * 2 + 6] {
                 if b == hash.as_ref() {
+                    count(Counter::HnswHashSkip, 1);
                     return Ok(());
                 }
             }
@@ -1007,14 +1032,18 @@ impl SessionTx<'_> {
             )?;
         }
 
-        let ep_res = idx_table
-            .scan_bounded_prefix(
-                self,
-                &[],
-                &[DataValue::from(i64::MIN)],
-                &[DataValue::from(0)],
-            )
-            .next();
+        count(Counter::HnswInsert, 1);
+        let ep_res = {
+            let _t = timer(Counter::HnswEntryPoint, Counter::HnswEntryPointNs);
+            idx_table
+                .scan_bounded_prefix(
+                    self,
+                    &[],
+                    &[DataValue::from(i64::MIN)],
+                    &[DataValue::from(0)],
+                )
+                .next()
+        };
         if let Some(ep) = ep_res {
             let ep = ep?;
             // bottom level since we are going up
@@ -1129,6 +1158,7 @@ impl SessionTx<'_> {
                         vec_cache,
                     )?
                 };
+                let _connect = timer(Counter::HnswConnect, Counter::HnswConnectNs);
                 // add self-link
                 self_tuple_key[0] = DataValue::from(current_level);
                 self_tuple_val[0] = DataValue::from(neighbours.len() as f64);
@@ -1297,6 +1327,7 @@ impl SessionTx<'_> {
         pre_shrink: Option<&PrecomputedShrink>,
         skip_rescan: bool,
     ) -> Result<(usize, bool)> {
+        let _shrink = timer(Counter::HnswShrink, Counter::HnswShrinkNs);
         // Uncontended fast path: when zero concurrent commits touched this
         // relation since `pre_seq` and `target_key` was not touched by removal,
         // its active neighbour set is guaranteed identical to
@@ -1363,6 +1394,7 @@ impl SessionTx<'_> {
                                     )?;
                                     self.idx_put(idx_table, &old_key_bytes, &old_val_bytes)?;
                                 }
+                                count(Counter::HnswShrinkFast, 1);
                                 return Ok((m, true));
                             }
                         }
@@ -1421,6 +1453,7 @@ impl SessionTx<'_> {
             None
         };
         let new_candidates = if let Some(fast) = fast_new_candidates {
+            count(Counter::HnswShrinkFast, 1);
             fast
         } else {
             let heuristic = if let Some(pre) = matched_pre {
@@ -1443,15 +1476,19 @@ impl SessionTx<'_> {
                     vec_cache,
                 )?
             };
-            match self.hnsw_preserve_pruned_paths(
-                target_key,
-                level,
-                idx_table,
-                &candidates,
-                &heuristic,
-                m,
-                Some(inserted),
-            ) {
+            let preserved = {
+                let _t = timer(Counter::HnswPathProof, Counter::HnswPathProofNs);
+                self.hnsw_preserve_pruned_paths(
+                    target_key,
+                    level,
+                    idx_table,
+                    &candidates,
+                    &heuristic,
+                    m,
+                    Some(inserted),
+                )
+            };
+            match preserved {
                 Ok(preserved) => preserved,
                 // Path-preserving pruning is read-only and fails before any write,
                 // so falling back to the heuristic selection (the pre-0.19 shrink)
@@ -1567,6 +1604,7 @@ impl SessionTx<'_> {
         orig_table: &RelationHandle,
         vec_cache: &mut VectorCache<'_, '_>,
     ) -> Result<PriorityQueue<CompoundKey, Reverse<OrderedFloat<f64>>>> {
+        let _select = timer(Counter::HnswSelect, Counter::HnswSelectNs);
         let mut candidates = PriorityQueue::new();
         // Simple non-heuristic selection
         // let mut temp = found.clone();
@@ -1650,6 +1688,7 @@ impl SessionTx<'_> {
         found_nn: &mut PriorityQueue<CompoundKey, OrderedFloat<f64>>,
         vec_cache: &mut VectorCache<'_, '_>,
     ) -> Result<()> {
+        let _search = timer(Counter::HnswSearch, Counter::HnswSearchNs);
         let q_norm_sq = match vec_cache.distance {
             HnswDistance::Cosine => match q {
                 Vector::F32(a) => a
@@ -1728,6 +1767,7 @@ impl SessionTx<'_> {
         start_tuple.push(DataValue::from(cand_key.1 as i64));
         start_tuple.push(DataValue::from(cand_key.2 as i64));
 
+        count(Counter::HnswAdjScan, 1);
         let mut out = Vec::new();
         for res in idx_handle.scan_prefix_raw(self, &start_tuple) {
             let (kvec, vvec) = res?;
@@ -1748,9 +1788,13 @@ impl SessionTx<'_> {
                 }
             };
             if is_deleted {
+                count(Counter::HnswAdjIgnored, 1);
                 continue;
             }
-            let tuple = crate::data::tuple::decode_tuple_from_key(&kvec, key_arity);
+            let tuple = {
+                let _t = timer(Counter::HnswAdjRows, Counter::HnswAdjDecodeNs);
+                crate::data::tuple::decode_tuple_from_key(&kvec, key_arity)
+            };
             if tuple.len() < key_arity {
                 bail!(
                     "corrupt HNSW edge row: expected at least {} key fields, got {}",
@@ -1790,6 +1834,7 @@ impl SessionTx<'_> {
         start_tuple.extend_from_slice(&cand_key.0);
         start_tuple.push(DataValue::from(cand_key.1 as i64));
         start_tuple.push(DataValue::from(cand_key.2 as i64));
+        count(Counter::HnswAdjScan, 1);
         let mut neighbours = Vec::new();
         for res in idx_handle.scan_prefix_raw(self, &start_tuple) {
             let (kvec, vvec) = res?;
@@ -1814,9 +1859,13 @@ impl SessionTx<'_> {
                 }
             };
             if !include_deleted && is_deleted {
+                count(Counter::HnswAdjIgnored, 1);
                 continue;
             }
-            let tuple = crate::data::tuple::decode_tuple_from_key(&kvec, key_arity);
+            let tuple = {
+                let _t = timer(Counter::HnswAdjRows, Counter::HnswAdjDecodeNs);
+                crate::data::tuple::decode_tuple_from_key(&kvec, key_arity)
+            };
             if tuple.len() < key_arity {
                 bail!(
                     "corrupt HNSW edge row: expected at least {} key fields, got {}",
@@ -2267,6 +2316,7 @@ impl SessionTx<'_> {
         no_concurrent_mutations: bool,
         touched_by_remove: Option<&FxHashSet<CompoundKey>>,
     ) -> Result<bool> {
+        let _put = timer(Counter::HnswPut, Counter::HnswPutNs);
         if let Some(code) = filter {
             if !eval_bytecode_pred(code, tuple, stack, Default::default())? {
                 self.hnsw_remove(manifest, orig_table, idx_table, tuple)?;
@@ -2290,17 +2340,20 @@ impl SessionTx<'_> {
             .iter()
             .map(|(_, idx, sub)| (*idx, *sub))
             .collect();
-        self.hnsw_remove_except(
-            manifest,
-            orig_table,
-            idx_table,
-            tuple,
-            &keep,
-            vec_cache,
-            None,
-            false,
-            None,
-        )?;
+        {
+            let _t = timer(Counter::HnswStaleScan, Counter::HnswStaleScanNs);
+            self.hnsw_remove_except(
+                manifest,
+                orig_table,
+                idx_table,
+                tuple,
+                &keep,
+                vec_cache,
+                None,
+                false,
+                None,
+            )?;
+        }
         if extracted_vectors.is_empty() {
             return Ok(false);
         }
@@ -2368,6 +2421,7 @@ impl SessionTx<'_> {
             .scan_prefix(self, &prefix)
             .map(|t| {
                 let t = t?;
+                count(Counter::HnswStaleScanRows, 1);
                 let key_len = orig_table.index_key_len();
                 if t.len() < key_len + 3 {
                     bail!(

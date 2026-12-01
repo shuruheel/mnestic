@@ -17,6 +17,7 @@ use miette::{miette, IntoDiagnostic, Result, WrapErr};
 use cozorocks::{DbBuilder, DbIter, RocksDb, SnapReader, Tx};
 pub use cozorocks::{RocksMemoryConfig, RocksMemoryConfigError, RocksMemoryResources};
 
+use crate::counters::{add as count, counted, timer, Counter};
 use crate::data::tuple::{check_key_for_validity, Tuple};
 use crate::data::value::ValidityTs;
 use crate::runtime::db::{BadDbInit, DbManifest};
@@ -497,6 +498,7 @@ impl RocksDbTx {
 impl<'s> StoreTx<'s> for RocksDbTx {
     #[inline]
     fn get(&self, key: &[u8], for_update: bool) -> Result<Option<Vec<u8>>> {
+        let _t = timer(Counter::StoreGet, Counter::StoreGetNs);
         match &self.inner {
             RocksTxInner::Txn(tx) => Ok(tx.get(key, for_update)?.map(|v| v.to_vec())),
             RocksTxInner::Snap(snap) => {
@@ -509,6 +511,8 @@ impl<'s> StoreTx<'s> for RocksDbTx {
     }
 
     fn multi_get(&self, keys: &[Vec<u8>], for_update: bool) -> Result<Vec<Option<Vec<u8>>>> {
+        let _t = timer(Counter::StoreMultiGet, Counter::StoreMultiGetNs);
+        count(Counter::StoreMultiGetKeys, keys.len() as u64);
         match &self.inner {
             RocksTxInner::Txn(tx) => keys
                 .iter()
@@ -526,6 +530,7 @@ impl<'s> StoreTx<'s> for RocksDbTx {
 
     #[inline]
     fn put(&mut self, key: &[u8], val: &[u8]) -> Result<()> {
+        let _t = timer(Counter::StorePut, Counter::StorePutNs);
         match &self.inner {
             RocksTxInner::Txn(tx) => Ok(tx.put(key, val)?),
             RocksTxInner::Snap(_) => Err(Self::read_only_write_err()),
@@ -533,6 +538,7 @@ impl<'s> StoreTx<'s> for RocksDbTx {
     }
 
     fn put_externally_serialized(&mut self, key: &[u8], val: &[u8]) -> Result<()> {
+        let _t = timer(Counter::StorePut, Counter::StorePutNs);
         match &mut self.inner {
             RocksTxInner::Txn(tx) => {
                 // Drop the begin-snapshot so this put validates against the
@@ -555,6 +561,7 @@ impl<'s> StoreTx<'s> for RocksDbTx {
 
     #[inline]
     fn par_put(&self, key: &[u8], val: &[u8]) -> Result<()> {
+        let _t = timer(Counter::StorePut, Counter::StorePutNs);
         match &self.inner {
             RocksTxInner::Txn(tx) => Ok(tx.put(key, val)?),
             RocksTxInner::Snap(_) => Err(Self::read_only_write_err()),
@@ -563,6 +570,7 @@ impl<'s> StoreTx<'s> for RocksDbTx {
 
     #[inline]
     fn del(&mut self, key: &[u8]) -> Result<()> {
+        let _t = timer(Counter::StoreDel, Counter::StoreDelNs);
         match &self.inner {
             RocksTxInner::Txn(tx) => Ok(tx.del(key)?),
             RocksTxInner::Snap(_) => Err(Self::read_only_write_err()),
@@ -571,6 +579,7 @@ impl<'s> StoreTx<'s> for RocksDbTx {
 
     #[inline]
     fn par_del(&self, key: &[u8]) -> Result<()> {
+        let _t = timer(Counter::StoreDel, Counter::StoreDelNs);
         match &self.inner {
             RocksTxInner::Txn(tx) => Ok(tx.del(key)?),
             RocksTxInner::Snap(_) => Err(Self::read_only_write_err()),
@@ -595,6 +604,7 @@ impl<'s> StoreTx<'s> for RocksDbTx {
 
     #[inline]
     fn exists(&self, key: &[u8], for_update: bool) -> Result<bool> {
+        let _t = timer(Counter::StoreGet, Counter::StoreGetNs);
         match &self.inner {
             RocksTxInner::Txn(tx) => Ok(tx.exists(key, for_update)?),
             RocksTxInner::Snap(snap) => {
@@ -622,13 +632,15 @@ impl<'s> StoreTx<'s> for RocksDbTx {
     where
         's: 'a,
     {
+        let seek = timer(Counter::StoreSeek, Counter::StoreSeekNs);
         let mut inner = self.iter_builder().upper_bound(upper).start();
         inner.seek(lower);
-        Box::new(RocksDbIterator {
+        drop(seek);
+        Box::new(counted(RocksDbIterator {
             inner,
             started: false,
             upper_bound: upper.to_vec(),
-        })
+        }))
     }
 
     fn range_skip_scan_tuple<'a>(
@@ -637,13 +649,15 @@ impl<'s> StoreTx<'s> for RocksDbTx {
         upper: &[u8],
         valid_at: ValidityTs,
     ) -> Box<dyn Iterator<Item = Result<Tuple>> + 'a> {
+        let seek = timer(Counter::StoreSeek, Counter::StoreSeekNs);
         let inner = self.iter_builder().upper_bound(upper).start();
-        Box::new(RocksDbSkipIterator {
+        drop(seek);
+        Box::new(counted(RocksDbSkipIterator {
             inner,
             upper_bound: upper.to_vec(),
             next_bound: lower.to_owned(),
             valid_at,
-        })
+        }))
     }
 
     fn range_scan_tuple_uncached<'a>(
@@ -654,17 +668,19 @@ impl<'s> StoreTx<'s> for RocksDbTx {
     where
         's: 'a,
     {
+        let seek = timer(Counter::StoreSeek, Counter::StoreSeekNs);
         let mut inner = self
             .iter_builder()
             .fill_cache(false)
             .upper_bound(upper)
             .start();
         inner.seek(lower);
-        Box::new(RocksDbIterator {
+        drop(seek);
+        Box::new(counted(RocksDbIterator {
             inner,
             started: false,
             upper_bound: upper.to_vec(),
-        })
+        }))
     }
 
     fn range_skip_scan_tuple_uncached<'a>(
@@ -673,17 +689,19 @@ impl<'s> StoreTx<'s> for RocksDbTx {
         upper: &[u8],
         valid_at: ValidityTs,
     ) -> Box<dyn Iterator<Item = Result<Tuple>> + 'a> {
+        let seek = timer(Counter::StoreSeek, Counter::StoreSeekNs);
         let inner = self
             .iter_builder()
             .fill_cache(false)
             .upper_bound(upper)
             .start();
-        Box::new(RocksDbSkipIterator {
+        drop(seek);
+        Box::new(counted(RocksDbSkipIterator {
             inner,
             upper_bound: upper.to_vec(),
             next_bound: lower.to_owned(),
             valid_at,
-        })
+        }))
     }
 
     fn multi_skip_first(
@@ -695,6 +713,8 @@ impl<'s> StoreTx<'s> for RocksDbTx {
         if bounds.is_empty() {
             return Ok(Vec::new());
         }
+        let _t = timer(Counter::StoreMultiGet, Counter::StoreMultiGetNs);
+        count(Counter::StoreMultiGetKeys, bounds.len() as u64);
         if bounds.len() == 1 {
             let first = self
                 .range_skip_scan_tuple(&bounds[0].0, &bounds[0].1, valid_at)
@@ -773,13 +793,15 @@ impl<'s> StoreTx<'s> for RocksDbTx {
     where
         's: 'a,
     {
+        let seek = timer(Counter::StoreSeek, Counter::StoreSeekNs);
         let mut inner = self.iter_builder().upper_bound(upper).start();
         inner.seek(lower);
-        Box::new(RocksDbIteratorRaw {
+        drop(seek);
+        Box::new(counted(RocksDbIteratorRaw {
             inner,
             started: false,
             upper_bound: upper.to_vec(),
-        })
+        }))
     }
 
     fn range_count<'a>(&'a self, lower: &[u8], upper: &[u8]) -> Result<usize>
