@@ -5,6 +5,21 @@ provenance and licensing.
 
 ## Unreleased
 
+### Added
+
+- **Python: `CozoDbPy.enable_persisted_fts_stats()` and `seed_fts_stats()`.**
+  Persisted BM25 corpus totals (0.19.3) were reachable only from Rust. Without
+  them, a full-text search that starts while a write to the same index is in
+  progress recomputes the corpus totals by scanning every posting, so a
+  search's cost under concurrent writes grows with the corpus: in the
+  hybrid-recall benchmark's mixed read/write phase, mnestic's full-text p99
+  rose from 8 ms to 234 ms at 40k chunks and its fused p99 to 2.3 s at 400k.
+  `enable_persisted_fts_stats()` returns `"trusted"`, `"reset"` or
+  `"unsupported"` (backends other than RocksDB); `seed_fts_stats()` returns
+  the number of indexes seeded. Opt-in, as in Rust. `cozo-lib-python/src/lib.rs`;
+  guarded by `cozo-lib-python/tests/test_fts_persisted_stats.py`, run against
+  every built wheel and the sdist.
+
 ### Changed
 
 - **A new HNSW vertex selects `m` links on layer 0, not `2m`.** Layer 0 caps

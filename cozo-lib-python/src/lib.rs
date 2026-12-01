@@ -781,6 +781,42 @@ impl CozoDbPy {
         let db = self.db_ref()?;
         Ok(db.set_durable_writes(durable))
     }
+    /// Turn on persisted BM25 corpus totals (mnestic fork, RocksDB only; see
+    /// `fts/persist.rs`). Without them, a full-text search that starts while a
+    /// write to the same index is in progress, or the first search after
+    /// opening, recomputes the corpus totals by scanning every posting of the
+    /// index, a cost that grows with the corpus. With them, each search reads
+    /// the totals from a few records.
+    ///
+    /// Call right after opening, before other work. Returns `"trusted"` when
+    /// nothing wrote to the store since the last clean close, so the stored
+    /// totals are reused; `"reset"` when they were invalidated, in which case
+    /// every index stays unseeded (searches behave as without this feature)
+    /// until [`Self::seed_fts_stats`] runs; `"unsupported"` on backends other
+    /// than RocksDB, where nothing changes. Forwards to
+    /// [`DbInstance::enable_persisted_fts_stats`].
+    pub fn enable_persisted_fts_stats(&self, py: Python<'_>) -> PyResult<&'static str> {
+        let db = self.db_for_storage(py)?;
+        let outcome = py
+            .allow_threads(|| db.enable_persisted_fts_stats())
+            .map_err(report2py)?;
+        Ok(match outcome {
+            FtsStatsOpen::Trusted => "trusted",
+            FtsStatsOpen::Reset => "reset",
+            FtsStatsOpen::Unsupported => "unsupported",
+        })
+    }
+    /// Seed persisted BM25 totals for every full-text index whose records are
+    /// missing or invalid (mnestic fork). Each such index is scanned once in a
+    /// read-only transaction; writers are not paused. Call after
+    /// [`Self::enable_persisted_fts_stats`] returns `"reset"`, and after
+    /// creating a full-text index. Returns the number of indexes seeded; 0
+    /// when persisted totals are not enabled. Forwards to
+    /// [`DbInstance::seed_fts_stats`].
+    pub fn seed_fts_stats(&self, py: Python<'_>) -> PyResult<usize> {
+        let db = self.db_for_storage(py)?;
+        py.allow_threads(|| db.seed_fts_stats()).map_err(report2py)
+    }
     /// One-call hybrid retrieval (mnestic fork): HNSW + FTS (+ optional extra
     /// ranked lists and graph legs) fused with RRF and optionally diversified
     /// with MMR. Takes a dict mirroring the Rust `HybridSearch` fields;
