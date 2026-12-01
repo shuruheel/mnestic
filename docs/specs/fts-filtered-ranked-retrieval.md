@@ -86,8 +86,9 @@ Seam: `fts_search_topk` (`indexing.rs:941`), its offer point (`fts_topk_offer`, 
   reads about `k/p` rows (it fetches in score order), so admission does
   `1 + ln(pM/k)` times more reads: about 7,000 against 1,000 at p = 0.01. Worst cases (keys
   ordered like scores, or a filter rejecting the top scorers) read all M.
-- **Read budget, exact switch.** When admission reads exceed `8 × k`, or rejected
-  admissions exceed admitted ones, admission stops. The merge continues without reads,
+- **Read budget, exact switch.** When admission reads exceed `2 × k × (1 + ln(M/k))`
+  (twice the unfiltered expectation, about 230 for k = 10, M = 400,000), or, after `2 × k`
+  reads, rejected admissions exceed admitted ones, admission stops. The merge continues without reads,
   collecting every document that could still beat the current threshold of passing
   documents; these are sorted (score descending, key ascending) and fetched in score
   order from the postings already in memory, with the filter, until k pass. No re-scan;
