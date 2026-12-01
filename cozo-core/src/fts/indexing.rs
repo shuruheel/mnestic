@@ -201,9 +201,7 @@ const MAXSCORE_PROBE_COST: u64 = 8;
 /// top-k heap whose worst kept score is `theta` (`None`: heap not full).
 /// Equal scores can still enter on the document-key tie-break.
 fn maxscore_can_reach(bound: f64, theta: Option<f64>) -> bool {
-    theta.map_or(true, |th| {
-        bound * (1.0 + MAXSCORE_SLACK) + MAXSCORE_SLACK >= th
-    })
+    theta.is_none_or(|th| bound * (1.0 + MAXSCORE_SLACK) + MAXSCORE_SLACK >= th)
 }
 
 /// Decode the document-key part of a posting key (everything after the term).
