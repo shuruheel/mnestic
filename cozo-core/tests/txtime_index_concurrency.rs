@@ -923,8 +923,10 @@ fn fts_sst_backfill_concurrent_writes_and_persisted_stats_match() {
     );
     assert_eq!(gamma.as_array().unwrap().len(), 10); // d120..d129
 
-    // Persisted stats seed and verify cleanly against full posting scan.
-    assert_eq!(db.seed_fts_stats().unwrap(), 1);
+    // The searches above seeded the persisted totals by themselves (engine
+    // upkeep), so an explicit seed finds nothing to do; they verify cleanly
+    // against a full posting scan.
+    assert_eq!(db.seed_fts_stats().unwrap(), 0);
     for check in db.verify_fts_stats().unwrap() {
         assert_eq!(check.persisted, Some(check.scanned), "{}", check.index);
         assert_eq!(check.scanned.1, 120, "exact live doc count");
