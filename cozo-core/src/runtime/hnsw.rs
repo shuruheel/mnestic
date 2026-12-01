@@ -77,17 +77,63 @@ pub(crate) type CompoundKey = (Tuple, usize, i32);
 
 #[inline]
 pub(crate) fn cosine_distance(a_norm_sq: f64, b_norm_sq: f64, dot: f64) -> f64 {
-    // A zero/invalid embedding must be maximally distant, finite, and JSON-safe.
-    // `f32` sums (shared kernels) overflow to infinity for components near 1e17
-    // and beyond; such a vector is invalid too, not 1.0 or NaN from anything.
-    if !(a_norm_sq.is_finite() && b_norm_sq.is_finite() && dot.is_finite()) {
-        return 2.0;
-    }
+    // A vector holding an infinity or NaN yields a non-finite distance, which
+    // callers rely on to refuse it rather than rank it (MindGraph's entity
+    // matching does); do not clamp it here.
     let denominator = (a_norm_sq * b_norm_sq).sqrt();
     if denominator > 0.0 {
         1.0 - dot / denominator
     } else {
+        // A zero/invalid embedding must be maximally distant, finite, and JSON-safe.
         2.0
+    }
+}
+
+/// Cosine distance from sums in which every element is widened to `f64`,
+/// one accumulator per sum: the arithmetic incremental inserts used before
+/// the shared `f32` kernels. The kernels sum `f32` vectors in `f32`, which
+/// overflows to infinity for finite components near 1e19; the HNSW paths
+/// fall back to this when a kernel sum is not finite, so a finite vector
+/// keeps a finite distance and a vector holding an infinity or NaN keeps the
+/// non-finite one it always had.
+#[cold]
+#[inline(never)]
+fn cosine_distance_widened(v1: &Vector, v2: &Vector) -> f64 {
+    fn sums(pairs: impl Iterator<Item = (f64, f64)>) -> f64 {
+        let (mut dot, mut a_norm_sq, mut b_norm_sq) = (0.0f64, 0.0f64, 0.0f64);
+        for (x, y) in pairs {
+            dot += x * y;
+            a_norm_sq += x * x;
+            b_norm_sq += y * y;
+        }
+        cosine_distance(a_norm_sq, b_norm_sq, dot)
+    }
+    match (v1, v2) {
+        (Vector::F32(a), Vector::F32(b)) => {
+            sums(a.iter().zip(b.iter()).map(|(&x, &y)| (x as f64, y as f64)))
+        }
+        (Vector::F64(a), Vector::F64(b)) => sums(a.iter().zip(b.iter()).map(|(&x, &y)| (x, y))),
+        _ => panic!(
+            "Cannot compute cosine distance between {:?} and {:?}",
+            v1, v2
+        ),
+    }
+}
+
+/// Cosine distance from kernel sums, or from widened sums when any kernel sum
+/// overflowed or met a non-finite element.
+#[inline]
+fn cosine_distance_checked(
+    v1: &Vector,
+    v2: &Vector,
+    a_norm_sq: f64,
+    b_norm_sq: f64,
+    dot: f64,
+) -> f64 {
+    if a_norm_sq.is_finite() && b_norm_sq.is_finite() && dot.is_finite() {
+        cosine_distance(a_norm_sq, b_norm_sq, dot)
+    } else {
+        cosine_distance_widened(v1, v2)
     }
 }
 
@@ -106,11 +152,43 @@ mod distance_order_tests {
     use super::{cosine_distance, distance_is_closer, distance_is_farther};
 
     #[test]
-    fn cosine_distance_stays_finite_when_f32_sums_overflow() {
-        assert_eq!(cosine_distance(f64::INFINITY, f64::INFINITY, f64::INFINITY), 2.0);
-        assert_eq!(cosine_distance(f64::INFINITY, 1.0, 1.0), 2.0);
+    fn cosine_distance_keeps_non_finite_inputs_non_finite() {
+        // The arithmetic before the shared kernels, unchanged: infinite sums
+        // give NaN; a NaN norm fails the positive-denominator test and is
+        // treated like a zero vector.
+        assert!(cosine_distance(f64::INFINITY, f64::INFINITY, f64::INFINITY).is_nan());
+        assert_eq!(cosine_distance(f64::NAN, 1.0, 1.0), 2.0);
         assert_eq!(cosine_distance(0.0, 1.0, 0.0), 2.0);
         assert_eq!(cosine_distance(4.0, 4.0, 4.0), 0.0);
+    }
+
+    /// A finite vector whose `f32` kernel sums overflow keeps a finite, correct
+    /// distance (the widened fallback); a vector holding an infinity keeps a
+    /// non-finite one, as before the shared kernels.
+    #[test]
+    fn cosine_fallback_separates_overflow_from_non_finite_vectors() {
+        use crate::data::value::Vector;
+        use ndarray::Array1;
+        let checked = |a: Vec<f32>, b: Vec<f32>| {
+            let (va, vb) = (
+                Vector::F32(Array1::from(a.clone())),
+                Vector::F32(Array1::from(b.clone())),
+            );
+            let a_norm = super::kernels::dot_f32(&a, &a) as f64;
+            let (dot, b_norm) = super::kernels::dot_and_norm_f32(&a, &b);
+            super::cosine_distance_checked(&va, &vb, a_norm, b_norm as f64, dot as f64)
+        };
+        // Components near 1e20 overflow an f32 sum of squares.
+        let huge = vec![1e20f32; 8];
+        assert!(super::kernels::dot_f32(&huge, &huge).is_infinite());
+        let same_direction = checked(huge.clone(), vec![1.0f32; 8]);
+        assert!(same_direction.abs() < 1e-9, "{same_direction}");
+        let mut with_inf = vec![0.1f32; 8];
+        with_inf[0] = f32::INFINITY;
+        assert!(!checked(vec![0.1f32; 8], with_inf).is_finite());
+        // Ordinary vectors take the kernel path unchanged.
+        let plain = checked(vec![1.0, 0.0, 0.0], vec![0.0, 1.0, 0.0]);
+        assert_eq!(plain, 1.0);
     }
 
     #[test]
@@ -285,7 +363,7 @@ impl<'r, 's> VectorCache<'r, 's> {
                 v1, v2
             ),
         };
-        cosine_distance(v1_norm_sq, v2_norm_sq, dot)
+        cosine_distance_checked(v1, v2, v1_norm_sq, v2_norm_sq, dot)
     }
     /// Distance from `v1`, whose squared norm the caller has computed with
     /// [`Self::vec_norm_sq`], to `v2`. Cosine computes `v2`'s norm in the same
@@ -317,16 +395,22 @@ impl<'r, 's> VectorCache<'r, 's> {
                 (Vector::F32(a), Vector::F32(b)) => match (a.as_slice(), b.as_slice()) {
                     (Some(sa), Some(sb)) if sa.len() == sb.len() => {
                         let (dot, b_norm) = kernels::dot_and_norm_f32(sa, sb);
-                        cosine_distance(v1_norm_sq, b_norm as f64, dot as f64)
+                        cosine_distance_checked(v1, v2, v1_norm_sq, b_norm as f64, dot as f64)
                     }
-                    _ => cosine_distance(v1_norm_sq, b.dot(b) as f64, a.dot(b) as f64),
+                    _ => cosine_distance_checked(
+                        v1,
+                        v2,
+                        v1_norm_sq,
+                        b.dot(b) as f64,
+                        a.dot(b) as f64,
+                    ),
                 },
                 (Vector::F64(a), Vector::F64(b)) => match (a.as_slice(), b.as_slice()) {
                     (Some(sa), Some(sb)) if sa.len() == sb.len() => {
                         let (dot, b_norm) = kernels::dot_and_norm_f64(sa, sb);
-                        cosine_distance(v1_norm_sq, b_norm, dot)
+                        cosine_distance_checked(v1, v2, v1_norm_sq, b_norm, dot)
                     }
-                    _ => cosine_distance(v1_norm_sq, b.dot(b), a.dot(b)),
+                    _ => cosine_distance_checked(v1, v2, v1_norm_sq, b.dot(b), a.dot(b)),
                 },
                 _ => panic!(
                     "Cannot compute cosine distance between {:?} and {:?}",
