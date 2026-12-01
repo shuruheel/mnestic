@@ -901,6 +901,41 @@ impl RelationHandle {
         }
     }
 
+    /// [`Self::scan_prefix_raw`] without copying each row (mnestic fork;
+    /// write-path plan, D3). `visit` gets each row's full key, the part of
+    /// that key after the encoded `prefix`, and its value, as borrowed slices,
+    /// and stops the scan by returning `Ok(false)`.
+    pub(crate) fn scan_prefix_raw_visit(
+        &self,
+        tx: &SessionTx<'_>,
+        prefix: &Tuple,
+        visit: &mut dyn FnMut(&[u8], &[u8], &[u8]) -> Result<bool>,
+    ) -> Result<()> {
+        let mut lower = prefix.clone();
+        lower.truncate(self.metadata.keys.len());
+        let mut upper = lower.clone();
+        upper.push(DataValue::Bot);
+        let prefix_encoded = lower.encode_as_key(self.id);
+        let upper_encoded = upper.encode_as_key(self.id);
+        let skip = prefix_encoded.len();
+        // Every key in [encode(p), encode(p ++ [Bot])) starts with encode(p):
+        // a key that differs earlier sorts below the lower bound or at or
+        // above the upper one.
+        let mut lend = |k: &[u8], v: &[u8]| -> Result<bool> {
+            match k.get(skip..) {
+                Some(suffix) if k.starts_with(&prefix_encoded) => visit(k, suffix, v),
+                _ => bail!("corrupt key in prefix scan of {}", self.name),
+            }
+        };
+        if self.is_temp {
+            tx.temp_store_tx
+                .range_visit(&prefix_encoded, &upper_encoded, &mut lend)
+        } else {
+            tx.store_tx
+                .range_visit(&prefix_encoded, &upper_encoded, &mut lend)
+        }
+    }
+
     /// Two-level bitemporal scans (mnestic fork, step 4b): whole relation.
     pub(crate) fn bitemporal_scan_all<'a>(
         &self,

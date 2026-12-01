@@ -49,7 +49,7 @@ use crate::data::relation::VecElementType;
 use crate::data::value::Vector;
 use crate::parse::sys::HnswDistance;
 use crate::runtime::hnsw::{
-    cosine_distance, distance_is_closer, distance_is_farther, HnswIndexManifest,
+    cosine_distance, distance_is_closer, distance_is_farther, kernels, HnswIndexManifest,
 };
 
 /// One indexed vector: its owning row's key part plus the field/sub-field that
@@ -66,63 +66,27 @@ enum VecSlab {
     F64(Vec<f64>),
 }
 
-/// Eight-accumulator unrolled dot/L2, the same shape as ndarray's
-/// `unrolled_dot` the query path uses, so build-time distances agree with
-/// query-time distances to float-rounding noise.
-macro_rules! unrolled {
-    ($a:expr, $b:expr, $t:ty, $f:expr) => {{
-        let a = $a;
-        let b = $b;
-        let mut acc: [$t; 8] = [0.0; 8];
-        let chunks = a.len() / 8;
-        for c in 0..chunks {
-            let i = c * 8;
-            for j in 0..8 {
-                acc[j] += $f(a[i + j], b[i + j]);
-            }
-        }
-        let mut sum: $t = 0.0;
-        for v in &mut acc {
-            sum += *v;
-        }
-        for i in chunks * 8..a.len() {
-            sum += $f(a[i], b[i]);
-        }
-        sum
-    }};
-}
-
 impl VecSlab {
+    /// The shared HNSW kernels (`hnsw/kernels.rs`), so a bulk-built graph and
+    /// incremental maintenance compute identical distances.
     fn dot(&self, i: usize, j: usize, dim: usize) -> f64 {
         match self {
-            VecSlab::F32(s) => unrolled!(
-                &s[i * dim..(i + 1) * dim],
-                &s[j * dim..(j + 1) * dim],
-                f32,
-                |x: f32, y: f32| x * y
-            ) as f64,
-            VecSlab::F64(s) => unrolled!(
-                &s[i * dim..(i + 1) * dim],
-                &s[j * dim..(j + 1) * dim],
-                f64,
-                |x: f64, y: f64| x * y
-            ),
+            VecSlab::F32(s) => {
+                kernels::dot_f32(&s[i * dim..(i + 1) * dim], &s[j * dim..(j + 1) * dim]) as f64
+            }
+            VecSlab::F64(s) => {
+                kernels::dot_f64(&s[i * dim..(i + 1) * dim], &s[j * dim..(j + 1) * dim])
+            }
         }
     }
     fn l2(&self, i: usize, j: usize, dim: usize) -> f64 {
         match self {
-            VecSlab::F32(s) => unrolled!(
-                &s[i * dim..(i + 1) * dim],
-                &s[j * dim..(j + 1) * dim],
-                f32,
-                |x: f32, y: f32| (x - y) * (x - y)
-            ) as f64,
-            VecSlab::F64(s) => unrolled!(
-                &s[i * dim..(i + 1) * dim],
-                &s[j * dim..(j + 1) * dim],
-                f64,
-                |x: f64, y: f64| (x - y) * (x - y)
-            ),
+            VecSlab::F32(s) => {
+                kernels::l2_sq_f32(&s[i * dim..(i + 1) * dim], &s[j * dim..(j + 1) * dim]) as f64
+            }
+            VecSlab::F64(s) => {
+                kernels::l2_sq_f64(&s[i * dim..(i + 1) * dim], &s[j * dim..(j + 1) * dim])
+            }
         }
     }
     fn self_dot(&self, i: usize, dim: usize) -> f64 {

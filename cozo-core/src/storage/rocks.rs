@@ -514,10 +514,17 @@ impl<'s> StoreTx<'s> for RocksDbTx {
         let _t = timer(Counter::StoreMultiGet, Counter::StoreMultiGetNs);
         count(Counter::StoreMultiGetKeys, keys.len() as u64);
         match &self.inner {
-            RocksTxInner::Txn(tx) => keys
+            // A locking read has no batched form (RocksDB's MultiGetForUpdate
+            // is a loop of locking gets): keep the per-key loop so every key
+            // is still locked (write-path plan, D2).
+            RocksTxInner::Txn(tx) if for_update => keys
                 .iter()
-                .map(|k| Ok(tx.get(k, for_update)?.map(|v| v.to_vec())))
+                .map(|k| Ok(tx.get(k, true)?.map(|v| v.to_vec())))
                 .collect(),
+            RocksTxInner::Txn(tx) => {
+                let refs: Vec<&[u8]> = keys.iter().map(|k| k.as_slice()).collect();
+                Ok(tx.multi_get(&refs)?)
+            }
             RocksTxInner::Snap(snap) => {
                 if for_update {
                     return Err(Self::read_only_write_err());
@@ -813,13 +820,31 @@ impl<'s> StoreTx<'s> for RocksDbTx {
     where
         's: 'a,
     {
+        // Lends the iterator's pinned key and value to `visit` instead of
+        // copying each row into two fresh vectors (`RocksDbIteratorRaw`).
+        let seek = timer(Counter::StoreSeek, Counter::StoreSeekNs);
         let mut inner = self.iter_builder().upper_bound(upper).start();
         inner.seek(lower);
-        while let Some((k, v)) = inner.pair()? {
-            if k >= upper || !visit(k, v)? {
-                break;
+        drop(seek);
+        let mut started = false;
+        loop {
+            let row = {
+                let _step = timer(Counter::StoreStep, Counter::StoreStepNs);
+                if started {
+                    inner.next();
+                }
+                started = true;
+                inner.pair()?
+            };
+            match row {
+                // upper bound is exclusive
+                Some((k, v)) if k < upper => {
+                    if !visit(k, v)? {
+                        break;
+                    }
+                }
+                _ => break,
             }
-            inner.next();
         }
         Ok(())
     }
@@ -1028,6 +1053,100 @@ mod tests {
             .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
             .filter(|n| n.starts_with("idx_build_"))
             .collect()
+    }
+
+    fn mg_key(i: u32) -> Vec<u8> {
+        let mut k = b"\xfemg-test-key-".to_vec();
+        k.extend_from_slice(&i.to_be_bytes());
+        k
+    }
+
+    /// Write-path plan D2: a non-locking `multi_get` inside a write
+    /// transaction is one batched RocksDB read, and must return exactly what
+    /// a loop of `get(key, false)` returns: the transaction's own puts and
+    /// deletes, committed data, and a key another transaction committed after
+    /// this one began (write transactions do not pin their begin snapshot
+    /// for reads).
+    #[test]
+    fn write_tx_multi_get_matches_serial_gets() -> Result<()> {
+        let (_dir, db) = setup_test_db()?;
+        let mut seed = db.db.transact(true)?;
+        for i in 0..200u32 {
+            seed.put(&mg_key(i), format!("committed-{i}").as_bytes())?;
+        }
+        seed.commit()?;
+
+        let mut tx = db.db.transact(true)?;
+        for i in (0..200u32).step_by(3) {
+            tx.put(&mg_key(i), format!("own-{i}").as_bytes())?;
+        }
+        for i in (1..200u32).step_by(7) {
+            tx.del(&mg_key(i))?;
+        }
+        for i in 300..320u32 {
+            tx.put(&mg_key(i), b"own-new")?;
+        }
+        let mut late = db.db.transact(true)?;
+        late.put(&mg_key(500), b"committed-later")?;
+        late.put(&mg_key(2), b"overwritten-later")?;
+        late.commit()?;
+
+        let mut x = 0x2545_f491_4f6c_dd1du64;
+        let mut keys: Vec<Vec<u8>> = (0..600)
+            .map(|_| {
+                x ^= x << 13;
+                x ^= x >> 7;
+                x ^= x << 17;
+                mg_key((x % 520) as u32)
+            })
+            .collect();
+        keys.push(mg_key(500));
+        keys.push(mg_key(2));
+        keys.push(mg_key(3));
+        let batched = tx.multi_get(&keys, false)?;
+        let serial: Vec<Option<Vec<u8>>> = keys
+            .iter()
+            .map(|k| tx.get(k, false))
+            .collect::<Result<_>>()?;
+        assert_eq!(batched, serial);
+        let n = keys.len();
+        assert_eq!(batched[n - 3].as_deref(), Some(&b"committed-later"[..]));
+        assert_eq!(batched[n - 2].as_deref(), Some(&b"overwritten-later"[..]));
+        assert_eq!(batched[n - 1].as_deref(), Some(&b"own-3"[..]));
+        assert!(batched.iter().any(Option::is_none));
+        assert!(tx.multi_get(&[], false)?.is_empty());
+        Ok(())
+    }
+
+    /// Write-path plan D2: only the non-locking read is batched. A
+    /// `for_update` multi_get still locks every key, so a second writer of a
+    /// locked key times out, while a key read without `for_update` stays
+    /// writable.
+    #[test]
+    fn write_tx_multi_get_for_update_still_locks() -> Result<()> {
+        let (_dir, db) = setup_test_db()?;
+        let mut seed = db.db.transact(true)?;
+        seed.put(&mg_key(1), b"a")?;
+        seed.put(&mg_key(2), b"b")?;
+        seed.commit()?;
+
+        let reader = db.db.transact(true)?;
+        assert_eq!(
+            reader.multi_get(&[mg_key(1)], true)?,
+            vec![Some(b"a".to_vec())]
+        );
+        assert_eq!(
+            reader.multi_get(&[mg_key(2)], false)?,
+            vec![Some(b"b".to_vec())]
+        );
+        let mut writer = db.db.transact(true)?;
+        writer.put(&mg_key(2), b"b2")?;
+        assert!(
+            writer.put(&mg_key(1), b"a2").is_err(),
+            "a key read with for_update must stay locked"
+        );
+        drop(reader);
+        Ok(())
     }
 
     /// `ingest_sorted` must not leave its staging SST behind on any exit path.

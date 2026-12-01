@@ -69,6 +69,7 @@ impl HnswIndexManifest {
     }
 }
 
+pub(crate) mod kernels;
 mod repair;
 pub(crate) use repair::PrecomputedLayerRemoval;
 
@@ -76,11 +77,16 @@ pub(crate) type CompoundKey = (Tuple, usize, i32);
 
 #[inline]
 pub(crate) fn cosine_distance(a_norm_sq: f64, b_norm_sq: f64, dot: f64) -> f64 {
+    // A zero/invalid embedding must be maximally distant, finite, and JSON-safe.
+    // `f32` sums (shared kernels) overflow to infinity for components near 1e17
+    // and beyond; such a vector is invalid too, not 1.0 or NaN from anything.
+    if !(a_norm_sq.is_finite() && b_norm_sq.is_finite() && dot.is_finite()) {
+        return 2.0;
+    }
     let denominator = (a_norm_sq * b_norm_sq).sqrt();
     if denominator > 0.0 {
         1.0 - dot / denominator
     } else {
-        // A zero/invalid embedding must be maximally distant, finite, and JSON-safe.
         2.0
     }
 }
@@ -97,7 +103,15 @@ pub(crate) fn distance_is_farther(candidate: f64, current_furthest: f64) -> bool
 
 #[cfg(test)]
 mod distance_order_tests {
-    use super::{distance_is_closer, distance_is_farther};
+    use super::{cosine_distance, distance_is_closer, distance_is_farther};
+
+    #[test]
+    fn cosine_distance_stays_finite_when_f32_sums_overflow() {
+        assert_eq!(cosine_distance(f64::INFINITY, f64::INFINITY, f64::INFINITY), 2.0);
+        assert_eq!(cosine_distance(f64::INFINITY, 1.0, 1.0), 2.0);
+        assert_eq!(cosine_distance(0.0, 1.0, 0.0), 2.0);
+        assert_eq!(cosine_distance(4.0, 4.0, 4.0), 0.0);
+    }
 
     #[test]
     fn heap_comparisons_use_one_total_order_for_nan() {
@@ -223,17 +237,19 @@ impl<'r, 's> VectorCache<'r, 's> {
         }
         self.cache.insert(k, v)
     }
+    /// Squared norm for cosine distance (0 for other distances), with the
+    /// same kernel as the dot products it is divided against.
     #[inline]
     pub(super) fn vec_norm_sq(&self, v: &Vector) -> f64 {
         match self.distance {
             HnswDistance::Cosine => match v {
                 Vector::F32(a) => a
                     .as_slice()
-                    .map(|s| s.iter().map(|&x| (x as f64) * (x as f64)).sum())
+                    .map(|s| kernels::dot_f32(s, s) as f64)
                     .unwrap_or_else(|| a.dot(a) as f64),
                 Vector::F64(a) => a
                     .as_slice()
-                    .map(|s| s.iter().map(|&x| x * x).sum())
+                    .map(|s| kernels::dot_f64(s, s))
                     .unwrap_or_else(|| a.dot(a)),
             },
             _ => 0.0,
@@ -251,117 +267,67 @@ impl<'r, 's> VectorCache<'r, 's> {
         v2: &Vector,
         v2_norm_sq: f64,
     ) -> f64 {
-        if self.distance == HnswDistance::Cosine {
-            count(Counter::HnswDist, 1);
+        if self.distance != HnswDistance::Cosine {
+            return self.dist_with_norm(v1, v1_norm_sq, v2);
         }
-        match self.distance {
-            HnswDistance::Cosine => match (v1, v2) {
-                (Vector::F32(a), Vector::F32(b)) => {
-                    if let (Some(sa), Some(sb)) = (a.as_slice(), b.as_slice()) {
-                        if sa.len() == sb.len() {
-                            let mut dot = 0.0f64;
-                            for (&x, &y) in sa.iter().zip(sb.iter()) {
-                                dot += (x as f64) * (y as f64);
-                            }
-                            return cosine_distance(v1_norm_sq, v2_norm_sq, dot);
-                        }
-                    }
-                    cosine_distance(v1_norm_sq, v2_norm_sq, a.dot(b) as f64)
-                }
-                (Vector::F64(a), Vector::F64(b)) => {
-                    if let (Some(sa), Some(sb)) = (a.as_slice(), b.as_slice()) {
-                        if sa.len() == sb.len() {
-                            let mut dot = 0.0f64;
-                            for (&x, &y) in sa.iter().zip(sb.iter()) {
-                                dot += x * y;
-                            }
-                            return cosine_distance(v1_norm_sq, v2_norm_sq, dot);
-                        }
-                    }
-                    cosine_distance(v1_norm_sq, v2_norm_sq, a.dot(b))
-                }
-                _ => panic!(
-                    "Cannot compute cosine distance between {:?} and {:?}",
-                    v1, v2
-                ),
+        count(Counter::HnswDist, 1);
+        let dot = match (v1, v2) {
+            (Vector::F32(a), Vector::F32(b)) => match (a.as_slice(), b.as_slice()) {
+                (Some(sa), Some(sb)) if sa.len() == sb.len() => kernels::dot_f32(sa, sb) as f64,
+                _ => a.dot(b) as f64,
             },
-            _ => self.dist_with_norm(v1, v1_norm_sq, v2),
-        }
+            (Vector::F64(a), Vector::F64(b)) => match (a.as_slice(), b.as_slice()) {
+                (Some(sa), Some(sb)) if sa.len() == sb.len() => kernels::dot_f64(sa, sb),
+                _ => a.dot(b),
+            },
+            _ => panic!(
+                "Cannot compute cosine distance between {:?} and {:?}",
+                v1, v2
+            ),
+        };
+        cosine_distance(v1_norm_sq, v2_norm_sq, dot)
     }
+    /// Distance from `v1`, whose squared norm the caller has computed with
+    /// [`Self::vec_norm_sq`], to `v2`. Cosine computes `v2`'s norm in the same
+    /// pass as the dot product.
     #[inline]
     fn dist_with_norm(&self, v1: &Vector, v1_norm_sq: f64, v2: &Vector) -> f64 {
         count(Counter::HnswDist, 1);
         match self.distance {
             HnswDistance::L2 => match (v1, v2) {
-                (Vector::F32(a), Vector::F32(b)) => {
-                    if let (Some(sa), Some(sb)) = (a.as_slice(), b.as_slice()) {
-                        if sa.len() == sb.len() {
-                            return sa
-                                .iter()
-                                .zip(sb.iter())
-                                .map(|(&x, &y)| {
-                                    let d = x - y;
-                                    d * d
-                                })
-                                .sum::<f32>() as f64;
-                        }
+                (Vector::F32(a), Vector::F32(b)) => match (a.as_slice(), b.as_slice()) {
+                    (Some(sa), Some(sb)) if sa.len() == sb.len() => {
+                        kernels::l2_sq_f32(sa, sb) as f64
                     }
-                    let diff = a - b;
-                    diff.dot(&diff) as f64
-                }
-                (Vector::F64(a), Vector::F64(b)) => {
-                    if let (Some(sa), Some(sb)) = (a.as_slice(), b.as_slice()) {
-                        if sa.len() == sb.len() {
-                            return sa
-                                .iter()
-                                .zip(sb.iter())
-                                .map(|(&x, &y)| {
-                                    let d = x - y;
-                                    d * d
-                                })
-                                .sum();
-                        }
+                    _ => {
+                        let diff = a - b;
+                        diff.dot(&diff) as f64
                     }
-                    let diff = a - b;
-                    diff.dot(&diff)
-                }
+                },
+                (Vector::F64(a), Vector::F64(b)) => match (a.as_slice(), b.as_slice()) {
+                    (Some(sa), Some(sb)) if sa.len() == sb.len() => kernels::l2_sq_f64(sa, sb),
+                    _ => {
+                        let diff = a - b;
+                        diff.dot(&diff)
+                    }
+                },
                 _ => panic!("Cannot compute L2 distance between {:?} and {:?}", v1, v2),
             },
             HnswDistance::Cosine => match (v1, v2) {
-                (Vector::F32(a), Vector::F32(b)) => {
-                    if let (Some(sa), Some(sb)) = (a.as_slice(), b.as_slice()) {
-                        if sa.len() == sb.len() {
-                            let mut dot = 0.0f64;
-                            let mut b_norm = 0.0f64;
-                            for (&x, &y) in sa.iter().zip(sb.iter()) {
-                                let xf = x as f64;
-                                let yf = y as f64;
-                                dot += xf * yf;
-                                b_norm += yf * yf;
-                            }
-                            return cosine_distance(v1_norm_sq, b_norm, dot);
-                        }
+                (Vector::F32(a), Vector::F32(b)) => match (a.as_slice(), b.as_slice()) {
+                    (Some(sa), Some(sb)) if sa.len() == sb.len() => {
+                        let (dot, b_norm) = kernels::dot_and_norm_f32(sa, sb);
+                        cosine_distance(v1_norm_sq, b_norm as f64, dot as f64)
                     }
-                    let b_norm = b.dot(b) as f64;
-                    let dot = a.dot(b) as f64;
-                    cosine_distance(v1_norm_sq, b_norm, dot)
-                }
-                (Vector::F64(a), Vector::F64(b)) => {
-                    if let (Some(sa), Some(sb)) = (a.as_slice(), b.as_slice()) {
-                        if sa.len() == sb.len() {
-                            let mut dot = 0.0f64;
-                            let mut b_norm = 0.0f64;
-                            for (&x, &y) in sa.iter().zip(sb.iter()) {
-                                dot += x * y;
-                                b_norm += y * y;
-                            }
-                            return cosine_distance(v1_norm_sq, b_norm, dot);
-                        }
+                    _ => cosine_distance(v1_norm_sq, b.dot(b) as f64, a.dot(b) as f64),
+                },
+                (Vector::F64(a), Vector::F64(b)) => match (a.as_slice(), b.as_slice()) {
+                    (Some(sa), Some(sb)) if sa.len() == sb.len() => {
+                        let (dot, b_norm) = kernels::dot_and_norm_f64(sa, sb);
+                        cosine_distance(v1_norm_sq, b_norm, dot)
                     }
-                    let b_norm = b.dot(b);
-                    let dot = a.dot(b);
-                    cosine_distance(v1_norm_sq, b_norm, dot)
-                }
+                    _ => cosine_distance(v1_norm_sq, b.dot(b), a.dot(b)),
+                },
                 _ => panic!(
                     "Cannot compute cosine distance between {:?} and {:?}",
                     v1, v2
@@ -369,26 +335,16 @@ impl<'r, 's> VectorCache<'r, 's> {
             },
             HnswDistance::InnerProduct => match (v1, v2) {
                 (Vector::F32(a), Vector::F32(b)) => {
-                    let dot = if let (Some(sa), Some(sb)) = (a.as_slice(), b.as_slice()) {
-                        if sa.len() == sb.len() {
-                            sa.iter().zip(sb.iter()).map(|(&x, &y)| x * y).sum::<f32>()
-                        } else {
-                            a.dot(b)
-                        }
-                    } else {
-                        a.dot(b)
+                    let dot = match (a.as_slice(), b.as_slice()) {
+                        (Some(sa), Some(sb)) if sa.len() == sb.len() => kernels::dot_f32(sa, sb),
+                        _ => a.dot(b),
                     };
                     1. - dot as f64
                 }
                 (Vector::F64(a), Vector::F64(b)) => {
-                    let dot = if let (Some(sa), Some(sb)) = (a.as_slice(), b.as_slice()) {
-                        if sa.len() == sb.len() {
-                            sa.iter().zip(sb.iter()).map(|(&x, &y)| x * y).sum::<f64>()
-                        } else {
-                            a.dot(b)
-                        }
-                    } else {
-                        a.dot(b)
+                    let dot = match (a.as_slice(), b.as_slice()) {
+                        (Some(sa), Some(sb)) if sa.len() == sb.len() => kernels::dot_f64(sa, sb),
+                        _ => a.dot(b),
                     };
                     1. - dot
                 }
@@ -1689,19 +1645,7 @@ impl SessionTx<'_> {
         vec_cache: &mut VectorCache<'_, '_>,
     ) -> Result<()> {
         let _search = timer(Counter::HnswSearch, Counter::HnswSearchNs);
-        let q_norm_sq = match vec_cache.distance {
-            HnswDistance::Cosine => match q {
-                Vector::F32(a) => a
-                    .as_slice()
-                    .map(|s| s.iter().map(|&x| (x as f64) * (x as f64)).sum())
-                    .unwrap_or_else(|| a.dot(a) as f64),
-                Vector::F64(a) => a
-                    .as_slice()
-                    .map(|s| s.iter().map(|&x| x * x).sum())
-                    .unwrap_or_else(|| a.dot(a)),
-            },
-            _ => 0.0,
-        };
+        let q_norm_sq = vec_cache.vec_norm_sq(q);
         let mut visited: FxHashSet<CompoundKey> = FxHashSet::default();
         // min queue
         let mut candidates: PriorityQueue<CompoundKey, Reverse<OrderedFloat<f64>>> =
@@ -1769,12 +1713,11 @@ impl SessionTx<'_> {
 
         count(Counter::HnswAdjScan, 1);
         let mut out = Vec::new();
-        for res in idx_handle.scan_prefix_raw(self, &start_tuple) {
-            let (kvec, vvec) = res?;
-            let is_deleted = match hnsw_edge_is_deleted_fast(&vvec) {
+        idx_handle.scan_prefix_raw_visit(self, &start_tuple, &mut |kvec, suffix, vvec| {
+            let is_deleted = match hnsw_edge_is_deleted_fast(vvec) {
                 Some(b) => b,
                 None => {
-                    let vals = try_decode_val_only(&kvec, &vvec)?;
+                    let vals = try_decode_val_only(kvec, vvec)?;
                     if vals.len() < 3 {
                         bail!(
                             "corrupt HNSW edge row: expected at least {} fields, got {}",
@@ -1789,35 +1732,17 @@ impl SessionTx<'_> {
             };
             if is_deleted {
                 count(Counter::HnswAdjIgnored, 1);
-                continue;
+                return Ok(true);
             }
-            let tuple = {
-                let _t = timer(Counter::HnswAdjRows, Counter::HnswAdjDecodeNs);
-                crate::data::tuple::decode_tuple_from_key(&kvec, key_arity)
-            };
-            if tuple.len() < key_arity {
-                bail!(
-                    "corrupt HNSW edge row: expected at least {} key fields, got {}",
-                    key_arity,
-                    tuple.len()
-                );
+            let neighbour_key = decode_edge_destination(suffix, key_len)?;
+            if neighbour_key == *cand_key {
+                return Ok(true);
             }
-            let key_idx = tuple[2 * key_len + 3].get_int().ok_or_else(|| {
-                miette!("corrupt HNSW edge row: vector index is not an integer")
-            })? as usize;
-            let key_subidx = tuple[2 * key_len + 4].get_int().ok_or_else(|| {
-                miette!("corrupt HNSW edge row: vector sub-index is not an integer")
-            })? as i32;
-            let dst_slice = &tuple[key_len + 3..2 * key_len + 3];
-            if dst_slice == cand_key.0.as_slice() && key_idx == cand_key.1 && key_subidx == cand_key.2
-            {
-                continue;
-            }
-            let neighbour_key = (dst_slice.to_vec(), key_idx, key_subidx);
             if !visited.contains(&neighbour_key) {
                 out.push(neighbour_key);
             }
-        }
+            Ok(true)
+        })?;
         Ok(out)
     }
     fn hnsw_get_neighbours<'b>(
@@ -1836,12 +1761,11 @@ impl SessionTx<'_> {
         start_tuple.push(DataValue::from(cand_key.2 as i64));
         count(Counter::HnswAdjScan, 1);
         let mut neighbours = Vec::new();
-        for res in idx_handle.scan_prefix_raw(self, &start_tuple) {
-            let (kvec, vvec) = res?;
-            let (distance, is_deleted) = match hnsw_edge_dist_and_deleted_fast(&vvec) {
+        idx_handle.scan_prefix_raw_visit(self, &start_tuple, &mut |kvec, suffix, vvec| {
+            let (distance, is_deleted) = match hnsw_edge_dist_and_deleted_fast(vvec) {
                 Some(pair) => pair,
                 None => {
-                    let vals = try_decode_val_only(&kvec, &vvec)?;
+                    let vals = try_decode_val_only(kvec, vvec)?;
                     if vals.len() < 3 {
                         bail!(
                             "corrupt HNSW edge row: expected at least {} fields, got {}",
@@ -1860,32 +1784,14 @@ impl SessionTx<'_> {
             };
             if !include_deleted && is_deleted {
                 count(Counter::HnswAdjIgnored, 1);
-                continue;
+                return Ok(true);
             }
-            let tuple = {
-                let _t = timer(Counter::HnswAdjRows, Counter::HnswAdjDecodeNs);
-                crate::data::tuple::decode_tuple_from_key(&kvec, key_arity)
-            };
-            if tuple.len() < key_arity {
-                bail!(
-                    "corrupt HNSW edge row: expected at least {} key fields, got {}",
-                    key_arity,
-                    tuple.len()
-                );
+            let neighbour_key = decode_edge_destination(suffix, key_len)?;
+            if neighbour_key != *cand_key {
+                neighbours.push((neighbour_key, distance));
             }
-            let key_idx = tuple[2 * key_len + 3].get_int().ok_or_else(|| {
-                miette!("corrupt HNSW edge row: vector index is not an integer")
-            })? as usize;
-            let key_subidx = tuple[2 * key_len + 4].get_int().ok_or_else(|| {
-                miette!("corrupt HNSW edge row: vector sub-index is not an integer")
-            })? as i32;
-            let dst_slice = &tuple[key_len + 3..2 * key_len + 3];
-            if dst_slice == cand_key.0.as_slice() && key_idx == cand_key.1 && key_subidx == cand_key.2
-            {
-                continue;
-            }
-            neighbours.push(((dst_slice.to_vec(), key_idx, key_subidx), distance));
-        }
+            Ok(true)
+        })?;
         Ok(neighbours.into_iter())
     }
     fn hnsw_put_fresh_at_levels(
@@ -3093,6 +2999,36 @@ pub(super) fn hnsw_edge_dist_and_deleted_fast(vvec: &[u8]) -> Option<(f64, bool)
     };
     let dist = f64::from_be_bytes(vvec[22..30].try_into().ok()?);
     Some((dist, is_deleted))
+}
+
+/// The destination `(key, field, sub-vector)` of an edge row, decoded from the
+/// part of its key after the scanned source prefix `[level, src..., field,
+/// sub]` (write-path plan, D3: the source half is never decoded). `key_len` is
+/// the base relation's key length. Errors as a corrupt edge row when the
+/// suffix does not hold exactly `key_len + 2` values with integer field and
+/// sub-vector positions.
+pub(super) fn decode_edge_destination(suffix: &[u8], key_len: usize) -> Result<CompoundKey> {
+    let mut vals = {
+        let _t = timer(Counter::HnswAdjRows, Counter::HnswAdjDecodeNs);
+        crate::data::tuple::decode_values_from_key_bytes(suffix, key_len + 2)
+    };
+    if vals.len() != key_len + 2 {
+        bail!(
+            "corrupt HNSW edge row: expected {} key fields, got {}",
+            2 * key_len + 5,
+            key_len + 3 + vals.len()
+        );
+    }
+    let sub = vals[key_len + 1]
+        .get_int()
+        .ok_or_else(|| miette!("corrupt HNSW edge row: vector sub-index is not an integer"))?
+        as i32;
+    let idx = vals[key_len]
+        .get_int()
+        .ok_or_else(|| miette!("corrupt HNSW edge row: vector index is not an integer"))?
+        as usize;
+    vals.truncate(key_len);
+    Ok((vals, idx, sub))
 }
 
 #[inline]
