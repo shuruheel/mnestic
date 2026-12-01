@@ -791,7 +791,9 @@ impl<'s, S: Storage<'s>> Db<S> {
     /// diversified with Maximal Marginal Relevance. Read-only. See
     /// [`crate::HybridSearch`].
     pub fn hybrid_search(&'s self, q: &crate::runtime::hybrid::HybridSearch) -> Result<NamedRows> {
-        if let Some(rows) = crate::runtime::hybrid::execute_hybrid_native(self, q)? {
+        let native = crate::runtime::hybrid::execute_hybrid_native(self, q);
+        self.maintain_fts_stats();
+        if let Some(rows) = native? {
             return Ok(rows);
         }
         let (script, params) = crate::runtime::hybrid::build_hybrid_query(q)?;
@@ -854,6 +856,9 @@ impl<'s, S: Storage<'s>> Db<S> {
         // emitted into the Db ring, on success AND on error — a failed query's
         // warnings are still evidence.
         self.flush_warnings();
+        // The script's transaction has ended; do any persisted-totals upkeep
+        // it asked for.
+        self.maintain_fts_stats();
         res
     }
 
@@ -1250,35 +1255,46 @@ impl<'s, S: Storage<'s>> Db<S> {
     /// rewrites the base and deletes exactly the deltas it summed. Deltas
     /// committed in between stay and still count. Writers are not paused.
     ///
-    /// The engine does not schedule this itself: call it periodically, for
-    /// example every few seconds while writes are flowing. A fold that loses
-    /// a race with another fold or a seed is skipped, not retried. Returns the
-    /// number of indexes folded; 0 when persisted totals are not enabled.
+    /// The engine also folds by itself after scripts (see
+    /// [`Db::set_fts_stats_upkeep`]); calling this periodically moves that
+    /// work off the request path. A fold that loses a race with another fold
+    /// or a seed is skipped, not retried. Returns the number of indexes
+    /// folded; 0 when persisted totals are not enabled.
     pub fn fold_fts_stats(&'s self, min_deltas: usize) -> Result<usize> {
         let Some(epoch) = self.fts_persist.epoch() else {
             return Ok(0);
         };
         let mut folded = 0;
         for idx in self.fts_indexes()? {
-            let plan = {
-                let tx = self.transact()?;
-                crate::fts::persist::plan_fold(&tx, &idx, epoch, min_deltas.max(1))?
-            };
-            let Some(plan) = plan else {
-                continue;
-            };
-            // A lock or commit conflict on the base means a concurrent fold or
-            // seed rewrote it first; skip, the next call folds what remains.
-            let mut tx = self.transact_write()?;
-            if matches!(
-                crate::fts::persist::apply_seed(&mut tx, &idx, epoch, plan),
-                Ok(true)
-            ) && tx.commit_tx().is_ok()
-            {
+            if self.fold_fts_index(&idx, epoch, min_deltas)? {
                 folded += 1;
             }
         }
         Ok(folded)
+    }
+
+    /// Fold one index if it holds at least `min_deltas` deltas. `false` when
+    /// there was nothing to fold or a concurrent fold or seed won the race.
+    fn fold_fts_index(
+        &'s self,
+        idx: &crate::runtime::relation::RelationHandle,
+        epoch: u64,
+        min_deltas: usize,
+    ) -> Result<bool> {
+        let plan = {
+            let tx = self.transact()?;
+            crate::fts::persist::plan_fold(&tx, idx, epoch, min_deltas.max(1))?
+        };
+        let Some(plan) = plan else {
+            return Ok(false);
+        };
+        // A lock or commit conflict on the base means a concurrent fold or
+        // seed rewrote it first; skip, the next call folds what remains.
+        let mut tx = self.transact_write()?;
+        Ok(matches!(
+            crate::fts::persist::apply_seed(&mut tx, idx, epoch, plan),
+            Ok(true)
+        ) && tx.commit_tx().is_ok())
     }
 
     /// Recompute the persisted totals of every full-text index whose records
@@ -1328,6 +1344,72 @@ impl<'s, S: Storage<'s>> Db<S> {
     /// written at close, so the next enabled open resets the records.
     pub fn disable_persisted_fts_stats(&self) {
         self.fts_persist.disable();
+    }
+
+    /// Turn the engine's own upkeep of persisted BM25 totals on (the default)
+    /// or off. With it on, a script that found an index unseeded, or holding
+    /// many unfolded delta records, seeds or folds that index after the
+    /// script's own transaction has ended, in short transactions of its own;
+    /// see `fts/persist.rs`. A host that runs [`Db::seed_fts_stats`] and
+    /// [`Db::fold_fts_stats`] on its own schedule may turn it off.
+    pub fn set_fts_stats_upkeep(&self, on: bool) {
+        self.fts_persist.set_manual(!on);
+    }
+
+    /// Seed or fold the full-text indexes scripts marked for upkeep. Called
+    /// after every script and multi-statement transaction, with no
+    /// transaction of the caller open. Never fails the caller: an error is
+    /// logged and the index is not tried again for a while.
+    pub(crate) fn maintain_fts_stats(&'s self) {
+        thread_local! {
+            static RUNNING: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+        }
+        let Some(epoch) = self.fts_persist.epoch() else {
+            return;
+        };
+        if RUNNING.with(|r| r.get()) {
+            return;
+        }
+        let wanted = self.fts_persist.take_wanted();
+        if wanted.is_empty() {
+            return;
+        }
+        RUNNING.with(|r| r.set(true));
+        let result = (|| -> Result<()> {
+            // Resolve ids against the current catalog: an index dropped since
+            // it was marked is skipped, so no record lands in a dead range.
+            for idx in self.fts_indexes()? {
+                if !wanted.contains(&idx.id) {
+                    continue;
+                }
+                let seeded = {
+                    let tx = self.transact()?;
+                    tx.persisted_fts_doc_stats(&idx)?.is_some()
+                };
+                // Marks are rare (every FOLD_AT deltas), so fold all of them.
+                let done = if seeded {
+                    self.fold_fts_index(&idx, epoch, 1).map(|_| true)
+                } else {
+                    self.seed_fts_index(&idx, epoch, false)
+                };
+                match done {
+                    Ok(true) => {}
+                    Ok(false) => self.fts_persist.upkeep_failed(idx.id),
+                    Err(error) => {
+                        self.fts_persist.upkeep_failed(idx.id);
+                        log::warn!(
+                            "fts.persisted_stats_upkeep: index {} not maintained: {error}",
+                            idx.name
+                        );
+                    }
+                }
+            }
+            Ok(())
+        })();
+        RUNNING.with(|r| r.set(false));
+        if let Err(error) = result {
+            log::warn!("fts.persisted_stats_upkeep: {error}");
+        }
     }
 
     pub fn set_durable_writes(&self, durable: bool) -> bool {

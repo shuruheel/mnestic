@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MPL-2.0
 
-//! Persisted BM25 corpus totals (mnestic fork, opt-in, RocksDB only).
+//! Persisted BM25 corpus totals (mnestic fork, RocksDB only; on by default
+//! since 0.21.0, off with the `persisted_fts_stats: false` open option).
 //!
 //! Without this, a search whose transaction cannot prove the in-memory totals
 //! match its snapshot (after open, or overlapping a write) scans every posting
@@ -24,8 +25,18 @@
 //! until the index is seeded again. Index build and reindex delete the base,
 //! which also leaves the index unseeded. An unseeded index behaves exactly as
 //! without this feature.
+//!
+//! **Upkeep.** The engine keeps the records useful by itself: a search that
+//! finds an index unseeded, or holding [`FOLD_AT`] or more deltas, and a
+//! writer whose deltas to an index reach [`FOLD_AT`] since the last upkeep,
+//! mark that index. After the script finishes and its transaction is gone,
+//! [`crate::Db`] seeds or folds the marked indexes in short transactions of
+//! its own (`Db::maintain_fts_stats`). No thread is started, so dropping the
+//! last handle still closes the store at once. Hosts may still call
+//! `seed_fts_stats` / `fold_fts_stats` themselves, for example to seed right
+//! after open instead of on the first search; concurrent upkeep is safe.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Mutex;
 
@@ -39,6 +50,10 @@ use crate::runtime::transact::SessionTx;
 const BASE_LEN: usize = 32;
 const DELTA_LEN: usize = 24;
 
+/// Deltas at which upkeep folds an index. A totals read costs one range read
+/// over the unfolded deltas, so this bounds that read.
+pub(crate) const FOLD_AT: usize = 256;
+
 /// Shared per-`Db` state. Holds the close hook that writes the marker; it runs
 /// when the last handle to the database is dropped.
 #[derive(Default)]
@@ -46,7 +61,21 @@ pub(crate) struct FtsPersist {
     enabled: AtomicBool,
     epoch: AtomicU64,
     closer: Mutex<Option<Box<dyn FnOnce(u64) + Send>>>,
+    /// What the first enable found; later enables return it unchanged.
+    opened: Mutex<Option<FtsStatsOpen>>,
+    /// Automatic upkeep after each script; on unless a host turns it off.
+    manual: AtomicBool,
+    /// Indexes marked for upkeep, and whether the set may be non-empty.
+    wanted: Mutex<BTreeSet<RelationId>>,
+    any_wanted: AtomicBool,
+    /// Deltas each index's writers committed since its last upkeep mark.
+    written: Mutex<BTreeMap<RelationId, usize>>,
+    /// Indexes whose last automatic seed failed, and when: not retried for
+    /// [`RETRY_AFTER`], so a failing seed cannot add a scan to every search.
+    failed: Mutex<BTreeMap<RelationId, std::time::Instant>>,
 }
+
+const RETRY_AFTER: std::time::Duration = std::time::Duration::from_secs(30);
 
 impl FtsPersist {
     pub(crate) fn epoch(&self) -> Option<u64> {
@@ -55,9 +84,21 @@ impl FtsPersist {
             .then(|| self.epoch.load(Ordering::Acquire))
     }
 
-    pub(crate) fn enable(&self, epoch: u64, closer: Box<dyn FnOnce(u64) + Send>) {
+    /// The outcome of an earlier enable in this process, if any.
+    pub(crate) fn opened(&self) -> Option<FtsStatsOpen> {
+        self.epoch()?;
+        *self.opened.lock().unwrap_or_else(|p| p.into_inner())
+    }
+
+    pub(crate) fn enable(
+        &self,
+        epoch: u64,
+        outcome: FtsStatsOpen,
+        closer: Box<dyn FnOnce(u64) + Send>,
+    ) {
         self.epoch.store(epoch, Ordering::Release);
         *self.closer.lock().unwrap_or_else(|p| p.into_inner()) = Some(closer);
+        *self.opened.lock().unwrap_or_else(|p| p.into_inner()) = Some(outcome);
         self.enabled.store(true, Ordering::Release);
     }
 
@@ -66,6 +107,73 @@ impl FtsPersist {
     pub(crate) fn disable(&self) {
         self.enabled.store(false, Ordering::Release);
         self.closer.lock().unwrap_or_else(|p| p.into_inner()).take();
+        *self.opened.lock().unwrap_or_else(|p| p.into_inner()) = None;
+    }
+
+    /// Turn automatic upkeep off (`true`) or back on (`false`).
+    pub(crate) fn set_manual(&self, manual: bool) {
+        self.manual.store(manual, Ordering::Release);
+    }
+
+    /// Mark an index for upkeep after the current script.
+    pub(crate) fn want(&self, id: RelationId) {
+        if self.manual.load(Ordering::Acquire) {
+            return;
+        }
+        {
+            let mut failed = self.failed.lock().unwrap_or_else(|p| p.into_inner());
+            if let Some(at) = failed.get(&id) {
+                if at.elapsed() < RETRY_AFTER {
+                    return;
+                }
+                failed.remove(&id);
+            }
+        }
+        self.wanted
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .insert(id);
+        self.any_wanted.store(true, Ordering::Release);
+    }
+
+    /// Count one committed delta; marks the index every [`FOLD_AT`] deltas.
+    pub(crate) fn wrote(&self, id: RelationId) {
+        if self.manual.load(Ordering::Acquire) {
+            return;
+        }
+        let due = {
+            let mut written = self.written.lock().unwrap_or_else(|p| p.into_inner());
+            let n = written.entry(id).or_default();
+            *n += 1;
+            if *n >= FOLD_AT {
+                *n = 0;
+                true
+            } else {
+                false
+            }
+        };
+        if due {
+            self.want(id);
+        }
+    }
+
+    /// Record an automatic seed or fold that did not complete.
+    pub(crate) fn upkeep_failed(&self, id: RelationId) {
+        self.failed
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .insert(id, std::time::Instant::now());
+    }
+
+    /// Take every marked index, or nothing when upkeep is off or none is due.
+    pub(crate) fn take_wanted(&self) -> BTreeSet<RelationId> {
+        if self.manual.load(Ordering::Acquire)
+            || self.epoch().is_none()
+            || !self.any_wanted.swap(false, Ordering::AcqRel)
+        {
+            return BTreeSet::new();
+        }
+        std::mem::take(&mut *self.wanted.lock().unwrap_or_else(|p| p.into_inner()))
     }
 }
 
@@ -237,8 +345,12 @@ impl<'a> SessionTx<'a> {
         };
         let records = self.read_fts_records(idx, epoch)?;
         let Some(base) = records.base.filter(|b| b.epoch == epoch) else {
+            self.fts_persist.want(idx.id);
             return Ok(None);
         };
+        if records.delta_keys.len() >= FOLD_AT {
+            self.fts_persist.want(idx.id);
+        }
         let (pt, pd) = self
             .fts_pending
             .get(&idx.id)
@@ -259,6 +371,7 @@ impl<'a> SessionTx<'a> {
                 idx.name,
                 records.malformed
             );
+            self.fts_persist.want(idx.id);
             return Ok(None);
         }
         Ok(Some((tokens as u64, docs as u64)))
@@ -302,6 +415,9 @@ impl<'a> SessionTx<'a> {
             val.extend((tokens as u64).to_be_bytes());
             val.extend((docs as u64).to_be_bytes());
             self.store_tx.put(&key, &val)?;
+            // Counted before the commit: a failed commit only brings the
+            // next upkeep mark forward.
+            self.fts_persist.wrote(idx.id);
         }
         Ok(())
     }

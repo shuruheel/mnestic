@@ -32,7 +32,21 @@ const CURRENT_STORAGE_VERSION: u64 = 3;
 /// This is currently the fastest persistent storage and it can
 /// sustain huge concurrency.
 /// Supports concurrent readers and writers.
+///
+/// Persisted BM25 corpus totals are on (see
+/// [`Db::enable_persisted_fts_stats`]); [`new_cozo_rocksdb_without_fts_stats`]
+/// opens without them.
 pub fn new_cozo_rocksdb(path: impl AsRef<Path>) -> Result<Db<RocksDbStorage>> {
+    let ret = new_cozo_rocksdb_without_fts_stats(path)?;
+    ret.enable_persisted_fts_stats()?;
+    Ok(ret)
+}
+
+/// [`new_cozo_rocksdb`] without persisted BM25 corpus totals: a full-text
+/// search that cannot reuse in-memory totals (the first after open, or one
+/// overlapping a write) scans the index's postings for them. Records an
+/// earlier run left on disk are distrusted by the next open that enables them.
+pub fn new_cozo_rocksdb_without_fts_stats(path: impl AsRef<Path>) -> Result<Db<RocksDbStorage>> {
     let db_builder = prepare_db_builder(path.as_ref())?;
     let db = db_builder.build()?;
 
@@ -51,7 +65,20 @@ pub fn new_cozo_rocksdb(path: impl AsRef<Path>) -> Result<Db<RocksDbStorage>> {
 /// live shared object cannot be expressed in an INI file); the override is
 /// logged loudly with both capacities, never applied silently. Everything
 /// else in the options file is honored as usual.
+///
+/// Persisted BM25 corpus totals are on, as with [`new_cozo_rocksdb`]; a host
+/// that wants them off calls [`Db::disable_persisted_fts_stats`] before any
+/// write.
 pub fn new_cozo_rocksdb_with_memory(
+    path: impl AsRef<Path>,
+    memory: &RocksMemoryResources,
+) -> Result<Db<RocksDbStorage>> {
+    let ret = open_with_memory(path, memory)?;
+    ret.enable_persisted_fts_stats()?;
+    Ok(ret)
+}
+
+pub(crate) fn open_with_memory(
     path: impl AsRef<Path>,
     memory: &RocksMemoryResources,
 ) -> Result<Db<RocksDbStorage>> {
@@ -267,8 +294,11 @@ impl RocksDbStorage {
 }
 
 impl Db<RocksDbStorage> {
-    /// Turn on persisted BM25 corpus totals (mnestic fork, opt-in; see
-    /// `fts/persist.rs`). Call right after opening, before other work.
+    /// Turn on persisted BM25 corpus totals (mnestic fork; see
+    /// `fts/persist.rs`). [`new_cozo_rocksdb`] and
+    /// [`new_cozo_rocksdb_with_memory`] already call this, and a second call
+    /// returns the first call's outcome, so hosts need it only after
+    /// [`new_cozo_rocksdb_without_fts_stats`].
     ///
     /// The records written by an earlier run are trusted only if nothing has
     /// written to the store since that run's clean close: the marker written
@@ -278,6 +308,11 @@ impl Db<RocksDbStorage> {
     /// [`Db::seed_fts_stats`] runs.
     pub fn enable_persisted_fts_stats(&self) -> Result<crate::fts::persist::FtsStatsOpen> {
         use crate::fts::persist::{decode_marker, encode_marker, marker_key, FtsStatsOpen};
+        // Already on (the open path enables it by default): report what the
+        // first enable found instead of starting a new epoch.
+        if let Some(outcome) = self.fts_persist.opened() {
+            return Ok(outcome);
+        }
         let current = self.db.db.latest_sequence_number();
         let marker = {
             let tx = self.db.transact(false)?;
@@ -290,6 +325,7 @@ impl Db<RocksDbStorage> {
         let storage = self.db.clone();
         self.fts_persist.enable(
             epoch,
+            outcome,
             Box::new(move |epoch| {
                 // The marker records the sequence number its own write will
                 // produce. If that prediction is wrong, the next open sees a

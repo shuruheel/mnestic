@@ -1,4 +1,4 @@
-"""Persisted BM25 totals from Python: opt-in, seeding, and unchanged ranking.
+"""Persisted BM25 totals from Python: on by default, seeding, unchanged ranking.
 
 Without persisted totals, a full-text search that starts while a write to the
 same index is in progress recomputes the corpus totals by scanning every posting.
@@ -34,21 +34,21 @@ def build(db):
 
 
 class FtsPersistedStats(unittest.TestCase):
-    def test_rocksdb_opt_in_seeds_and_keeps_ranking(self):
+    def test_rocksdb_default_seeds_and_keeps_ranking(self):
         if "rocksdb" not in os.environ.get("MNESTIC_TEST_BACKENDS", "mem,sqlite,rocksdb").split(","):
             self.skipTest("rocksdb not in MNESTIC_TEST_BACKENDS")
         with tempfile.TemporaryDirectory() as directory:
-            plain = CozoDbPy("rocksdb", directory + "/plain", "{}")
+            plain = CozoDbPy("rocksdb", directory + "/plain", '{"persisted_fts_stats": false}')
             persisted = CozoDbPy("rocksdb", directory + "/persisted", "{}")
             try:
+                # The open already enabled them; this reports its outcome.
                 self.assertEqual(persisted.enable_persisted_fts_stats(), "reset")
                 run_plain = build(plain)
                 run_persisted = build(persisted)
-                self.assertEqual(persisted.seed_fts_stats(), 1)
-                # Seeded indexes need no second seed.
-                self.assertEqual(persisted.seed_fts_stats(), 0)
                 # Scores depend on corpus totals, so equal scores mean equal totals.
                 self.assertEqual(run_persisted(SEARCH), run_plain(SEARCH))
+                # That first search seeded the index, so a seed finds nothing to do.
+                self.assertEqual(persisted.seed_fts_stats(), 0)
                 # Totals stay exact across later writes and deletes.
                 for run in (run_plain, run_persisted):
                     run("?[id,body] <- $rows :put doc {id=>body}", {"rows": MORE})
