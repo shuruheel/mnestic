@@ -59,6 +59,32 @@ provenance and licensing.
   path. `cozo-core/src/fts/indexing.rs`, `storage/mod.rs`, `storage/rocks.rs`;
   guarded by `cozo-core/tests/fts_topk.rs`, which compares both paths on mem,
   SQLite and RocksDB.
+
+- **Cheaper HNSW inserts: one distance kernel, batched reads in write
+  transactions, and copy-free edge scans.** Write-path plan, batch W1. On the
+  `hnsw_ab` harness (20,000 clustered vectors, `m: 16`, `ef_construction: 50`,
+  100-row statements, RocksDB, two seeds) an insert costs about 7% less at 384
+  dimensions and 18% less at 1,536, on plain and transaction-time relations,
+  with recall@10 unchanged within run-to-run noise.
+  - Every HNSW distance (insert, search, repair, exact scan, bulk build) uses
+    one eight-accumulator kernel (`runtime/hnsw/kernels.rs`). The incremental
+    path's old scalar loop widened each `f32` to `f64`; the kernel alone is
+    about 40% faster. `f32` vectors are now summed in `f32`, as the bulk
+    builder always did, so returned distances can differ in their last bits;
+    a vector's distance to itself stays exactly 0, and a vector whose sums
+    overflow is maximally distant (2.0) instead of NaN.
+  - Inside a write transaction a non-locking `multi_get` is one RocksDB
+    `Transaction::MultiGet` (own write batch first, then the database) instead
+    of a loop of single gets: 9–20% less per batch. Locking reads keep the
+    per-key loop. New bridge call `Tx::multi_get` in mnestic-rocks, which must
+    publish first.
+  - Adjacency scans lend each edge row's key and value from the iterator
+    instead of copying them (`StoreTx::range_visit`, shared with the full-text
+    top-k change above) and decode only the
+    destination half of the key.
+  `runtime/hnsw.rs`, `hnsw_build.rs`, `hnsw/repair.rs`, `storage/rocks.rs`,
+  `runtime/relation.rs`; `cozorocks/bridge/tx.h`, `src/bridge/tx.rs`.
+
 - **Persisted BM25 corpus totals are on by default for RocksDB, and the engine
   maintains them itself.** Until now a host had to call
   `enable_persisted_fts_stats()` after open and then run `seed_fts_stats()` and
