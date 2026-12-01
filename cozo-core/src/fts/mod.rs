@@ -63,6 +63,27 @@ thread_local! {
     /// Per-thread count of searches ranked by the top-k path. Diagnostic test
     /// support, not a stable API.
     pub static FTS_TOPK_SEARCHES: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+
+    /// B3 prototype: when `true`, top-k searches on this thread skip MaxScore
+    /// pruning and merge every posting, as before it existed. Lets one binary
+    /// time both paths. Diagnostic support, not a stable API.
+    pub static FTS_DISABLE_MAXSCORE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+
+    /// MaxScore's short-list length on this thread: lists up to this many
+    /// postings are read whole in its first phase (default 2048). A tuning
+    /// and test knob, not a stable API.
+    pub static FTS_MAXSCORE_SHORT_LIST: std::cell::Cell<u64> = const { std::cell::Cell::new(2048) };
+
+    /// Per-thread count of top-k searches ranked with MaxScore pruning.
+    pub static FTS_MAXSCORE_SEARCHES: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+
+    /// Per-thread count of full posting-list scans made to count a term's
+    /// statistics (cache misses: a first use, or a use after a write).
+    pub static FTS_TERM_STAT_SCANS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+
+    /// Per-thread count of point lookups MaxScore made into non-essential
+    /// terms' postings.
+    pub static FTS_MAXSCORE_PROBES: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
 }
 
 #[derive(Debug, Clone, PartialEq, serde_derive::Serialize, serde_derive::Deserialize)]
