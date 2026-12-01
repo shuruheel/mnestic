@@ -151,7 +151,10 @@ pub(crate) mod fts;
 /// invisible in results). Hidden from docs; no stability guarantee.
 #[doc(hidden)]
 pub use fts::persist::{FtsStatsCheck, FtsStatsOpen};
-pub use fts::{FTS_BASE_ROW_FETCHES, FTS_DOC_STATS_SCANS, FTS_LITERAL_SCANS};
+pub use fts::{
+    FTS_BASE_ROW_FETCHES, FTS_DOC_STATS_SCANS, FTS_FORCE_EXHAUSTIVE, FTS_LITERAL_SCANS,
+    FTS_TOPK_SEARCHES,
+};
 
 /// Full-text hits skipped since the process started because the row they
 /// pointed to no longer exists (dangling postings). A healthy index never

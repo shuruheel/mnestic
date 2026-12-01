@@ -317,6 +317,29 @@ pub trait StoreTx<'s>: Sync {
     where
         's: 'a;
 
+    /// Visit the rows of a range in ascending key order (mnestic fork).
+    /// `lower` is inclusive, `upper` exclusive; `visit` returns `false` to
+    /// stop. Backends that can lend their buffers override this so a scan
+    /// that needs only a few bytes of each row copies nothing; the default
+    /// goes through [`Self::range_scan`].
+    fn range_visit<'a>(
+        &'a self,
+        lower: &[u8],
+        upper: &[u8],
+        visit: &mut dyn FnMut(&[u8], &[u8]) -> Result<bool>,
+    ) -> Result<()>
+    where
+        's: 'a,
+    {
+        for item in self.range_scan(lower, upper) {
+            let (k, v) = item?;
+            if !visit(&k, &v)? {
+                break;
+            }
+        }
+        Ok(())
+    }
+
     /// Scan for all rows. The rows are required to be in ascending order.
     fn total_scan<'a>(&'a self) -> Box<dyn Iterator<Item = Result<(Vec<u8>, Vec<u8>)>> + 'a>
     where
