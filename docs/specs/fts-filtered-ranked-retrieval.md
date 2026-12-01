@@ -1,6 +1,6 @@
 # Filtered ranked full-text retrieval
 
-Status: **DRAFT v2, 2026-12-01; owner approval required. Not approved.**
+Status: **DRAFT v3, 2026-12-01; owner approval required. Not approved.**
 Covers mnestic and its adoption in mindgraph-rs. Roadmap row: MNESTIC-ROADMAP E7.
 
 Provenance:
@@ -13,8 +13,10 @@ Provenance:
 - Pass 4 (prior art, 2026-12-01): Lucene, Elasticsearch, Vespa, Tantivy. D1 changed from
   post-filter rounds to admission-time filtering; v1's D3 (copying filter columns into
   `node_search`) was replaced by D2's engine lookup.
-- Pass 5 (simplification): applied in v2 (see Rejected alternatives). The v2 decisions D1
-  and D2 have not had a second panel pass.
+- Pass 5 (simplification): applied in v2 (see Rejected alternatives).
+- Pass 3, round 2 (2026-12-01, on v2's D1 and D2): no blockers; 4 major, 5 minor, all
+  folded in v3 (lookup on every filter path, as-of and key rules, an exact read budget
+  with a switch to score-order fetching, cancellation inside term scans).
 
 ## Problem
 
@@ -77,21 +79,33 @@ Seam: `fts_search_topk` (`indexing.rs:941`), its offer point (`fts_topk_offer`, 
   read, so batching never admits a document the heap would refuse.
 - The heap's threshold therefore reflects passing documents only (prior art: Lucene
   applies FILTER clauses and live docs inside scoring, `MaxScoreBulkScorer`; Elasticsearch
-  offers `post_filter` only for aggregations). In key order, admissions number about
-  `k × (1 + ln(M/k))` for M matches (about 120 for k = 10, M = 400,000), plus the
-  rejected ones; a filter passing a share p of documents costs roughly 1/p times more.
+  offers `post_filter` only for aggregations).
+- **Cost.** With document keys independent of score (random UUIDs in MindGraph), a filter
+  passing a share p costs about `(k/p) × (1 + ln(pM/k))` admission reads for M matches:
+  about 116 for k = 10, M = 400,000, p = 1, and about 160 at p = 0.7. The exhaustive path
+  reads about `k/p` rows (it fetches in score order), so admission does
+  `1 + ln(pM/k)` times more reads: about 7,000 against 1,000 at p = 0.01. Worst cases (keys
+  ordered like scores, or a filter rejecting the top scorers) read all M.
+- **Read budget, exact switch.** When admission reads exceed `8 × k`, or rejected
+  admissions exceed admitted ones, admission stops. The merge continues without reads,
+  collecting every document that could still beat the current threshold of passing
+  documents; these are sorted (score descending, key ascending) and fetched in score
+  order from the postings already in memory, with the filter, until k pass. No re-scan;
+  the result is unchanged (the same total order).
 - The heap's rows are returned best first; their base rows are already read, so
   `fts_fetch_ranked` is not called for filtered atoms.
 - Unfiltered atoms keep today's heap and fetch. On a dangling-posting shortfall, the
   merge re-runs from the postings already in memory with admission-time reads, instead of
-  the exhaustive re-scan (S8).
+  the exhaustive re-scan (S8); the postings therefore outlive the first pass.
 - Order: score descending, then document key ascending, as on the exhaustive path (S6).
   Summation stays in query-term order. Scores are unchanged.
 - A filter that errors fails the query. Admission evaluates the filter on documents the
   exhaustive path might never reach, so a filter that errors only on such a document fails
-  here and succeeds there; I1 is stated for filters that do not error.
-- `fts_search` receives the caller's `Poison` (S11) and checks it every 65,536 postings in
-  the merge and at each admission batch, so a long search honours cancel and deadline.
+  here and succeeds there; I1 is stated for deterministic filters that do not error.
+- `fts_search` receives the caller's `Poison` (S11; `ra.rs` clones it before moving it
+  into `parent.iter`) and checks it every 65,536 postings in each term scan
+  (`fts_term_postings` and the exhaustive scan), every 65,536 documents in the merge, and
+  at each admission batch, so a long search honours cancel and deadline.
   Charging the postings to the query memory budget is a separate change to
   `docs/specs/memory-budget.md` (the postings already held in `TermPostings` are the
   dominant allocation and are uncharged today).
@@ -99,23 +113,37 @@ Seam: `fts_search_topk` (`indexing.rs:941`), its offer point (`fts_topk_offer`, 
 
 ### D2 — Engine: keyed lookup for the filter (mnestic)
 
-An FTS atom may name a stored relation whose key has the base relation's key arity and
-types. For each admitted document the engine reads that relation's row by the document's
-key, in the same snapshot, and binds the listed columns for `filter:` only (they are not
-output):
+An FTS atom may name a stored relation keyed like its base relation, and columns of that
+relation that `filter:` may use:
 
 ```cozoscript
 ~node_search:search_text_fts{ uid |
     query: $q, k: $k, bind_score: score,
-    lookup: *node{node_type, layer, tombstone_at},
+    lookup: 'node', lookup_bind: ['node_type', 'layer', 'tombstone_at'],
     filter: tombstone_at == 0.0 && node_type != 'Chunk' }
 ```
 
-- A document with no lookup row fails the filter (counted, like a dangling posting).
-- The grammar above is provisional; the implementer confirms it against the atom parser
-  (`data/program.rs` FTS options) and may change the spelling, not the semantics.
-- This is generic mechanism: a keyed semi-join evaluated at admission. The engine learns
-  nothing about MindGraph's schema.
+- **Grammar.** Two constant options, evaluated like `candidates:` (`program.rs:1578-1620`;
+  options are `ident: expr`, `cozoscript.pest:69`, so a relation atom cannot be an option
+  value). `lookup` without `filter` is an error.
+- **Resolution** (in `SearchInput::normalize`, which has the transaction and the access
+  check, `program.rs:1910-1916`): the relation must exist and be readable; its logical key
+  (`index_key_len`, `relation.rs:577-582`) must equal the base relation's in length, with
+  equal column types and no coercion; a Validity-keyed lookup is rejected.
+- **Binding.** Lookup columns are filter-local names, appended to the filter's bindings
+  after the atom's own bindings, score and spans, and cut off before output. A name equal
+  to one of the atom's bindings is a compile error; lookup names never join with outer
+  variables.
+- **Reading.** The lookup row is read with `get_current_batch`, in the atom's snapshot,
+  wherever the filter runs: at admission (D1) and in `fts_fetch_ranked` (the exhaustive
+  path, shapes outside S5, and `FTS_FORCE_EXHAUSTIVE`, I1's reference).
+- **As-of.** A lookup reads current belief. A query with `:as_of` whose FTS atom names a
+  transaction-time lookup relation fails with `search::as_of_unsupported`;
+  `apply_as_of_default` inspects the lookup option (`program.rs:1077-1090`).
+- **Missing rows.** A document with no lookup row fails the filter and is counted in its
+  own counter and diagnostic naming the lookup relation, not as a dangling posting.
+- This is generic mechanism: a keyed semi-join evaluated with the filter. The engine
+  learns nothing about MindGraph's schema.
 
 ### D3 — rs: `/retrieve text` filters move into the atoms, k = limit (mindgraph-rs)
 
@@ -123,7 +151,7 @@ Seam: `query_fts_search` in rs `cozo.rs`.
 
 - The two `node` atoms take `filter:` with `tombstone_at == 0.0` and the type, layer and
   exclusion conditions now applied after the join (S1), and `k: limit`. The `node_search`
-  atom takes the same filter through `lookup: *node{…}` (D2) and `k: limit`.
+  atom takes the same filter through `lookup: 'node'` (D2) and `k: limit`.
 - `score >= $min_score` may stay after the atom (ranking is by score, so it removes only
   the lowest survivors) or move into `filter:` (S7).
 - Exact scope stays `candidates:`; the post-join scope rules are then redundant (the
@@ -175,7 +203,7 @@ scores.
 
 ## Invariants
 
-- I1. For any query and a filter that does not error, a filtered top-k returns the same
+- I1. For any query and a deterministic filter that does not error, a filtered top-k returns the same
   rows, order and scores as the exhaustive path (`FTS_FORCE_EXHAUSTIVE`, `fts/mod.rs:61`)
   on the same snapshot.
 - I2. A filtered atom returns k rows whenever at least k matches pass; fewer only when
@@ -191,12 +219,17 @@ scores.
 
 - A1 (engine, property): random corpora, OR queries, filters and lookups; filtered top-k
   equals the exhaustive path (I1), with ties, repeated terms, boosters, dangling postings,
-  missing lookup rows, and a filter rejecting everything.
+  missing lookup rows (the reference path evaluates the same lookup), and a filter
+  rejecting everything; an `:as_of` query with a transaction-time lookup fails; lookup
+  key-shape mismatches fail at compile time.
 - A2 (engine): k rows when k pass; all passing rows when fewer pass (I2).
-- A3 (engine): cancel and deadline interrupt a merge over a term matching every document.
+- A3 (engine): cancel and deadline interrupt a search over a term matching every
+  document; overshoot past the deadline is measured on a single-term scan.
 - A4 (engine, timing, `fts_topk` harness on its stop-word corpus): filters passing 70%,
-  1% and 0.1% of documents; filtered top-k is within 1.5× of unfiltered top-k at 70%, and
-  no slower than `FTS_FORCE_EXHAUSTIVE` at 1% and 0.1%.
+  1% and 0.1% of documents, and an adversarial case with score rising in key order;
+  filtered top-k is within 1.5× of unfiltered top-k at 70%, and no slower than
+  `FTS_FORCE_EXHAUSTIVE` in the other three (the read budget's switch guarantees the
+  bound).
 - A5 (rs, on the owner's-graph copy): the 40 rank-eval queries in all four forms through
   `/retrieve text` return identical uids, order and scores before and after D3 (I4); the
   shortfall counter stays at 0.
@@ -272,6 +305,12 @@ filter sees the bound score (S7); `fts_search`'s two callers (S11); TxTime form 
 `node_search` (S3); D4 delta read cost (deltas keyed by term); MaxScore under a filter
 (threshold from passing documents); summation order and `df` source (D4 exactness);
 bounds per query, `k1 ≥ 0` (D4); D5 stores summaries, not scores.
+
+Round 2 (v2's D1, D2), all folded: lookup on every filter path; as-of with a
+transaction-time lookup rejected; logical-key and type rules; cost restated against the
+exhaustive path with an exact read-budget switch; cancellation inside term scans;
+constant-option grammar; filter-local lookup names; separate missing-row counter;
+deterministic filters in I1.
 
 Rejected: none. Superseded by the redesign: v1-D3-specific findings on TxTime migration,
 import/restore and repair (no longer apply; D2 reads `node` directly).
