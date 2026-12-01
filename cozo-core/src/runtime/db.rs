@@ -1374,6 +1374,10 @@ impl<'s, S: Storage<'s>> Db<S> {
         if wanted.is_empty() {
             return;
         }
+        let _upkeep = crate::counters::timer(
+            crate::counters::Counter::FtsUpkeep,
+            crate::counters::Counter::FtsUpkeepNs,
+        );
         RUNNING.with(|r| r.set(true));
         let result = (|| -> Result<()> {
             // Resolve ids against the current catalog: an index dropped since

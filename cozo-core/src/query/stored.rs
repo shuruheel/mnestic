@@ -15,6 +15,7 @@ use pest::Parser;
 use smartstring::{LazyCompact, SmartString};
 use thiserror::Error;
 
+use crate::counters::{timer, Counter};
 use crate::data::expr::{eval_bytecode, eval_bytecode_pred, Bytecode, Expr};
 use crate::data::program::{FixedRuleApply, InputInlineRulesOrFixed, InputProgram, RelationOp};
 use crate::data::relation::{ColumnDef, NullableColType, StoredRelationMetadata};
@@ -252,6 +253,7 @@ impl<'a> SessionTx<'a> {
         force_collect: &str,
         span: SourceSpan,
     ) -> Result<()> {
+        let _stmt = timer(Counter::StmtPut, Counter::StmtPutNs);
         // Graph-projection dirty-set hook (spec §3.4 row 1). At function entry,
         // so it also covers the `buffer_tt_puts` early return below.
         self.mark_dirty(relation_store);

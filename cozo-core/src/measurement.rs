@@ -57,6 +57,9 @@ pub struct Trace {
     pub end_ns: u64,
     pub overflow: bool,
     pub events: Vec<Event>,
+    /// Write-path operation counters recorded during the capture, by label
+    /// (non-zero only); see `counters.rs` for what each one counts.
+    pub counters: std::collections::BTreeMap<&'static str, u64>,
 }
 
 #[derive(Default)]
@@ -76,6 +79,7 @@ impl Drop for CaptureGuard {
             s.active = false;
             s.enabled = false;
         });
+        crate::counters::imp::stop();
     }
 }
 
@@ -93,9 +97,12 @@ pub fn capture<T>(operation_id: u64, enabled: bool, f: impl FnOnce() -> T) -> (T
         s.enabled = enabled;
     });
     let guard = CaptureGuard;
+    crate::counters::imp::reset(enabled);
     let start_ns = now_ns();
     let output = f();
     let end_ns = now_ns();
+    crate::counters::imp::stop();
+    let counters = crate::counters::imp::snapshot();
     let (events, overflow) = STATE.with(|s| {
         let mut s = s.borrow_mut();
         (std::mem::take(&mut s.events), s.overflow)
@@ -110,8 +117,39 @@ pub fn capture<T>(operation_id: u64, enabled: bool, f: impl FnOnce() -> T) -> (T
             end_ns,
             overflow,
             events,
+            counters,
         },
     )
+}
+
+/// Nanoseconds per call of the HNSW distance kernel (cosine, `F32`) at `dim`
+/// dimensions, averaged over `iters` calls on fixed pseudo-random vectors.
+/// Lets a harness turn the `hnsw.dist` count into time without timing every
+/// call. The query norm is precomputed, as on the search path.
+pub fn hnsw_distance_kernel_ns(dim: usize, iters: usize) -> f64 {
+    use crate::data::value::Vector;
+    use crate::parse::sys::HnswDistance;
+    let mut x = 0x9e37_79b9_7f4a_7c15u64;
+    let mut next = || {
+        x ^= x << 13;
+        x ^= x >> 7;
+        x ^= x << 17;
+        (x >> 40) as f32 / (1u64 << 24) as f32 - 0.5
+    };
+    let vecs: Vec<Vector> = (0..64)
+        .map(|_| Vector::F32(ndarray::Array1::from_iter((0..dim).map(|_| next()))))
+        .collect();
+    let cache = crate::runtime::hnsw::VectorCache::new(HnswDistance::Cosine);
+    let q = &vecs[0];
+    let q_norm = cache.bench_norm_sq(q);
+    let start = Instant::now();
+    let mut acc = 0.0f64;
+    for i in 0..iters {
+        acc += cache.bench_dist_with_norm(q, q_norm, &vecs[1 + i % 63]);
+    }
+    let ns = start.elapsed().as_nanos() as f64 / iters.max(1) as f64;
+    std::hint::black_box(acc);
+    ns
 }
 
 fn record(event: Event) {

@@ -14,6 +14,7 @@ use miette::{bail, ensure, Diagnostic, Result};
 use smartstring::{LazyCompact, SmartString};
 use thiserror::Error;
 
+use crate::counters::{timer, Counter};
 use crate::data::expr::{eval_bytecode, eval_bytecode_pred};
 use crate::data::tuple::{Tuple, TupleT};
 use crate::data::value::DataValue;
@@ -456,6 +457,7 @@ impl SessionTx<'_> {
     /// candidate searches on this transaction's open snapshot BEFORE acquiring
     /// `tt_commit_queue` / `tt_commit_lock`.
     pub(crate) fn prewarm_tt_hnsw_outside_lock(&self) -> Result<PrewarmedTtHnsw> {
+        let _t = timer(Counter::TtPrewarm, Counter::TtPrewarmNs);
         let mut out = PrewarmedTtHnsw {
             pre_seq: self.tt_pre_seq,
             attached: BTreeMap::new(),
@@ -661,6 +663,7 @@ impl SessionTx<'_> {
         touched: &BTreeMap<u64, TouchedRelation>,
         prewarm: &mut PrewarmedTtHnsw,
     ) -> Result<()> {
+        let _t = timer(Counter::TtMaintain, Counter::TtMaintainNs);
         for entry in touched.values() {
             if entry.old.is_empty() || !has_search_indexes(&entry.handle) {
                 continue;

@@ -19,6 +19,7 @@ use std::sync::Arc;
 use itertools::Itertools;
 use miette::{bail, Result};
 
+use crate::counters::{counted, timer, Counter};
 use crate::data::tuple::{check_key_for_validity, Tuple};
 use crate::data::value::ValidityTs;
 use crate::runtime::relation::{try_decode_tuple_from_kv, try_extend_tuple_from_v};
@@ -85,6 +86,7 @@ pub enum MemTx<'s> {
 
 impl<'s> StoreTx<'s> for MemTx<'s> {
     fn get(&self, key: &[u8], _for_update: bool) -> Result<Option<Vec<u8>>> {
+        let _t = timer(Counter::StoreGet, Counter::StoreGetNs);
         Ok(match self {
             MemTx::Reader(rdr) => rdr.get(key).cloned(),
             MemTx::Writer(wtr, cache) => match cache.get(key) {
@@ -95,6 +97,7 @@ impl<'s> StoreTx<'s> for MemTx<'s> {
     }
 
     fn put(&mut self, key: &[u8], val: &[u8]) -> Result<()> {
+        let _t = timer(Counter::StorePut, Counter::StorePutNs);
         match self {
             MemTx::Reader(_) => {
                 bail!("write in read transaction")
@@ -115,6 +118,7 @@ impl<'s> StoreTx<'s> for MemTx<'s> {
     }
 
     fn del(&mut self, key: &[u8]) -> Result<()> {
+        let _t = timer(Counter::StoreDel, Counter::StoreDelNs);
         match self {
             MemTx::Reader(_) => {
                 bail!("write in read transaction")
@@ -146,6 +150,7 @@ impl<'s> StoreTx<'s> for MemTx<'s> {
     }
 
     fn exists(&self, key: &[u8], _for_update: bool) -> Result<bool> {
+        let _t = timer(Counter::StoreGet, Counter::StoreGetNs);
         Ok(match self {
             MemTx::Reader(rdr) => rdr.contains_key(key),
             MemTx::Writer(wtr, cache) => match cache.get(key) {
@@ -184,17 +189,18 @@ impl<'s> StoreTx<'s> for MemTx<'s> {
     where
         's: 'a,
     {
+        let _seek = timer(Counter::StoreSeek, Counter::StoreSeekNs);
         match self {
-            MemTx::Reader(rdr) => Box::new(
+            MemTx::Reader(rdr) => Box::new(counted(
                 rdr.range(lower.to_vec()..upper.to_vec())
                     .map(|(k, v)| try_decode_tuple_from_kv(k, v, None)),
-            ),
-            MemTx::Writer(wtr, cache) => Box::new(CacheIter {
+            )),
+            MemTx::Writer(wtr, cache) => Box::new(counted(CacheIter {
                 change_iter: cache.range(lower.to_vec()..upper.to_vec()).fuse(),
                 db_iter: wtr.range(lower.to_vec()..upper.to_vec()).fuse(),
                 change_cache: None,
                 db_cache: None,
-            }),
+            })),
         }
     }
 
@@ -204,21 +210,22 @@ impl<'s> StoreTx<'s> for MemTx<'s> {
         upper: &[u8],
         valid_at: ValidityTs,
     ) -> Box<dyn Iterator<Item = Result<Tuple>> + 'a> {
+        let _seek = timer(Counter::StoreSeek, Counter::StoreSeekNs);
         match self {
-            MemTx::Reader(stored) => Box::new(SkipIterator {
+            MemTx::Reader(stored) => Box::new(counted(SkipIterator {
                 inner: stored,
                 upper: upper.to_vec(),
                 valid_at,
                 next_bound: lower.to_vec(),
                 size_hint: None,
-            }),
-            MemTx::Writer(stored, delta) => Box::new(SkipDualIterator {
+            })),
+            MemTx::Writer(stored, delta) => Box::new(counted(SkipDualIterator {
                 stored,
                 delta,
                 upper: upper.to_vec(),
                 valid_at,
                 next_bound: lower.to_vec(),
-            }),
+            })),
         }
     }
 
@@ -230,17 +237,18 @@ impl<'s> StoreTx<'s> for MemTx<'s> {
     where
         's: 'a,
     {
+        let _seek = timer(Counter::StoreSeek, Counter::StoreSeekNs);
         match self {
-            MemTx::Reader(rdr) => Box::new(
+            MemTx::Reader(rdr) => Box::new(counted(
                 rdr.range(lower.to_vec()..upper.to_vec())
                     .map(|(k, v)| Ok((k.clone(), v.clone()))),
-            ),
-            MemTx::Writer(wtr, cache) => Box::new(CacheIterRaw {
+            )),
+            MemTx::Writer(wtr, cache) => Box::new(counted(CacheIterRaw {
                 change_iter: cache.range(lower.to_vec()..upper.to_vec()).fuse(),
                 db_iter: wtr.range(lower.to_vec()..upper.to_vec()).fuse(),
                 change_cache: None,
                 db_cache: None,
-            }),
+            })),
         }
     }
 

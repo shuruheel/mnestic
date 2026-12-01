@@ -6,12 +6,28 @@
 // engine compiled in can be named (the default build has only sqlite/mem).
 //
 //   cargo run --release -p mnestic --features storage-rocksdb --example hnsw_ab \
-//       -- <n> <dim> <seed> [m=16] [ef_construction=50] [engine=rocksdb]
+//       -- <n> <dim> <seed> [m=16] [ef_construction=50] [engine=rocksdb] [key=value ...]
+//
+// Options after the positional arguments:
+//   stmt=100          rows per insert statement (each statement is one script
+//                     and one transaction)
+//   replace_stmt=10   rows per replacement statement
+//   paths=inc,tt,bulk which paths to run (`tt` alone is the product's shape:
+//                     run it at dim=1536 with stmt=100)
+//   queries=200       recall queries; 0 skips recall
 //
 // Data: `n` vectors drawn around 200 Gaussian centres, `n/10` replacements and
-// 200 queries from the same distribution; Cosine distance. Defaults match
+// the queries from the same distribution; Cosine distance. Defaults match
 // mindgraph's index (`m: 16`, `ef_construction: 50`). Output is one line per
-// phase plus recall@10 and mean query time at ef 16/32/64/128.
+// phase with per-row cost and per-statement p50/p99, plus recall@10 and mean
+// query time at ef 16/32/64/128.
+//
+// Built with `--features test-hooks` as well, every statement runs inside
+// `cozo::measurement::capture`, and each phase also prints the write-path
+// counters per row (`cozo-core/src/counters.rs`), commit time, the time each
+// transaction-time commit waited for and held the commit lock, and the cost
+// of one distance evaluation. Timers add overhead: take per-row costs from a
+// build without `test-hooks` and attribution from a build with it.
 //
 // For an A/B, run it at the same arguments in two checkouts (e.g. a worktree
 // of origin/main and your branch), with two or more seeds each, on one
@@ -78,6 +94,124 @@ fn create_index(db: &DbInstance, rel: &str, dim: usize, m: usize, efc: usize) {
     .unwrap();
 }
 
+/// Statement timings and, with `test-hooks`, the counters of one phase.
+#[derive(Default)]
+struct Phase {
+    stmt_ns: Vec<u64>,
+    rows: usize,
+    counters: BTreeMap<&'static str, u64>,
+    commit_ns: u64,
+    commits: u64,
+    lock_wait_ns: u64,
+    lock_hold_ns: u64,
+    lock_holds: u64,
+}
+
+impl Phase {
+    fn run(&mut self, db: &DbInstance, rel: &str, chunk: &[(i64, Vec<f32>)]) {
+        self.rows += chunk.len();
+        #[cfg(feature = "test-hooks")]
+        {
+            let id = self.stmt_ns.len() as u64;
+            let ((), trace) = cozo::measurement::capture(id, true, || put(db, rel, chunk));
+            self.stmt_ns.push(trace.end_ns - trace.start_ns);
+            for (label, n) in trace.counters {
+                *self.counters.entry(label).or_default() += n;
+            }
+            for e in &trace.events {
+                match e.phase {
+                    "commit" => {
+                        self.commits += 1;
+                        self.commit_ns += e.end_ns - e.start_ns;
+                    }
+                    "tt_commit_section" => {
+                        if let (Some(acq), Some(rel)) = (e.acquired_ns, e.release_begin_ns) {
+                            self.lock_holds += 1;
+                            self.lock_wait_ns += acq - e.start_ns;
+                            self.lock_hold_ns += rel - acq;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        #[cfg(not(feature = "test-hooks"))]
+        {
+            let t = Instant::now();
+            put(db, rel, chunk);
+            self.stmt_ns.push(t.elapsed().as_nanos() as u64);
+        }
+    }
+
+    fn report(&self, label: &str, what: &str, kernel_ns: Option<f64>) {
+        let mut sorted = self.stmt_ns.clone();
+        sorted.sort_unstable();
+        let pct = |p: f64| -> f64 {
+            if sorted.is_empty() {
+                return 0.0;
+            }
+            let i = ((sorted.len() as f64 - 1.0) * p).round() as usize;
+            sorted[i] as f64 / 1e6
+        };
+        let total: u64 = self.stmt_ns.iter().sum();
+        println!(
+            "{label} {what} rows={} stmts={} total_s={:.2} per_row_us={:.0} stmt_p50_ms={:.2} stmt_p99_ms={:.2}",
+            self.rows,
+            self.stmt_ns.len(),
+            total as f64 / 1e9,
+            total as f64 / 1e3 / self.rows.max(1) as f64,
+            pct(0.5),
+            pct(0.99),
+        );
+        if self.counters.is_empty() && self.commits == 0 {
+            return;
+        }
+        let rows = self.rows.max(1) as f64;
+        println!("{label} {what} per_row_us_traced={:.1}", total as f64 / 1e3 / rows);
+        for (name, n) in &self.counters {
+            if let Some(base) = name.strip_suffix("_ns") {
+                // A timer's call count lives under its base name, except where
+                // the count has a name of its own.
+                let base = match *name {
+                    "hnsw.adj_decode_ns" => "hnsw.adj_rows",
+                    _ => base,
+                };
+                let calls = self.counters.get(base).copied().unwrap_or(0);
+                println!(
+                    "  {name:<28} {:>10.1} us/row {:>10.3} us/call",
+                    *n as f64 / 1e3 / rows,
+                    if calls > 0 { *n as f64 / 1e3 / calls as f64 } else { 0.0 },
+                );
+            } else {
+                println!("  {name:<28} {:>10.2} /row", *n as f64 / rows);
+            }
+        }
+        if let (Some(k), Some(d)) = (kernel_ns, self.counters.get("hnsw.dist")) {
+            println!(
+                "  {:<28} {:>10.1} us/row (hnsw.dist x {k:.0} ns, kernel alone)",
+                "est.distance_kernel",
+                *d as f64 * k / 1e3 / rows
+            );
+        }
+        if self.commits > 0 {
+            println!(
+                "  {:<28} {:>10.1} us/row {:>10.3} ms/commit",
+                "commit",
+                self.commit_ns as f64 / 1e3 / rows,
+                self.commit_ns as f64 / 1e6 / self.commits as f64
+            );
+        }
+        if self.lock_holds > 0 {
+            println!(
+                "  {:<28} {:>10.3} ms/commit hold {:>8.3} ms/commit wait",
+                "tt_commit_lock",
+                self.lock_hold_ns as f64 / 1e6 / self.lock_holds as f64,
+                self.lock_wait_ns as f64 / 1e6 / self.lock_holds as f64
+            );
+        }
+    }
+}
+
 fn recall(
     db: &DbInstance,
     rel: &str,
@@ -85,6 +219,9 @@ fn recall(
     queries: &[Vec<f32>],
     label: &str,
 ) {
+    if queries.is_empty() {
+        return;
+    }
     let truth: Vec<Vec<i64>> = queries
         .iter()
         .map(|q| {
@@ -124,18 +261,44 @@ fn recall(
 }
 
 fn main() {
-    let args: Vec<String> = std::env::args().collect();
-    if args.len() < 4 {
-        eprintln!("usage: hnsw_ab <n> <dim> <seed> [m=16] [ef_construction=50] [engine=rocksdb]");
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let (opts, pos): (Vec<&String>, Vec<&String>) = args.iter().partition(|a| a.contains('='));
+    if pos.len() < 3 {
+        eprintln!(
+            "usage: hnsw_ab <n> <dim> <seed> [m=16] [ef_construction=50] [engine=rocksdb] \
+             [stmt=100] [replace_stmt=10] [paths=inc,tt,bulk] [queries=200]"
+        );
         std::process::exit(2);
     }
-    let n: usize = args[1].parse().unwrap();
-    let dim: usize = args[2].parse().unwrap();
-    let seed: u64 = args[3].parse().unwrap();
-    let m: usize = args.get(4).map_or(16, |s| s.parse().unwrap());
-    let efc: usize = args.get(5).map_or(50, |s| s.parse().unwrap());
-    let engine = args.get(6).map_or("rocksdb", String::as_str);
-    println!("n={n} dim={dim} seed={seed} m={m} ef_construction={efc} engine={engine}");
+    let opt = |name: &str| -> Option<&str> {
+        opts.iter()
+            .find_map(|a| a.strip_prefix(name).and_then(|r| r.strip_prefix('=')))
+    };
+    let n: usize = pos[0].parse().unwrap();
+    let dim: usize = pos[1].parse().unwrap();
+    let seed: u64 = pos[2].parse().unwrap();
+    let m: usize = pos.get(3).map_or(16, |s| s.parse().unwrap());
+    let efc: usize = pos.get(4).map_or(50, |s| s.parse().unwrap());
+    let engine = pos.get(5).map_or("rocksdb", |s| s.as_str());
+    let stmt: usize = opt("stmt").map_or(100, |s| s.parse().unwrap());
+    let replace_stmt: usize = opt("replace_stmt").map_or(10, |s| s.parse().unwrap());
+    let n_queries: usize = opt("queries").map_or(200, |s| s.parse().unwrap());
+    let paths: Vec<&str> = opt("paths").unwrap_or("inc,tt,bulk").split(',').collect();
+    println!(
+        "n={n} dim={dim} seed={seed} m={m} ef_construction={efc} engine={engine} \
+         stmt={stmt} replace_stmt={replace_stmt} paths={} test_hooks={}",
+        paths.join(","),
+        cfg!(feature = "test-hooks")
+    );
+    #[cfg(feature = "test-hooks")]
+    let kernel_ns = {
+        let k = cozo::measurement::hnsw_distance_kernel_ns(dim, 200_000);
+        println!("kernel cosine_f32 dim={dim} ns_per_eval={k:.1}");
+        Some(k)
+    };
+    #[cfg(not(feature = "test-hooks"))]
+    let kernel_ns: Option<f64> = None;
+
     let mut rng = StdRng::seed_from_u64(seed);
     let n_centers = 200;
     let centers: Vec<Vec<f32>> = (0..n_centers)
@@ -150,83 +313,53 @@ fn main() {
     let updates: Vec<(i64, Vec<f32>)> = (0..n_upd)
         .map(|_| (rng.gen_range(0..n as i64), point(&mut rng)))
         .collect();
-    let queries: Vec<Vec<f32>> = (0..200).map(|_| point(&mut rng)).collect();
+    let queries: Vec<Vec<f32>> = (0..n_queries).map(|_| point(&mut rng)).collect();
 
     let dir = tempfile::tempdir().unwrap();
     let db = DbInstance::new(engine, dir.path().join("db").to_str().unwrap(), "").unwrap();
     let schema = |rel: &str| format!(":create {rel} {{k: Int => e: <F32; {dim}>}}");
-    db.run_script(
-        &schema("inc"),
-        Default::default(),
-        ScriptMutability::Mutable,
-    )
-    .unwrap();
-    db.run_script(
-        &schema("bulk"),
-        Default::default(),
-        ScriptMutability::Mutable,
-    )
-    .unwrap();
-    db.run_script(
-        &format!(":create ttinc {{k: Int, tt: TxTime => e: <F32; {dim}>}}"),
-        Default::default(),
-        ScriptMutability::Mutable,
-    )
-    .unwrap();
-
-    // Incremental: index first, then 100-row batches through the insert path.
-    create_index(&db, "inc", dim, m, efc);
-    let t = Instant::now();
-    for chunk in data.chunks(100) {
-        put(&db, "inc", chunk);
+    for script in [
+        schema("inc"),
+        schema("bulk"),
+        format!(":create ttinc {{k: Int, tt: TxTime => e: <F32; {dim}>}}"),
+    ] {
+        db.run_script(&script, Default::default(), ScriptMutability::Mutable)
+            .unwrap();
     }
-    let ins = t.elapsed();
-    let t = Instant::now();
-    for chunk in updates.chunks(10) {
-        put(&db, "inc", chunk);
-    }
-    let upd = t.elapsed();
-    println!(
-        "incremental insert_total_s={:.2} per_row_us={:.0} | replace_total_s={:.2} per_row_us={:.0}",
-        ins.as_secs_f64(),
-        ins.as_micros() as f64 / n as f64,
-        upd.as_secs_f64(),
-        upd.as_micros() as f64 / n_upd as f64
-    );
     let mut cur: BTreeMap<i64, Vec<f32>> = data.iter().cloned().collect();
     for (k, v) in &updates {
         cur.insert(*k, v.clone());
     }
-    recall(&db, "inc", &cur, &queries, "incremental");
 
-    // Same workload on a tt-only (TxTime) relation.
-    create_index(&db, "ttinc", dim, m, efc);
-    let t = Instant::now();
-    for chunk in data.chunks(100) {
-        put(&db, "ttinc", chunk);
+    // Incremental, on a plain and on a tt-only (TxTime) relation: index first,
+    // then `stmt`-row statements through the insert path, then replacements.
+    for (path, rel, label) in [("inc", "inc", "incremental"), ("tt", "ttinc", "txtime")] {
+        if !paths.contains(&path) {
+            continue;
+        }
+        create_index(&db, rel, dim, m, efc);
+        let mut ins = Phase::default();
+        for chunk in data.chunks(stmt) {
+            ins.run(&db, rel, chunk);
+        }
+        ins.report(label, "insert", kernel_ns);
+        let mut upd = Phase::default();
+        for chunk in updates.chunks(replace_stmt) {
+            upd.run(&db, rel, chunk);
+        }
+        upd.report(label, "replace", kernel_ns);
+        recall(&db, rel, &cur, &queries, label);
     }
-    let ins = t.elapsed();
-    let t = Instant::now();
-    for chunk in updates.chunks(10) {
-        put(&db, "ttinc", chunk);
-    }
-    let upd = t.elapsed();
-    println!(
-        "txtime insert_total_s={:.2} per_row_us={:.0} | replace_total_s={:.2} per_row_us={:.0}",
-        ins.as_secs_f64(),
-        ins.as_micros() as f64 / n as f64,
-        upd.as_secs_f64(),
-        upd.as_micros() as f64 / n_upd as f64
-    );
-    recall(&db, "ttinc", &cur, &queries, "txtime");
 
     // Bulk: data first, then the parallel flat build.
-    for chunk in data.chunks(1000) {
-        put(&db, "bulk", chunk);
+    if paths.contains(&"bulk") {
+        for chunk in data.chunks(1000) {
+            put(&db, "bulk", chunk);
+        }
+        let t = Instant::now();
+        create_index(&db, "bulk", dim, m, efc);
+        println!("bulk build_s={:.2}", t.elapsed().as_secs_f64());
+        let base: BTreeMap<i64, Vec<f32>> = data.iter().cloned().collect();
+        recall(&db, "bulk", &base, &queries, "bulk");
     }
-    let t = Instant::now();
-    create_index(&db, "bulk", dim, m, efc);
-    println!("bulk build_s={:.2}", t.elapsed().as_secs_f64());
-    let base: BTreeMap<i64, Vec<f32>> = data.iter().cloned().collect();
-    recall(&db, "bulk", &base, &queries, "bulk");
 }

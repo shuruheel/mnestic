@@ -7,6 +7,22 @@ provenance and licensing.
 
 ### Added
 
+- **Internal: write-path operation counters and `hnsw_ab` statement shapes.**
+  With `test-hooks`, `measurement::capture` now also returns counters for one
+  script's write path: storage calls (reads, batched reads and their keys,
+  puts, deletes, iterator seeks and steps, each with time) on the RocksDB and
+  in-memory backends; the HNSW insert's phases (candidate search, neighbour
+  selection, linking, shrinks, path-preservation proofs, adjacency scans and
+  edge-key decoding, distance evaluations, vector fetches); the
+  transaction-time pre-search and in-lock maintenance; and the full-text
+  upkeep after a script. `measurement::hnsw_distance_kernel_ns` times the
+  distance kernel alone. The `hnsw_ab` example takes `stmt=`,
+  `replace_stmt=`, `paths=` and `queries=`, reports per-statement p50/p99,
+  and with `test-hooks` prints the counters per row and the time each
+  transaction-time commit waited for and held the commit lock. Without
+  `test-hooks` the counters compile to nothing. Write-path plan, batch W0;
+  `cozo-core/src/counters.rs`, `measurement.rs`, `examples/hnsw_ab.rs`.
+
 - **Python: `CozoDbPy.enable_persisted_fts_stats()` and `seed_fts_stats()`.**
   Persisted BM25 corpus totals (0.19.3) were reachable only from Rust. Without
   them, a full-text search that starts while a write to the same index is in
