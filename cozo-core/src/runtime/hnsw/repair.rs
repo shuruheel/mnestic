@@ -719,25 +719,25 @@ impl SessionTx<'_> {
         rows_left: &mut usize,
     ) -> Result<Vec<(CompoundKey, bool)>> {
         let n = node.0.len();
-        let key_arity = 2 * n + 5;
         let mut prefix = Vec::with_capacity(n + 3);
         prefix.push(DataValue::from(layer));
         prefix.extend_from_slice(&node.0);
         prefix.push(DataValue::from(node.1 as i64));
         prefix.push(DataValue::from(node.2 as i64));
         let mut ret = Vec::new();
-        for (count, row) in table.scan_prefix_raw(self, &prefix).enumerate() {
+        let mut count = 0usize;
+        table.scan_prefix_raw_visit(self, &prefix, &mut |kvec, suffix, vvec| {
             if count >= MAX_ADJACENCY_ROWS {
                 return Err(limit("adjacency rows"));
             }
+            count += 1;
             *rows_left = rows_left
                 .checked_sub(1)
                 .ok_or_else(|| limit("pruning witness adjacency rows"))?;
-            let (kvec, vvec) = row?;
-            let ignored = match hnsw_edge_is_deleted_fast(&vvec) {
+            let ignored = match hnsw_edge_is_deleted_fast(vvec) {
                 Some(b) => b,
                 None => {
-                    let vals = try_decode_val_only(&kvec, &vvec)?;
+                    let vals = try_decode_val_only(kvec, vvec)?;
                     if vals.len() != 3 {
                         bail!("corrupt HNSW edge row during repair");
                     }
@@ -746,21 +746,13 @@ impl SessionTx<'_> {
                         .ok_or_else(|| miette!("corrupt HNSW edge flag"))?
                 }
             };
-            let tuple = crate::data::tuple::decode_tuple_from_key(&kvec, key_arity);
-            if tuple.len() != key_arity {
-                bail!("corrupt HNSW edge row during repair");
+            let dst = decode_edge_destination(suffix, n)
+                .map_err(|_| miette!("corrupt HNSW edge row during repair"))?;
+            if dst != *node {
+                ret.push((dst, !ignored));
             }
-            let key_idx = tuple[2 * n + 3]
-                .get_int()
-                .ok_or_else(|| miette!("corrupt HNSW field"))? as usize;
-            let key_subidx = tuple[2 * n + 4]
-                .get_int()
-                .ok_or_else(|| miette!("corrupt HNSW subindex"))? as i32;
-            let dst_slice = &tuple[n + 3..2 * n + 3];
-            if dst_slice != node.0.as_slice() || key_idx != node.1 || key_subidx != node.2 {
-                ret.push(((dst_slice.to_vec(), key_idx, key_subidx), !ignored));
-            }
-        }
+            Ok(true)
+        })?;
         Ok(ret)
     }
 

@@ -1700,12 +1700,11 @@ impl SessionTx<'_> {
 
         count(Counter::HnswAdjScan, 1);
         let mut out = Vec::new();
-        for res in idx_handle.scan_prefix_raw(self, &start_tuple) {
-            let (kvec, vvec) = res?;
-            let is_deleted = match hnsw_edge_is_deleted_fast(&vvec) {
+        idx_handle.scan_prefix_raw_visit(self, &start_tuple, &mut |kvec, suffix, vvec| {
+            let is_deleted = match hnsw_edge_is_deleted_fast(vvec) {
                 Some(b) => b,
                 None => {
-                    let vals = try_decode_val_only(&kvec, &vvec)?;
+                    let vals = try_decode_val_only(kvec, vvec)?;
                     if vals.len() < 3 {
                         bail!(
                             "corrupt HNSW edge row: expected at least {} fields, got {}",
@@ -1720,35 +1719,17 @@ impl SessionTx<'_> {
             };
             if is_deleted {
                 count(Counter::HnswAdjIgnored, 1);
-                continue;
+                return Ok(true);
             }
-            let tuple = {
-                let _t = timer(Counter::HnswAdjRows, Counter::HnswAdjDecodeNs);
-                crate::data::tuple::decode_tuple_from_key(&kvec, key_arity)
-            };
-            if tuple.len() < key_arity {
-                bail!(
-                    "corrupt HNSW edge row: expected at least {} key fields, got {}",
-                    key_arity,
-                    tuple.len()
-                );
+            let neighbour_key = decode_edge_destination(suffix, key_len)?;
+            if neighbour_key == *cand_key {
+                return Ok(true);
             }
-            let key_idx = tuple[2 * key_len + 3].get_int().ok_or_else(|| {
-                miette!("corrupt HNSW edge row: vector index is not an integer")
-            })? as usize;
-            let key_subidx = tuple[2 * key_len + 4].get_int().ok_or_else(|| {
-                miette!("corrupt HNSW edge row: vector sub-index is not an integer")
-            })? as i32;
-            let dst_slice = &tuple[key_len + 3..2 * key_len + 3];
-            if dst_slice == cand_key.0.as_slice() && key_idx == cand_key.1 && key_subidx == cand_key.2
-            {
-                continue;
-            }
-            let neighbour_key = (dst_slice.to_vec(), key_idx, key_subidx);
             if !visited.contains(&neighbour_key) {
                 out.push(neighbour_key);
             }
-        }
+            Ok(true)
+        })?;
         Ok(out)
     }
     fn hnsw_get_neighbours<'b>(
@@ -1767,12 +1748,11 @@ impl SessionTx<'_> {
         start_tuple.push(DataValue::from(cand_key.2 as i64));
         count(Counter::HnswAdjScan, 1);
         let mut neighbours = Vec::new();
-        for res in idx_handle.scan_prefix_raw(self, &start_tuple) {
-            let (kvec, vvec) = res?;
-            let (distance, is_deleted) = match hnsw_edge_dist_and_deleted_fast(&vvec) {
+        idx_handle.scan_prefix_raw_visit(self, &start_tuple, &mut |kvec, suffix, vvec| {
+            let (distance, is_deleted) = match hnsw_edge_dist_and_deleted_fast(vvec) {
                 Some(pair) => pair,
                 None => {
-                    let vals = try_decode_val_only(&kvec, &vvec)?;
+                    let vals = try_decode_val_only(kvec, vvec)?;
                     if vals.len() < 3 {
                         bail!(
                             "corrupt HNSW edge row: expected at least {} fields, got {}",
@@ -1791,32 +1771,14 @@ impl SessionTx<'_> {
             };
             if !include_deleted && is_deleted {
                 count(Counter::HnswAdjIgnored, 1);
-                continue;
+                return Ok(true);
             }
-            let tuple = {
-                let _t = timer(Counter::HnswAdjRows, Counter::HnswAdjDecodeNs);
-                crate::data::tuple::decode_tuple_from_key(&kvec, key_arity)
-            };
-            if tuple.len() < key_arity {
-                bail!(
-                    "corrupt HNSW edge row: expected at least {} key fields, got {}",
-                    key_arity,
-                    tuple.len()
-                );
+            let neighbour_key = decode_edge_destination(suffix, key_len)?;
+            if neighbour_key != *cand_key {
+                neighbours.push((neighbour_key, distance));
             }
-            let key_idx = tuple[2 * key_len + 3].get_int().ok_or_else(|| {
-                miette!("corrupt HNSW edge row: vector index is not an integer")
-            })? as usize;
-            let key_subidx = tuple[2 * key_len + 4].get_int().ok_or_else(|| {
-                miette!("corrupt HNSW edge row: vector sub-index is not an integer")
-            })? as i32;
-            let dst_slice = &tuple[key_len + 3..2 * key_len + 3];
-            if dst_slice == cand_key.0.as_slice() && key_idx == cand_key.1 && key_subidx == cand_key.2
-            {
-                continue;
-            }
-            neighbours.push(((dst_slice.to_vec(), key_idx, key_subidx), distance));
-        }
+            Ok(true)
+        })?;
         Ok(neighbours.into_iter())
     }
     fn hnsw_put_fresh_at_levels(
@@ -3027,6 +2989,36 @@ pub(super) fn hnsw_edge_dist_and_deleted_fast(vvec: &[u8]) -> Option<(f64, bool)
 }
 
 #[inline]
+/// The destination `(key, field, sub-vector)` of an edge row, decoded from the
+/// part of its key after the scanned source prefix `[level, src..., field,
+/// sub]` (write-path plan, D3: the source half is never decoded). `key_len` is
+/// the base relation's key length. Errors as a corrupt edge row when the
+/// suffix does not hold exactly `key_len + 2` values with integer field and
+/// sub-vector positions.
+pub(super) fn decode_edge_destination(suffix: &[u8], key_len: usize) -> Result<CompoundKey> {
+    let mut vals = {
+        let _t = timer(Counter::HnswAdjRows, Counter::HnswAdjDecodeNs);
+        crate::data::tuple::decode_values_from_key_bytes(suffix, key_len + 2)
+    };
+    if vals.len() != key_len + 2 {
+        bail!(
+            "corrupt HNSW edge row: expected {} key fields, got {}",
+            2 * key_len + 5,
+            key_len + 3 + vals.len()
+        );
+    }
+    let sub = vals[key_len + 1]
+        .get_int()
+        .ok_or_else(|| miette!("corrupt HNSW edge row: vector sub-index is not an integer"))?
+        as i32;
+    let idx = vals[key_len]
+        .get_int()
+        .ok_or_else(|| miette!("corrupt HNSW edge row: vector index is not an integer"))?
+        as usize;
+    vals.truncate(key_len);
+    Ok((vals, idx, sub))
+}
+
 pub(super) fn hnsw_edge_is_deleted_fast(vvec: &[u8]) -> Option<bool> {
     hnsw_edge_dist_and_deleted_fast(vvec).map(|(_, del)| del)
 }

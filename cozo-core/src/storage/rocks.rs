@@ -820,13 +820,31 @@ impl<'s> StoreTx<'s> for RocksDbTx {
     where
         's: 'a,
     {
+        // Lends the iterator's pinned key and value to `visit` instead of
+        // copying each row into two fresh vectors (`RocksDbIteratorRaw`).
+        let seek = timer(Counter::StoreSeek, Counter::StoreSeekNs);
         let mut inner = self.iter_builder().upper_bound(upper).start();
         inner.seek(lower);
-        while let Some((k, v)) = inner.pair()? {
-            if k >= upper || !visit(k, v)? {
-                break;
+        drop(seek);
+        let mut started = false;
+        loop {
+            let row = {
+                let _step = timer(Counter::StoreStep, Counter::StoreStepNs);
+                if started {
+                    inner.next();
+                }
+                started = true;
+                inner.pair()?
+            };
+            match row {
+                // upper bound is exclusive
+                Some((k, v)) if k < upper => {
+                    if !visit(k, v)? {
+                        break;
+                    }
+                }
+                _ => break,
             }
-            inner.next();
         }
         Ok(())
     }

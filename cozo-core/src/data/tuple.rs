@@ -49,6 +49,18 @@ pub fn decode_tuple_from_key(key: &[u8], size_hint: usize) -> Tuple {
     ret
 }
 
+/// Decode the values of key-encoded bytes that carry no relation prefix,
+/// such as the part of a key after a scanned prefix (mnestic fork).
+pub(crate) fn decode_values_from_key_bytes(mut bytes: &[u8], size_hint: usize) -> Tuple {
+    let mut ret = Vec::with_capacity(size_hint);
+    while !bytes.is_empty() {
+        let (val, next) = DataValue::decode_from_key(bytes);
+        ret.push(val);
+        bytes = next;
+    }
+    ret
+}
+
 pub(crate) const DEFAULT_SIZE_HINT: usize = 16;
 
 /// Check if the tuple key passed in should be a valid return for a validity query.
