@@ -1,207 +1,277 @@
 # Filtered ranked full-text retrieval
 
-Status: **DRAFT v1, 2026-12-01; owner approval required. Not approved.**
+Status: **DRAFT v2, 2026-12-01; owner approval required. Not approved.**
 Covers mnestic and its adoption in mindgraph-rs. Roadmap row: MNESTIC-ROADMAP E7.
 
-Provenance: read-path plan (overlay `docs/plans/read-path-full-text-latency.md`), batches
-B0–B3 and O2 (overlay `docs/evidence/read-path-2026-12/RESULTS.md`). Method: spec-authoring
-passes 1 (grounding, 2026-12-01) and 2 (this draft). Passes 3–5 pending.
+Provenance:
+- Evidence: read-path plan (overlay `docs/plans/read-path-full-text-latency.md`), batches
+  B0–B3 and O2 (overlay `docs/evidence/read-path-2026-12/RESULTS.md`).
+- Pass 1 (grounding) and Pass 2 (draft v1): 2026-12-01.
+- Pass 3 (panel, 2026-12-01): code-grounding verifier, engine adversary, rs consistency
+  adversary. 29 findings (5 blockers, 18 major, 6 minor). All folded or rejected below;
+  the record is at the end.
+- Pass 4 (prior art, 2026-12-01): Lucene, Elasticsearch, Vespa, Tantivy. D1 changed from
+  post-filter rounds to admission-time filtering; v1's D3 (copying filter columns into
+  `node_search`) was replaced by D2's engine lookup.
+- Pass 5 (simplification): applied in v2 (see Rejected alternatives). The v2 decisions D1
+  and D2 have not had a second panel pass.
 
 ## Problem
 
-MindGraph's `/retrieve text` and the text leg of `hybrid` cost 262 ms p50 on sentence
-queries and 75 ms on keyword queries on the owner's production graph (2026-12-01). The
-latency floor is 25 ms; the objective is to be the best (owner, 2026-12-01).
+MindGraph's `/retrieve text` costs 262 ms p50 on sentence queries and 75 ms on keyword
+queries on the owner's production graph (2026-12-01). The floor is 25 ms; the objective is
+to be the best (owner, 2026-12-01).
 
 Two causes, measured on a copy of that graph (O2):
 
 1. **Per-hit work at k = 1000.** rs asks every FTS atom for `k = max(limit, 1000)` and
-   applies its filters (live rows, nine excluded node types, scope) after the atoms. The
-   engine reads the base row of each of the 1,000 hits per index, then rs sorts up to
-   3,000 hits and joins `*node` for each. With the same postings scanned, keyword queries
-   cost 75.5 ms at k = 1000, 15.8 ms at k = 100 and 5.4 ms at k = 10.
-2. **Stop-word postings.** Sentences keep costing 180 ms at k = 10, because the content
+   applies its filters (live rows, the caller's excluded types, layer, scope) after the
+   atoms. The engine reads the base row of each of up to 1,000 hits per index; rs then
+   sorts up to 3,000 hits and joins `*node` for each. With the same postings scanned,
+   keyword queries cost 75.5 ms at k = 1000, 15.8 ms at k = 100 and 5.4 ms at k = 10.
+2. **Stop-word postings.** Sentences still cost 180 ms at k = 10, because the content
    index scans the postings of words such as "the". rs #304 drops stop words from
-   sentence-length queries; with that and k = 10, sentences cost 10.7 ms p50, 26.5 ms p90.
+   sentence-length queries. With that and k = 10, sentences cost 10.7 ms p50, 26.5 ms p90.
 
 A plain small k is not correct: filters drop 3–30% of each index's top hits, and at
 k = 10 the production query returned 1,930 rows for 2,000 calls. The filters have to run
-inside the engine's top-k, which has to continue until k hits pass them.
+inside the engine's top-k.
 
 ## Verified current state
 
-All mnestic citations are `main` at `cf26dce0`; rs citations are `origin/main` on
-2026-12-01.
+mnestic citations: `main` at `cf26dce0`. rs citations: `origin/main` on 2026-12-01
+(`git show origin/main:<path>`).
 
 | # | Claim | Where | Consequence |
 |---|---|---|---|
-| S1 | rs asks each FTS atom for `k = max(limit, 1000)` and filters after the atoms (live, type exclusions, scope rules), then `:order -score, uid :limit {limit}` | rs `src/storage/cozo.rs:10711`, `:10853`; hybrid `:14438` | 1,000 hits per index pay base-row reads, sort and join |
-| S2 | `/retrieve text` searches three indexes: `node:label_fts`, `node:summary_fts`, `node_search:search_text_fts`; combined by `max(score)` | rs `cozo.rs` `query_fts_search` (10677–10870) | Three atoms, each at k = 1000 |
-| S3 | `node_search` holds only `uid => search_text` | rs `src/storage/migrations.rs:117-121` | A filter on the content atom cannot see type or tombstone |
-| S4 | The engine's plain-term top-k path is skipped whenever the atom has a `filter:` | mnestic `cozo-core/src/fts/indexing.rs:1206` | A filtered atom falls back to ranking every match by the slow path |
-| S5 | The top-k path also requires no `bind_spans`, no prefix literal, and a query that is one literal or an OR of literals | `indexing.rs:948`, `:965`, `:952-963` | rs queries satisfy all three (OR of plain terms, no spans) |
-| S6 | Base rows of ranked hits are read best first in `multi_get` batches until k rows survive; the filter runs on each fetched row; dangling postings are skipped | `indexing.rs:1092-1147` | The survive-until-k loop already exists |
-| S7 | If the top-k result was truncated and fewer than k rows survived, the engine reranks every match by the exhaustive path | `indexing.rs:1216-1219`, `fts_ranked_exhaustive` `:1070` | Exact today, but a filtered search would often pay the slow path |
-| S8 | Each term's postings are one row per (term, document) carrying positions, tf and document length; document frequency is counted by scanning the term's range on every search | `fts_term_postings` `indexing.rs:872-938` (`out.df += 1` at `:898`) | Common words cost a full range scan, independent of k |
-| S9 | Corpus totals (`N`, token count) are persisted as base plus per-transaction delta records in each index's key range, trusted per epoch, folded by upkeep | `cozo-core/src/fts/persist.rs:1-37` (#113) | The pattern a per-term statistic would reuse |
-| S10 | A `:put` that leaves an index's extracted text unchanged skips that index's FTS work | `cozo-core/src/query/stored.rs:526-530` | Extra non-text columns on `node_search` cost a row write, not a reindex |
-| S11 | `candidates:` restricts eligibility by key without changing scores; `filter:` runs on fetched base tuples after ranking | `docs/specs/fts-candidates.md` | Scope with an exact allowlist already reaches the engine |
-| S12 | Filters drop 3–30% of each index's top 1,000 hits on the owner's graph | O2 `live-*` rows | Small k with in-engine filtering is cheap |
-| S13 | Other rs FTS call sites use their own k floors: `query_nodes_filtered_in_snapshot` (500), `semantic_search_query`, `fuzzy_resolve_alias[_scoped]` (100) | rs `cozo.rs:11502`, `:13632`, `:15115`, `:15173` | Out of scope here; listed so adoption is explicit |
+| S1 | rs asks each FTS atom for `k = max(limit, 1000)`; live, type, layer and scope filters follow the atoms; then `:order -score, uid :limit {limit}` | rs `src/storage/cozo.rs:10711`, filters `:10772-10790`, final rule `:10853` | Up to 1,000 hits per index pay base-row reads, sort and join |
+| S2 | `/retrieve text` searches `node:label_fts`, `node:summary_fts`, `node_search:search_text_fts`, combined by `max(score)`; the handler passes nine excluded types | rs `cozo.rs` `query_fts_search` (10677-10870); `mindgraph-server/src/handlers.rs:10001`, `:10016` | Three atoms, each at k = 1000 |
+| S3 | `node_search` holds `uid => search_text` (plain form) and has a TxTime form; it carries no type, layer or tombstone | rs `src/storage/migrations.rs:117-121`; `src/storage/txtime_stage1.rs:286-296` | A filter on the content atom cannot see them |
+| S4 | The plain-term top-k path is skipped whenever the atom has a `filter:` | mnestic `cozo-core/src/fts/indexing.rs:1206` | A filtered atom ranks every match by the slow path |
+| S5 | Top-k also needs no `bind_spans`, no prefix literal, and one literal or an OR of literals | `indexing.rs:948`, `:952-967` | rs queries qualify |
+| S6 | The merge visits each matching document once in key order, sums (BM25) or maxes (TF, TF-IDF) term scores in query-term order, and offers the document to a k-sized heap when its key changes | `indexing.rs:997-1033`; exhaustive order `:643-681` | A filter can be applied at that offer point |
+| S7 | Base rows of ranked hits are read best first in batches of exactly the rows still needed; the filter sees the base tuple plus the bound score | `indexing.rs:1092-1147` (`need = k − survivors`, `:1105-1109`; score pushed before the filter, `:1117-1141`); `query/ra.rs:1265-1280` | The filter can test `score` |
+| S8 | On a truncated top-k that leaves fewer than k rows, the engine re-ranks every match by the exhaustive path, which re-scans | `indexing.rs:1216-1219`, `fts_ranked_exhaustive` `:1070` | |
+| S9 | Document frequency is counted by scanning each term's postings on every search | `fts_term_postings` `indexing.rs:872-938` (`:898`) | Common words cost a full range scan at any k |
+| S10 | Corpus totals are persisted as base plus fixed-size per-transaction delta records, trusted per epoch, folded at `FOLD_AT` | `cozo-core/src/fts/persist.rs:1-55` (#113) | Pattern for per-term statistics, with a read-cost caveat (D4) |
+| S11 | `fts_search` has two callers, the RA atom and the engine hybrid leg; neither passes `Poison` (cancel, deadline, memory budget) into it | `query/ra.rs:1330`; `runtime/hybrid.rs:1458`; `Poison` `runtime/db.rs:5385-5392` | A long merge cannot be cancelled or timed out today |
+| S12 | Filters drop 3–30% of each index's top 1,000 hits on the owner's graph | O2 `live-*` rows | Admission-time filtering costs few extra reads |
+| S13 | `hybrid_search_fused` feeds the whole FTS list (k = max(limit, 1000)) to reciprocal-rank fusion; fusion depends on the list's depth | rs `cozo.rs:14405`, `:14438`, fusion `~14720-14735`; mnestic `runtime/hybrid.rs:1263-1267` | Lowering hybrid's FTS k changes results even with no filter |
+| S14 | Post-storage filters: `MindGraph::search` drops results above the caller's classification ceiling; `/retrieve text` applies `source` with a 3× over-fetch | rs `src/graph.rs:5243-5248`; `handlers.rs` ~10027-10036 | Responses can be shorter than `limit` today; unchanged here |
+| S15 | Other FTS call sites keep their own k: `query_nodes_filtered_in_snapshot` (500), `fuzzy_resolve_alias[_scoped]` (100), `fts_resolve_aliases_batch`, `fts_search_by_type_batch` | rs `cozo.rs:11502`, `:15115`, `:15173`, `:15397`, `:15514` | Out of scope |
 
 ## Decisions
 
-### D1 — Engine: filtered plain-term top-k (mnestic)
+### D1 — Engine: admission-time filtering in the plain-term top-k (mnestic)
 
-The plain-term top-k path serves filtered atoms too. Seam: `fts_search`
-(`indexing.rs:1150`), `fts_search_topk` (`:941`), `fts_fetch_ranked` (`:1092`).
+Seam: `fts_search_topk` (`indexing.rs:941`), its offer point (`fts_topk_offer`, `:1049`),
+`fts_search` (`:1150`) and both callers of `fts_search` (S11).
 
-- When the atom has no `filter:`, behavior is unchanged: the merge keeps a k-sized heap.
-- When it has one, the k-way merge (which already visits every posting of every query
-  term) records every matched document as `(key, score)` in one compact vector instead of
-  offering it to a k-sized heap. Ranking then proceeds in rounds: select the best
-  `r = 2 × (k − survivors)` remaining entries (`select_nth_unstable_by`, then sort those
-  r), fetch their base rows in one `multi_get`, apply the filter, and repeat on the
-  remainder until k rows survive or every match has been tried.
-- The same rounds replace the exhaustive fallback (S7) for unfiltered plain-term queries
-  whose top-k lost rows to dangling postings.
-- Order is score descending, then document key ascending, exactly as the exhaustive path
-  (S7). Scores are unchanged: `N`, `avgdl` and document frequency stay index-global, as
-  with `candidates:` (S11).
-- The match vector is charged to the query's memory budget (governed transactions). A
-  query that exceeds the budget fails with the memory error; nothing is truncated.
-- Query shapes outside S5 (AND, NOT, phrases, NEAR, prefix, spans) keep today's path.
+- A filtered atom takes the top-k path (S4 no longer skips it).
+- In the merge, a document whose score would enter the heap (it beats the current k-th,
+  or the heap holds fewer than k) is first **admitted**: its base row is read and, with
+  D2, its lookup row; the filter runs on the tuple plus the score; only a passing document
+  enters the heap. A missing base row is a dangling posting and is skipped, as today.
+- Admissions may be buffered and read in small `multi_get` batches (up to 32); each
+  buffered document's score is checked against the threshold again after its batch is
+  read, so batching never admits a document the heap would refuse.
+- The heap's threshold therefore reflects passing documents only (prior art: Lucene
+  applies FILTER clauses and live docs inside scoring, `MaxScoreBulkScorer`; Elasticsearch
+  offers `post_filter` only for aggregations). In key order, admissions number about
+  `k × (1 + ln(M/k))` for M matches (about 120 for k = 10, M = 400,000), plus the
+  rejected ones; a filter passing a share p of documents costs roughly 1/p times more.
+- The heap's rows are returned best first; their base rows are already read, so
+  `fts_fetch_ranked` is not called for filtered atoms.
+- Unfiltered atoms keep today's heap and fetch. On a dangling-posting shortfall, the
+  merge re-runs from the postings already in memory with admission-time reads, instead of
+  the exhaustive re-scan (S8).
+- Order: score descending, then document key ascending, as on the exhaustive path (S6).
+  Summation stays in query-term order. Scores are unchanged.
+- A filter that errors fails the query. Admission evaluates the filter on documents the
+  exhaustive path might never reach, so a filter that errors only on such a document fails
+  here and succeeds there; I1 is stated for filters that do not error.
+- `fts_search` receives the caller's `Poison` (S11) and checks it every 65,536 postings in
+  the merge and at each admission batch, so a long search honours cancel and deadline.
+  Charging the postings to the query memory budget is a separate change to
+  `docs/specs/memory-budget.md` (the postings already held in `TermPostings` are the
+  dominant allocation and are uncharged today).
+- Query shapes outside S5 keep today's path.
 
-### D2 — rs: filters move into the atoms, k = limit (mindgraph-rs)
+### D2 — Engine: keyed lookup for the filter (mnestic)
 
-Seam: `query_fts_search` and `hybrid_search_fused` in rs `cozo.rs`.
+An FTS atom may name a stored relation whose key has the base relation's key arity and
+types. For each admitted document the engine reads that relation's row by the document's
+key, in the same snapshot, and binds the listed columns for `filter:` only (they are not
+output):
 
-- The two `node` atoms take `filter: tombstone_at == 0.0` plus the type and layer
-  conditions that today follow the join (S1), and `k: limit`.
-- The `node_search` atom takes the same filter over its new columns (D3) and `k: limit`.
-- `score >= $min_score` stays after the atom: ranking is by score, so the threshold only
-  removes the lowest-ranked survivors and the top `limit` stays exact.
-- Exact scope (`candidates:`) is unchanged. **Broad space scope** (`space_scope_node`
-  join, more than the 20,000-node exact threshold) cannot be expressed as an atom filter;
-  for that case rs keeps `k = max(limit, 1000)` and the post-join filter. This is a stated
-  residual, not a silent fallback: the request logs which path ran.
-- The final `*node` join stays (it returns the full node), now over at most
-  `3 × limit` rows.
+```cozoscript
+~node_search:search_text_fts{ uid |
+    query: $q, k: $k, bind_score: score,
+    lookup: *node{node_type, layer, tombstone_at},
+    filter: tombstone_at == 0.0 && node_type != 'Chunk' }
+```
 
-### D3 — rs: `node_search` carries `node_type` and `tombstone_at` (mindgraph-rs)
+- A document with no lookup row fails the filter (counted, like a dangling posting).
+- The grammar above is provisional; the implementer confirms it against the atom parser
+  (`data/program.rs` FTS options) and may change the spelling, not the semantics.
+- This is generic mechanism: a keyed semi-join evaluated at admission. The engine learns
+  nothing about MindGraph's schema.
 
-- Schema: `node_search { uid: String => search_text: String default '', node_type:
-  String default '', tombstone_at: Float default 0.0 }`.
-- Migration: a new relation is created, rows are copied with the two columns taken from
-  `node`, the FTS index is built on it, and the old relation is dropped, inside rs's
-  existing migration runner, once per database, resumable. Its cost is measured on the
-  owner's-graph copy before the batch ships (acceptance A8).
-- Every write of a `node_search` row writes both columns. Every path that changes a
-  node's `tombstone_at` or `node_type` (tombstone, restore, cascade, merge, retype) also
-  writes its `node_search` row in the same transaction; by S10 this does no FTS work.
-- A consistency check (`node_search` columns equal `node`'s for every uid) runs in tests
-  and as a repair backfill that rewrites mismatched rows.
+### D3 — rs: `/retrieve text` filters move into the atoms, k = limit (mindgraph-rs)
 
-### D4 — rs: adoption scope
+Seam: `query_fts_search` in rs `cozo.rs`.
 
-`/retrieve text` and `hybrid` adopt D2 in this work. The call sites in S13 keep their k
-floors; each is a separate change once D1 has shipped and been measured.
+- The two `node` atoms take `filter:` with `tombstone_at == 0.0` and the type, layer and
+  exclusion conditions now applied after the join (S1), and `k: limit`. The `node_search`
+  atom takes the same filter through `lookup: *node{…}` (D2) and `k: limit`.
+- `score >= $min_score` may stay after the atom (ranking is by score, so it removes only
+  the lowest survivors) or move into `filter:` (S7).
+- Exact scope stays `candidates:`; the post-join scope rules are then redundant (the
+  resolver's sets are subsets of them) and stay, unchanged.
+- **Residual 1, Broad scope.** Any `ScopedUids::Broad` (project documents, spaces, or
+  their intersection above the 20,000-node exact threshold) keeps `k = max(limit, 1000)`
+  and the post-join scope rules. The request records which path ran.
+- **Residual 2, post-storage filters (S14).** The classification ceiling and `source`
+  filter keep their current behaviour and can still return fewer than `limit` rows, as
+  today.
+- **Shortfall guard.** If the final row count is below `limit` while some atom returned
+  exactly `limit` rows, rs re-runs once with `k = max(limit, 1000)` and counts the event.
+  Under D1–D2 the atoms and the post-join rules filter identically, so the counter should
+  stay at zero; a non-zero count is a bug to investigate (A5).
+- The final `*node` join stays and now covers at most `3 × limit` rows.
 
-### D5 — Engine: persisted per-term statistics and MaxScore (gated, mnestic)
+### D4 — Engine: persisted per-term statistics and MaxScore (gated, mnestic)
 
-Starts only if the Batch 3 gate below says so.
+Starts only if the Batch 3 gate opens. The B3 prototype (mnestic #120, statistics in
+memory) is the starting code.
 
-- Each FTS index carries, per term, a base record `(df, max_tf, min_doc_len)` and
-  per-transaction delta records, in the index's key range above the postings, on the
-  #113 pattern (S9): one delta key per write transaction per index whose value lists the
-  terms it changed, so writers never contend; readers sum base and deltas in their
-  snapshot; upkeep folds them; records are trusted per epoch.
-- `df` is exact. `max_tf` only grows and `min_doc_len` only shrinks on writes; deletes
-  leave them loose, which keeps them valid upper bounds; a fold may tighten them by a
-  scan.
-- Search reads each query term's statistics instead of counting its postings, and
-  MaxScore skips the postings of non-essential terms by seeking. The B3 prototype
-  (mnestic #120, in memory) is the starting code.
+- **Records.** Per term: base `(df, max_tf, min_doc_len)` and per-transaction deltas
+  **keyed by term** (`[Bot, "tstats", term, txn_id]`), so a reader range-reads only its
+  query terms, at most `FOLD_AT` small records each; writers never contend (prior art:
+  RocksDB merge operator). The cost moves to writes, one extra key per distinct term per
+  transaction; it is measured against the write-path baseline (W0b) before this batch
+  merges.
+- **Fallbacks.** An unseeded index, an untrusted epoch, or a search inside a write
+  transaction with its own uncommitted changes counts postings and runs without MaxScore.
+  Both the top-k and the exhaustive path take `df` from the same source within one query.
+- **Bounds.** Term bounds are computed per query from the stored `(max_tf, min_doc_len)`
+  with the query's `avgdl`, `k1`, `b` and booster, through the same scoring function
+  (Lucene `MaxScoreCache`; Elasticsearch stores (tf, length), never scores). Deletes
+  leave the bounds loose; a fold may tighten them by a scan. MaxScore runs only for BM25
+  with `k1 ≥ 0` (validated at parse time, or MaxScore off).
+- **With a filter.** The threshold comes from D1's heap of passing documents, so pruning
+  never drops a document the filtered top-k needs.
+- **Exactness.** Per-document term contributions are summed in query-term order whatever
+  the order of discovery; repeated query terms are never merged.
 
-### D6 — Engine: per-block score bounds (gated, mnestic)
+### D5 — Engine: per-block bounds (gated, own specification)
 
-Starts only after D5 is measured, and only if medium-common terms still miss the target.
-Postings gain per-block summaries (score upper bound per run of about 128 postings in key
-order), so block-max pruning can skip blocks of medium-common terms. This is a storage
-format change and gets its own specification before code.
+Starts only after D4 is measured, and only if medium-common terms still miss the target.
+No published system maintains block-max bounds over a mutable store with one row per
+(term, document); Lucene and Tantivy compute them when immutable segments are written.
+Its specification must define a block in key order, how inserts and deletes loosen a
+block's bound, and when it is rebuilt, and must store (tf, length) summaries, never
+scores.
 
 ## Invariants
 
-- I1. For any query and filter, the rows, order and scores of a filtered top-k equal those
-  of the exhaustive path (`FTS_FORCE_EXHAUSTIVE`) on the same snapshot.
-- I2. A filtered atom returns k rows whenever at least k matching rows pass the filter;
-  fewer only when every match has been tried.
-- I3. No result is dropped to fit a cap; resource limits fail the query loudly.
-- I4. `node_search.node_type` and `node_search.tombstone_at` equal `node`'s for every uid
-  after every committed transaction.
-- I5. rs's top `limit` for `/retrieve text` and `hybrid` is the same set and order as with
-  k = 1000 whenever k = 1000 did not itself lose rows to filters.
+- I1. For any query and a filter that does not error, a filtered top-k returns the same
+  rows, order and scores as the exhaustive path (`FTS_FORCE_EXHAUSTIVE`, `fts/mod.rs:61`)
+  on the same snapshot.
+- I2. A filtered atom returns k rows whenever at least k matches pass; fewer only when
+  every match has been considered.
+- I3. No result is dropped to fit a cap. Resource limits fail the query; a long search
+  honours cancel and deadline.
+- I4. With no Broad scope, `/retrieve text`'s top `limit` (before S14's post-storage
+  filters) equals the result with k = 1000 whenever k = 1000 itself lost no rows to
+  filters.
+- I5. `hybrid` results are unchanged by this specification.
 
 ## Acceptance tests
 
-- A1 (engine, property): random corpora, random OR queries and filters; filtered top-k
-  equals the exhaustive path on rows, order and scores (I1), including ties, dangling
-  postings and a filter that rejects everything.
-- A2 (engine): k rows come back when k pass; a filter passing fewer than k returns all
-  of them (I2).
-- A3 (engine): a query whose match vector exceeds a small memory budget fails with the
-  memory error.
-- A4 (engine, timing): the `fts_topk` harness with a filter rejecting 30% of documents:
-  filtered top-k within 1.5× of unfiltered top-k at the same k.
-- A5 (rs): on the owner's-graph copy, the 40 rank-eval queries in all four forms return
-  identical uids, order and scores before and after D2/D3 (I5).
-- A6 (rs): `node_search` consistency after tombstone, restore, cascade, merge and retype;
-  the repair backfill fixes a seeded mismatch and is idempotent (I4).
-- A7 (rs, timing on the copy): keyword p50 ≤ 8 ms, sentence (stop words dropped) p50
-  ≤ 15 ms, every form p90 ≤ 30 ms.
-- A8 (rs): the D3 migration's time and peak memory on the copy, recorded before Batch 2
-  merges.
-- A9 (production, after the owner deploys): every form p50 < 25 ms on the B1 script.
+- A1 (engine, property): random corpora, OR queries, filters and lookups; filtered top-k
+  equals the exhaustive path (I1), with ties, repeated terms, boosters, dangling postings,
+  missing lookup rows, and a filter rejecting everything.
+- A2 (engine): k rows when k pass; all passing rows when fewer pass (I2).
+- A3 (engine): cancel and deadline interrupt a merge over a term matching every document.
+- A4 (engine, timing, `fts_topk` harness on its stop-word corpus): filters passing 70%,
+  1% and 0.1% of documents; filtered top-k is within 1.5× of unfiltered top-k at 70%, and
+  no slower than `FTS_FORCE_EXHAUSTIVE` at 1% and 0.1%.
+- A5 (rs, on the owner's-graph copy): the 40 rank-eval queries in all four forms through
+  `/retrieve text` return identical uids, order and scores before and after D3 (I4); the
+  shortfall counter stays at 0.
+- A6 (rs, on the copy): `/retrieve text` keyword p50 ≤ 8 ms; sentence p50 ≤ 15 ms with
+  stop words dropped; every form p90 ≤ 30 ms.
+- A7 (rs): `hybrid` returns identical results before and after (I5).
+- A8 (production, after the owner deploys): `/retrieve text` p50 < 25 ms in every form on
+  the B1 script.
 
 ## Layering ruling
 
-Per `docs/strategy/LAYERING.md`, mechanism in the engine, meaning in MindGraph. D1 is
-generic engine mechanism: any host with a filtered FTS atom benefits, and no MindGraph
-type or field reaches the engine. Which filters, which columns to denormalize, and the
-stop-word list (rs #304) are MindGraph's. D5 and D6 are engine mechanism.
+Per `docs/strategy/LAYERING.md`: mechanism in the engine, meaning in MindGraph. D1, D2, D4
+and D5 are generic engine mechanism; no MindGraph type or field reaches the engine. Which
+filters, which lookup, the stop-word list (rs #304) and the fusion depth stay in rs.
 
 ## Rejected alternatives
 
-- **Smaller k in rs without engine filtering.** Measured inexact (1,930 of 2,000 rows at
-  k = 10).
-- **Over-fetch in rs (k = 4 × limit) with a re-query when too few survive.** rs cannot
-  tell which atom lost rows after the max-combine without per-atom queries; two round
-  trips on the miss path; still a guess at the factor.
-- **An engine filter that looks up another relation (join inside the atom).** New
-  semantics in the engine for one host's schema; D3's denormalization costs one row write
-  per tombstone (S10).
-- **D5 and D6 first.** O2 shows per-hit work, not posting scans, dominates keyword
-  queries at k = 1000, and that the floor is reachable without a format change. They
-  remain in this specification, gated on measurement.
-- **Stop-word removal in the engine or index.** Meaning (which words are noise) is the
-  host's; rs #304 does it at query time and keeps the index complete for phrases.
+- **Smaller k in rs alone.** Inexact (1,930 of 2,000 rows at k = 10).
+- **v1's D1: record every match, then filter in selection rounds.** Panel: rounds sized
+  by the shortfall alone are unbounded under a selective filter (about 20,000 rounds for
+  a 99.9%-rejecting filter over 400,000 matches), and a pre-fetched row past the k-th
+  survivor can make a filter error where the exhaustive path succeeds. Prior art filters
+  before heap entry. Admission-time filtering needs no match vector and no rounds.
+- **v1's D3: copy node_type and tombstone_at into `node_search`.** Panel: about 45 code
+  paths write `node` rows; `node_search` has a TxTime form whose schema drives migrate,
+  rollback and restore; rs has no resumable migration runner; import and restore would
+  write rows without the columns, and stale defaults fail open; it omitted `layer`, which
+  custom types set per node. Prior art does favour denormalization (Lucene soft deletes,
+  Elasticsearch's guidance), but D2's lookup reads the same snapshot, cannot go stale, and
+  costs one point read per admission.
+- **Filter as a required iterator or bitset (Lucene, Vespa pre-filter).** The engine has
+  no index over arbitrary filter predicates, and a maintained live-documents bitmap would
+  either encode host meaning or need its own write-path upkeep. Admission-time filtering
+  gives the same threshold property. Revisit if A4's 1% case misses.
+- **Lower k for `hybrid`.** Reciprocal-rank fusion depends on the FTS list's depth (S13).
+  A smaller depth is a ranking change, judged on BEAM and HERB under the experiment-design
+  noise floor, not a latency change. Proposed as a separate experiment.
+- **D4 and D5 first.** O2 shows per-hit work, not posting scans, dominates keyword
+  queries at k = 1000, and the floor is reachable without a format change.
+- **Stop-word removal in the engine or index.** Which words are noise is the host's
+  decision; rs #304 does it at query time and keeps the index complete for phrases.
 
 ## Batches
 
-1. **D1** — mnestic PR: filtered top-k, A1–A4. No format change; no release needed for
-   production (the deploy builds mnestic `main`).
-2. **D3, then D2 + D4** — rs PRs: the `node_search` migration and write paths with A6 and
-   A8; then the atom filters and k = limit with A5 and A7.
-3. **Measure** — after the owner deploys Batches 1–2: B1 script on production (A9).
-   **Gate for D5:** keyword p50 above 8 ms, any form's p50 above 25 ms, or the public
-   hybrid-recall benchmark's FTS p50 above SQLite FTS5's (5.5 ms, E7 row).
-4. **D5** — if the gate opens: persisted per-term statistics and MaxScore.
-5. **D6** — its own specification, if D5's measurements leave medium-common terms above
+1. **D1 + D2**: one mnestic PR with A1–A4. No storage-format change; the deploy builds
+   mnestic `main`.
+2. **D3**: one rs PR with A5–A7, after Batch 1 merges.
+3. **Measure**: after the owner deploys Batches 1–2, the B1 script on production (A8).
+   **Gate for D4**: keyword p50 above 8 ms, any form's p50 above 25 ms, or sentence p90
+   above 30 ms on production; or the public hybrid-recall benchmark's FTS p50 above SQLite
+   FTS5's (5.5 ms, E7 row).
+4. **D4**, if the gate opens.
+5. **D5**: its own specification, if D4's measurements leave medium-common terms above
    target.
 
 ## Open questions for the owner
 
-- Q1. D3 changes `node_search`'s schema with a one-off migration on every tenant
-  database. Acceptable, given its measured cost (A8)?
-- Q2. D5 and D6 are gated on measurement rather than scheduled. The original request was
-  one specification covering them; this draft keeps them in it, gated. Agree?
+- Q1. D4 and D5 are gated on measurement rather than scheduled. The request was one
+  specification covering them; this draft keeps them in it, gated. Agree?
+- Q2. Hybrid keeps its FTS depth (I5). Run a separate fusion-depth experiment
+  (BEAM/HERB) to see whether a smaller depth is both faster and no worse?
+
+## Panel record (Pass 3, v1)
+
+Folded: memory-budget plumbing (D1 now threads `Poison` for cancel and deadline; budget
+charging split to its own change); v1 D3 migration and write-path blockers (v1 D3 replaced by
+D2); layer filter (lookup carries `layer`); Broad scope from any source (Residual 1);
+hybrid fusion depth (I5, hybrid out of scope); unbounded rounds and out-of-order filter
+evaluation (D1 redesigned); round fetch-count change (unfiltered fetch unchanged);
+post-storage filters (Residual 2); silent shortfall (shortfall guard); S13 call-site list
+(S15 corrected: `semantic_search_query` is HNSW; two alias and type-batch sites added);
+filter sees the bound score (S7); `fts_search`'s two callers (S11); TxTime form of
+`node_search` (S3); D4 delta read cost (deltas keyed by term); MaxScore under a filter
+(threshold from passing documents); summation order and `df` source (D4 exactness);
+bounds per query, `k1 ≥ 0` (D4); D5 stores summaries, not scores.
+
+Rejected: none. Superseded by the redesign: v1-D3-specific findings on TxTime migration,
+import/restore and repair (no longer apply; D2 reads `node` directly).
