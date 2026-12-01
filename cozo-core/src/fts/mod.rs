@@ -53,6 +53,16 @@ thread_local! {
     /// ranking. Candidate-aware tests use it to prove rejected postings do not
     /// become storage reads; it is diagnostic test support, not a stable API.
     pub static FTS_BASE_ROW_FETCHES: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+
+    /// When `true`, full-text searches on this thread skip the top-k path
+    /// for plain-term queries and score every matching document, as before
+    /// it existed. Exactness tests compare the two; diagnostic test support,
+    /// not a stable API.
+    pub static FTS_FORCE_EXHAUSTIVE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+
+    /// Per-thread count of searches ranked by the top-k path. Diagnostic test
+    /// support, not a stable API.
+    pub static FTS_TOPK_SEARCHES: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
 }
 
 #[derive(Debug, Clone, PartialEq, serde_derive::Serialize, serde_derive::Deserialize)]

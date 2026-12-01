@@ -782,6 +782,26 @@ impl<'s> StoreTx<'s> for RocksDbTx {
         })
     }
 
+    fn range_visit<'a>(
+        &'a self,
+        lower: &[u8],
+        upper: &[u8],
+        visit: &mut dyn FnMut(&[u8], &[u8]) -> Result<bool>,
+    ) -> Result<()>
+    where
+        's: 'a,
+    {
+        let mut inner = self.iter_builder().upper_bound(upper).start();
+        inner.seek(lower);
+        while let Some((k, v)) = inner.pair()? {
+            if k >= upper || !visit(k, v)? {
+                break;
+            }
+            inner.next();
+        }
+        Ok(())
+    }
+
     fn range_count<'a>(&'a self, lower: &[u8], upper: &[u8]) -> Result<usize>
     where
         's: 'a,

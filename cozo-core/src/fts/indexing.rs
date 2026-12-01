@@ -90,6 +90,63 @@ struct LiteralStats {
     doc_len: u32,
 }
 
+/// One plain term's postings, for the top-k path: the document-key bytes
+/// that follow the term in each posting key, packed in scan order (ascending
+/// key order), with each posting's `(tf, doc_len)`.
+struct TermPostings {
+    keys: Vec<u8>,
+    ends: Vec<u32>,
+    stats: Vec<(u32, u32)>,
+    /// Postings of the term in the whole index, candidates or not (IDF's df).
+    df: usize,
+    booster: f64,
+}
+
+impl TermPostings {
+    fn key(&self, i: usize) -> &[u8] {
+        let start = if i == 0 { 0 } else { self.ends[i - 1] as usize };
+        &self.keys[start..self.ends[i] as usize]
+    }
+}
+
+/// A document kept by the top-k selection. Orders worse documents greater
+/// (lower score, then larger key), so a max-heap's top is the one to evict.
+struct Kept<'a> {
+    score: OrderedFloat<f64>,
+    key: &'a [u8],
+}
+
+impl PartialEq for Kept<'_> {
+    fn eq(&self, other: &Self) -> bool {
+        self.cmp(other) == std::cmp::Ordering::Equal
+    }
+}
+impl Eq for Kept<'_> {}
+impl PartialOrd for Kept<'_> {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+impl Ord for Kept<'_> {
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        other
+            .score
+            .cmp(&self.score)
+            .then_with(|| self.key.cmp(other.key))
+    }
+}
+
+/// Decode the document-key part of a posting key (everything after the term).
+fn decode_key_suffix(mut bytes: &[u8], size_hint: usize) -> Tuple {
+    let mut ret = Vec::with_capacity(size_hint);
+    while !bytes.is_empty() {
+        let (val, next) = DataValue::decode_from_key(bytes);
+        ret.push(val);
+        bytes = next;
+    }
+    ret
+}
+
 /// Exact MessagePack prefix for `DataValue::Num(Num::Int(_))`:
 /// `fixmap(1) "Num" fixmap(1) "Int"`.
 const MSGPACK_NUM_INT_PREFIX: &[u8; 10] = b"\x81\xa3Num\x81\xa3Int";
@@ -768,18 +825,36 @@ impl<'a> SessionTx<'a> {
         booster: f64,
         config: &FtsSearch,
     ) -> f64 {
+        let idf = Self::fts_idf(config.score_kind, n_found_docs, n_total);
+        Self::fts_term_score(tf, doc_len, avgdl, idf, booster, config)
+    }
+
+    /// The IDF factor of [`Self::fts_compute_score`]; unused by `Tf`.
+    fn fts_idf(kind: FtsScoreKind, n_found_docs: usize, n_total: usize) -> f64 {
+        match kind {
+            FtsScoreKind::Tf => 0.0,
+            FtsScoreKind::TfIdf | FtsScoreKind::Bm25 => {
+                let df = n_found_docs as f64;
+                (1.0 + (n_total as f64 - df + 0.5) / (df + 0.5)).ln()
+            }
+        }
+    }
+
+    /// [`Self::fts_compute_score`] with the IDF factor computed once per term.
+    fn fts_term_score(
+        tf: usize,
+        doc_len: u32,
+        avgdl: f64,
+        idf: f64,
+        booster: f64,
+        config: &FtsSearch,
+    ) -> f64 {
         let tf = tf as f64;
         match config.score_kind {
             FtsScoreKind::Tf => tf * booster,
-            FtsScoreKind::TfIdf => {
-                let n_found_docs = n_found_docs as f64;
-                let idf = (1.0 + (n_total as f64 - n_found_docs + 0.5) / (n_found_docs + 0.5)).ln();
-                tf * idf * booster
-            }
+            FtsScoreKind::TfIdf => tf * idf * booster,
             FtsScoreKind::Bm25 => {
                 // Okapi BM25: idf · tf·(k1+1) / (tf + k1·(1 − b + b·|D|/avgdl)) · booster
-                let df = n_found_docs as f64;
-                let idf = (1.0 + (n_total as f64 - df + 0.5) / (df + 0.5)).ln();
                 let avgdl = if avgdl > 0.0 { avgdl } else { 1.0 };
                 let norm = 1.0 - config.b + config.b * (doc_len as f64) / avgdl;
                 let denom = tf + config.k1 * norm;
@@ -792,6 +867,286 @@ impl<'a> SessionTx<'a> {
             }
         }
     }
+    /// Scan one plain (non-prefix) term's postings for the top-k path,
+    /// copying only each posting's document-key bytes and `(tf, doc_len)`.
+    fn fts_term_postings(
+        &self,
+        literal: &FtsLiteral,
+        idx_handle: &RelationHandle,
+        candidates: Option<&FxHashSet<Tuple>>,
+    ) -> Result<TermPostings> {
+        crate::fts::FTS_LITERAL_SCANS.with(|c| c.set(c.get() + 1));
+        // The key encoding is self-delimiting, so a key belongs to this term
+        // exactly when it starts with the term's encoded prefix.
+        let prefix =
+            idx_handle.encode_partial_key_for_store(&[DataValue::Str(literal.value.clone())]);
+        let mut end_key_str = literal.value.clone();
+        end_key_str.push(LARGEST_UTF_CHAR);
+        let upper = idx_handle.encode_partial_key_for_store(&[DataValue::Str(end_key_str)]);
+        let doc_arity = idx_handle.metadata.keys.len().saturating_sub(1);
+        let mut out = TermPostings {
+            keys: Vec::new(),
+            ends: Vec::new(),
+            stats: Vec::new(),
+            df: 0,
+            booster: literal.booster.0,
+        };
+        self.store_tx.range_visit(&prefix, &upper, &mut |kvec, vvec| {
+            let Some(suffix) = kvec.strip_prefix(prefix.as_slice()) else {
+                return Ok(false);
+            };
+            out.df += 1;
+            if let Some(allowed) = candidates {
+                if !allowed.contains(&decode_key_suffix(suffix, doc_arity)) {
+                    return Ok(true);
+                }
+            }
+            let (tf, doc_len) = match decode_fts_posting_tf_doc_len(vvec) {
+                Some((tf, doc_len)) => (tf, doc_len),
+                None => {
+                    let vals = try_decode_val_only(kvec, vvec)?;
+                    let froms = vals.first().and_then(DataValue::get_slice).ok_or_else(|| {
+                        miette!("corrupt FTS posting value: missing start offsets")
+                    })?;
+                    let total_length =
+                        vals.get(3).and_then(DataValue::get_int).ok_or_else(|| {
+                            miette!("corrupt FTS posting value: missing document length")
+                        })?;
+                    (froms.len(), total_length as u32)
+                }
+            };
+            out.keys.extend_from_slice(suffix);
+            out.ends.push(
+                u32::try_from(out.keys.len())
+                    .map_err(|_| miette!("FTS term postings exceed 4 GiB of keys"))?,
+            );
+            out.stats.push((
+                u32::try_from(tf).map_err(|_| miette!("FTS term frequency overflow"))?,
+                doc_len,
+            ));
+            Ok(true)
+        })?;
+        Ok(out)
+    }
+
+    /// Top-k ranking for a query of plain terms (one term, or terms joined by
+    /// OR), with no spans: the same scores and order as ranking every matching
+    /// document, without building that list. Each term's postings arrive in
+    /// document-key order, so a k-way merge visits each matching document
+    /// once and sums (BM25) or maxes (TF, TF-IDF) its term scores in query
+    /// order, exactly as the exhaustive path does; a k-sized heap keeps the
+    /// best. Ties rank by ascending document key on both paths. Returns
+    /// `None` for any other query shape, and otherwise the ranked hits plus
+    /// whether documents beyond them were cut off.
+    fn fts_search_topk(
+        &self,
+        ast: &FtsExpr,
+        config: &FtsSearch,
+        n: usize,
+        avgdl: f64,
+    ) -> Result<Option<(Vec<(Tuple, DocHit)>, bool)>> {
+        if config.bind_spans.is_some() {
+            return Ok(None);
+        }
+        let literals: Vec<&FtsLiteral> = match ast {
+            FtsExpr::Literal(l) => vec![l],
+            FtsExpr::Or(children) => {
+                let mut ls = Vec::with_capacity(children.len());
+                for child in children {
+                    match child {
+                        FtsExpr::Literal(l) => ls.push(l),
+                        _ => return Ok(None),
+                    }
+                }
+                ls
+            }
+            _ => return Ok(None),
+        };
+        if literals.iter().any(|l| l.is_prefix) {
+            return Ok(None);
+        }
+        crate::fts::FTS_TOPK_SEARCHES.with(|c| c.set(c.get() + 1));
+        let candidates = config.candidates.as_deref();
+        let terms = literals
+            .iter()
+            .map(|l| self.fts_term_postings(l, &config.idx_handle, candidates))
+            .collect::<Result<Vec<_>>>()?;
+        let idfs: Vec<f64> = terms
+            .iter()
+            .map(|t| Self::fts_idf(config.score_kind, t.df, n))
+            .collect();
+        let sum_terms = config.score_kind == FtsScoreKind::Bm25;
+        let score_of = |t: usize, i: usize| {
+            let (tf, doc_len) = terms[t].stats[i];
+            Self::fts_term_score(
+                tf as usize,
+                doc_len,
+                avgdl,
+                idfs[t],
+                terms[t].booster,
+                config,
+            )
+        };
+
+        let k = config.k;
+        let mut kept: std::collections::BinaryHeap<Kept<'_>> =
+            std::collections::BinaryHeap::with_capacity(k.saturating_add(1));
+        let mut distinct = 0usize;
+        // Merge front: (key, term, posting index), smallest key first and,
+        // among equal keys, terms in query order.
+        let mut front: std::collections::BinaryHeap<Reverse<(&[u8], usize, usize)>> = terms
+            .iter()
+            .enumerate()
+            .filter(|(_, t)| !t.ends.is_empty())
+            .map(|(ti, t)| Reverse((t.key(0), ti, 0)))
+            .collect();
+        let mut current: Option<(&[u8], f64)> = None;
+        while let Some(mut top) = front.peek_mut() {
+            let Reverse((key, ti, i)) = *top;
+            // Advance this term in place: one sift instead of a pop and a push.
+            if i + 1 < terms[ti].ends.len() {
+                *top = Reverse((terms[ti].key(i + 1), ti, i + 1));
+            } else {
+                std::collections::binary_heap::PeekMut::pop(top);
+            }
+            let s = score_of(ti, i);
+            match current.as_mut() {
+                Some((cur, acc)) if *cur == key => {
+                    *acc = if sum_terms { *acc + s } else { acc.max(s) };
+                }
+                _ => {
+                    if let Some((cur, acc)) = current.take() {
+                        distinct += 1;
+                        Self::fts_topk_offer(&mut kept, k, cur, acc);
+                    }
+                    current = Some((key, s));
+                }
+            }
+        }
+        if let Some((cur, acc)) = current.take() {
+            distinct += 1;
+            Self::fts_topk_offer(&mut kept, k, cur, acc);
+        }
+        let truncated = distinct > kept.len();
+        // Ascending `Kept` order is best first.
+        let doc_arity = config.idx_handle.metadata.keys.len().saturating_sub(1);
+        let ranked = kept
+            .into_sorted_vec()
+            .into_iter()
+            .map(|hit| {
+                (
+                    decode_key_suffix(hit.key, doc_arity),
+                    DocHit {
+                        score: hit.score.0,
+                        spans: vec![],
+                    },
+                )
+            })
+            .collect();
+        Ok(Some((ranked, truncated)))
+    }
+
+    fn fts_topk_offer<'k>(
+        kept: &mut std::collections::BinaryHeap<Kept<'k>>,
+        k: usize,
+        key: &'k [u8],
+        score: f64,
+    ) {
+        let cand = Kept {
+            score: OrderedFloat(score),
+            key,
+        };
+        if kept.len() < k {
+            kept.push(cand);
+        } else if let Some(mut worst) = kept.peek_mut() {
+            if cand < *worst {
+                *worst = cand;
+            }
+        }
+    }
+
+    /// Every matching document, best first: score descending, then document
+    /// key ascending.
+    fn fts_ranked_exhaustive(
+        &self,
+        ast: &FtsExpr,
+        config: &FtsSearch,
+        n: usize,
+        avgdl: f64,
+    ) -> Result<Vec<(Tuple, DocHit)>> {
+        let mut result: Vec<_> = self
+            .fts_search_impl(ast, config, n, avgdl)?
+            .into_iter()
+            .collect();
+        result.sort_by(|(ka, a), (kb, b)| {
+            OrderedFloat(b.score)
+                .cmp(&OrderedFloat(a.score))
+                .then_with(|| ka.cmp(kb))
+        });
+        Ok(result)
+    }
+
+    /// Read base rows for ranked hits, best first, until `k` rows survive
+    /// (dangling postings and the filter drop hits). Returns the rows and the
+    /// number of dangling hits seen.
+    fn fts_fetch_ranked(
+        &self,
+        result: &[(Tuple, DocHit)],
+        config: &FtsSearch,
+        filter_code: &Option<(Vec<Bytecode>, SourceSpan)>,
+        stack: &mut Vec<DataValue>,
+    ) -> Result<(Vec<Tuple>, u64)> {
+        // Fetch in batches of the remaining needed rows so a healthy index
+        // still reads exactly `k` base rows, using one `multi_get` instead of
+        // `k` serial point gets (E7).
+        let mut ret = Vec::with_capacity(config.k.min(result.len()));
+        let mut dangling = 0u64;
+        let mut idx = 0usize;
+        while ret.len() < config.k && idx < result.len() {
+            let need = (config.k - ret.len()).min(result.len() - idx);
+            let slice = &result[idx..idx + need];
+            let key_slices: Vec<&[DataValue]> = slice.iter().map(|(k, _)| k.as_slice()).collect();
+            crate::fts::FTS_BASE_ROW_FETCHES.with(|count| count.set(count.get() + need as u64));
+            let base_rows = config.base_handle.get_current_batch(self, &key_slices)?;
+            for ((_, hit), row_opt) in slice.iter().zip(base_rows) {
+                let Some(mut cand_tuple) = row_opt else {
+                    dangling += 1;
+                    continue;
+                };
+
+                if config.bind_score.is_some() {
+                    cand_tuple.push(DataValue::from(hit.score));
+                }
+                if config.bind_spans.is_some() {
+                    let mut spans = hit.spans.clone();
+                    spans.sort_unstable();
+                    spans.dedup();
+                    cand_tuple.push(DataValue::List(
+                        spans
+                            .into_iter()
+                            .map(|(f, t)| {
+                                DataValue::List(vec![
+                                    DataValue::from(f as i64),
+                                    DataValue::from(t as i64),
+                                ])
+                            })
+                            .collect(),
+                    ));
+                }
+
+                if let Some((code, span)) = filter_code {
+                    if !eval_bytecode_pred(code, &cand_tuple, stack, *span)? {
+                        continue;
+                    }
+                }
+
+                ret.push(cand_tuple);
+            }
+            idx += need;
+        }
+        Ok((ret, dangling))
+    }
+
     pub(crate) fn fts_search(
         &self,
         q: &str,
@@ -843,64 +1198,33 @@ impl<'a> SessionTx<'a> {
                 (n_docs as usize, avgdl)
             }
         };
-        let mut result: Vec<_> = self
-            .fts_search_impl(&ast, config, n, avgdl)?
-            .into_iter()
-            .collect();
-        result.sort_by_key(|(_, hit)| Reverse(OrderedFloat(hit.score)));
-
         // The ranked list is not cut to `k` before the base rows are read: a
-        // hit can be dropped below (dangling posting, or the filter), and the
-        // next-best hit must then take its place. Fetch in batches of the
-        // remaining needed rows so a healthy index still reads exactly `k` base
-        // rows, using one `multi_get` instead of `k` serial point gets (E7).
-        let mut ret = Vec::with_capacity(config.k.min(result.len()));
-        let mut dangling = 0u64;
-        let mut idx = 0usize;
-        while ret.len() < config.k && idx < result.len() {
-            let need = (config.k - ret.len()).min(result.len() - idx);
-            let slice = &result[idx..idx + need];
-            let key_slices: Vec<&[DataValue]> =
-                slice.iter().map(|(k, _)| k.as_slice()).collect();
-            crate::fts::FTS_BASE_ROW_FETCHES
-                .with(|count| count.set(count.get() + need as u64));
-            let base_rows = config.base_handle.get_current_batch(self, &key_slices)?;
-            for ((_, hit), row_opt) in slice.iter().zip(base_rows) {
-                let Some(mut cand_tuple) = row_opt else {
-                    dangling += 1;
-                    continue;
-                };
-
-                if config.bind_score.is_some() {
-                    cand_tuple.push(DataValue::from(hit.score));
+        // hit can be dropped (dangling posting, or the filter), and the
+        // next-best hit must then take its place. Plain-term queries without a
+        // filter rank only the top `k`; if dangling postings then leave fewer
+        // than `k` rows, the full ranking supplies the rest.
+        let fast = if filter_code.is_none()
+            && !crate::fts::FTS_FORCE_EXHAUSTIVE.with(|force| force.get())
+        {
+            self.fts_search_topk(&ast, config, n, avgdl)?
+        } else {
+            None
+        };
+        let (ret, dangling) = match fast {
+            Some((top, truncated)) => {
+                let (ret, dangling) = self.fts_fetch_ranked(&top, config, filter_code, stack)?;
+                if truncated && ret.len() < config.k {
+                    let full = self.fts_ranked_exhaustive(&ast, config, n, avgdl)?;
+                    self.fts_fetch_ranked(&full, config, filter_code, stack)?
+                } else {
+                    (ret, dangling)
                 }
-                if config.bind_spans.is_some() {
-                    let mut spans = hit.spans.clone();
-                    spans.sort_unstable();
-                    spans.dedup();
-                    cand_tuple.push(DataValue::List(
-                        spans
-                            .into_iter()
-                            .map(|(f, t)| {
-                                DataValue::List(vec![
-                                    DataValue::from(f as i64),
-                                    DataValue::from(t as i64),
-                                ])
-                            })
-                            .collect(),
-                    ));
-                }
-
-                if let Some((code, span)) = filter_code {
-                    if !eval_bytecode_pred(code, &cand_tuple, stack, *span)? {
-                        continue;
-                    }
-                }
-
-                ret.push(cand_tuple);
             }
-            idx += need;
-        }
+            None => {
+                let full = self.fts_ranked_exhaustive(&ast, config, n, avgdl)?;
+                self.fts_fetch_ranked(&full, config, filter_code, stack)?
+            }
+        };
         if dangling > 0 {
             crate::fts::FTS_DANGLING_POSTINGS_SKIPPED
                 .fetch_add(dangling, std::sync::atomic::Ordering::Relaxed);

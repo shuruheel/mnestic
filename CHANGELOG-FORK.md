@@ -24,6 +24,25 @@ provenance and licensing.
 
 ### Changed
 
+- **Full-text search of plain terms ranks only the top k.** A query of one
+  term, or of terms joined by `OR` (MindGraph's retrieval form), with no
+  spans and no `filter:`, used to decode every posting into a tuple, sum
+  scores in a hash map keyed by those tuples, and sort every matching
+  document. Each term's postings now stream from RocksDB without copying
+  (`StoreTx::range_visit`), keeping only the document-key bytes and
+  `(tf, doc_len)`; a k-way merge over the terms, which are already in key
+  order, sums each document's scores in query order, and a k-sized heap
+  keeps the best. Scores are bit-identical to the old path. On a 400k-document
+  corpus shaped like the hybrid-recall benchmark (6-term OR queries, k = 100,
+  two terms with ~40k postings each), median search time fell from 33-40 ms
+  to 16 ms (`cozo-core/examples/fts_topk.rs`). Ties at equal score now rank
+  by ascending document key on every path, where before they followed hash
+  order, so results are deterministic. If dangling postings leave fewer than
+  k rows, the full ranking supplies the rest, as before. Other query shapes
+  (AND, NOT, NEAR, phrases, prefixes, spans, filters) keep the exhaustive
+  path. `cozo-core/src/fts/indexing.rs`, `storage/mod.rs`, `storage/rocks.rs`;
+  guarded by `cozo-core/tests/fts_topk.rs`, which compares both paths on mem,
+  SQLite and RocksDB.
 - **Persisted BM25 corpus totals are on by default for RocksDB, and the engine
   maintains them itself.** Until now a host had to call
   `enable_persisted_fts_stats()` after open and then run `seed_fts_stats()` and
