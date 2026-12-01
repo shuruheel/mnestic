@@ -1,5 +1,8 @@
 // SPDX-License-Identifier: MPL-2.0
-//! Persisted BM25 corpus totals (opt-in, RocksDB). See `src/fts/persist.rs`.
+//! Persisted BM25 corpus totals (RocksDB, on by default). See `src/fts/persist.rs`.
+//!
+//! Most tests here check the seed/fold mechanics by hand, so they open with
+//! the engine's own upkeep off (`open`); `open_default` is a plain open.
 #![cfg(feature = "storage-rocksdb")]
 
 use std::collections::BTreeMap;
@@ -12,8 +15,27 @@ use cozo::{DbInstance, FtsStatsOpen, NamedRows, ScriptMutability, FTS_DOC_STATS_
 const SEARCH: &str =
     "?[id, score] := ~doc:idx{id | query: 'alpha', k: 50, bind_score: score} :order id";
 
-fn open(path: &Path) -> DbInstance {
+fn open_default(path: &Path) -> DbInstance {
     DbInstance::new("rocksdb", path.to_str().unwrap(), "").unwrap()
+}
+
+/// Persisted totals on, automatic upkeep off.
+fn open(path: &Path) -> DbInstance {
+    let db = open_default(path);
+    if let DbInstance::RocksDb(inner) = &db {
+        inner.set_fts_stats_upkeep(false);
+    }
+    db
+}
+
+/// Persisted totals off, as with an older engine.
+fn open_without(path: &Path) -> DbInstance {
+    DbInstance::new(
+        "rocksdb",
+        path.to_str().unwrap(),
+        r#"{"persisted_fts_stats": false}"#,
+    )
+    .unwrap()
 }
 
 fn write(db: &DbInstance, script: &str) -> NamedRows {
@@ -227,7 +249,7 @@ fn any_write_without_maintenance_resets_the_records() {
     }
     {
         // Persistence off: an older engine, or this engine with the option off.
-        let db = open(&path);
+        let db = open_without(&path);
         write(&db, "?[id] <- [['d1'], ['d2']] :rm doc {id}");
     }
     let db = open(&path);
@@ -282,7 +304,7 @@ fn reindex_leaves_the_index_unseeded_and_reseeding_is_exact() {
 #[test]
 fn without_enabling_nothing_is_written_and_seed_is_a_no_op() {
     let dir = tempfile::tempdir().unwrap();
-    let db = open(&dir.path().join("db"));
+    let db = open_without(&dir.path().join("db"));
     setup(&db, 10);
     assert_eq!(db.seed_fts_stats().unwrap(), 0);
     assert_unseeded(&db);
@@ -401,4 +423,100 @@ fn folding_an_unseeded_index_does_nothing() {
         "the seed removed the deltas its scan included"
     );
     assert_exact(&db);
+}
+
+#[test]
+fn a_plain_open_enables_and_a_second_enable_keeps_the_epoch() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("db");
+    {
+        let db = open_default(&path);
+        setup(&db, 10);
+        // Already on: the outcome of the open's own enable, not a new epoch.
+        assert_eq!(db.enable_persisted_fts_stats().unwrap(), FtsStatsOpen::Reset);
+        db.seed_fts_stats().unwrap();
+        assert_eq!(db.enable_persisted_fts_stats().unwrap(), FtsStatsOpen::Reset);
+        assert_exact(&db);
+    }
+    let db = open_default(&path);
+    assert_eq!(db.enable_persisted_fts_stats().unwrap(), FtsStatsOpen::Trusted);
+    assert_exact(&db);
+}
+
+#[test]
+fn the_first_search_seeds_by_itself_and_later_searches_never_scan() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = open_default(&dir.path().join("db"));
+    setup(&db, 100);
+    assert_unseeded(&db);
+    read(&db, SEARCH);
+    assert_exact(&db);
+
+    let stop = Arc::new(AtomicBool::new(false));
+    let writer = {
+        let (db, stop) = (db.clone(), stop.clone());
+        std::thread::spawn(move || {
+            let mut i = 0;
+            while !stop.load(Ordering::Relaxed) {
+                let script = format!(
+                    "?[id, body] <- [['n{}', 'alpha {}']] :put doc {{id => body}}",
+                    i % 50,
+                    "z ".repeat(i % 3)
+                );
+                let _ = db.run_script(&script, BTreeMap::new(), ScriptMutability::Mutable);
+                i += 1;
+            }
+        })
+    };
+    let before = scans();
+    for _ in 0..100 {
+        read(&db, SEARCH);
+    }
+    assert_eq!(scans(), before, "a search scanned postings for its totals");
+    stop.store(true, Ordering::Relaxed);
+    writer.join().unwrap();
+    assert_exact(&db);
+}
+
+#[test]
+fn reindex_is_reseeded_by_the_next_script() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = open_default(&dir.path().join("db"));
+    setup(&db, 40);
+    read(&db, SEARCH);
+    assert_exact(&db);
+    write(&db, "::reindex doc");
+    read(&db, SEARCH);
+    assert_exact(&db);
+}
+
+#[test]
+fn writers_alone_keep_the_records_folded() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = open_default(&dir.path().join("db"));
+    setup(&db, 10);
+    read(&db, SEARCH);
+    assert_exact(&db);
+    // No searches from here: writer upkeep alone must bound the deltas.
+    for i in 0..700 {
+        write(
+            &db,
+            &format!("?[id, body] <- [['g{i}', 'alpha']] :put doc {{id => body}}"),
+        );
+    }
+    assert!(
+        deltas(&db) < 256,
+        "{} unfolded deltas after 700 writes",
+        deltas(&db)
+    );
+    assert_exact(&db);
+}
+
+#[test]
+fn turning_upkeep_off_leaves_an_unseeded_index_unseeded() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = open(&dir.path().join("db"));
+    setup(&db, 10);
+    read(&db, SEARCH);
+    assert_unseeded(&db);
 }

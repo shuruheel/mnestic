@@ -16,11 +16,37 @@ provenance and licensing.
   rose from 8 ms to 234 ms at 40k chunks and its fused p99 to 2.3 s at 400k.
   `enable_persisted_fts_stats()` returns `"trusted"`, `"reset"` or
   `"unsupported"` (backends other than RocksDB); `seed_fts_stats()` returns
-  the number of indexes seeded. Opt-in, as in Rust. `cozo-lib-python/src/lib.rs`;
-  guarded by `cozo-lib-python/tests/test_fts_persisted_stats.py`, run against
-  every built wheel and the sdist.
+  the number of indexes seeded. Since the change below turns persisted totals
+  on at open, these are needed only to read the open's outcome or to seed
+  ahead of the first search. `cozo-lib-python/src/lib.rs`; guarded by
+  `cozo-lib-python/tests/test_fts_persisted_stats.py`, run against every built
+  wheel and the sdist.
 
 ### Changed
+
+- **Persisted BM25 corpus totals are on by default for RocksDB, and the engine
+  maintains them itself.** Until now a host had to call
+  `enable_persisted_fts_stats()` after open and then run `seed_fts_stats()` and
+  `fold_fts_stats()` on a schedule; a host that did not saw full-text searches
+  rescan their index whenever they overlapped a write. In the hybrid-recall
+  benchmark's mixed phase (20 writes a second), turning them on took mnestic's
+  full-text p99 from 246 ms to 7.9 ms at 40k chunks and from 3,364 ms to 51 ms
+  at 400k, with write latency and recall unchanged. Now `new_cozo_rocksdb`,
+  `new_cozo_rocksdb_with_memory` and `DbInstance::new("rocksdb", …)` enable
+  them, and a second `enable_persisted_fts_stats()` returns the first one's
+  outcome instead of starting a new epoch. Upkeep needs no thread: a search
+  that finds an index unseeded, or holding 256 or more unfolded delta records,
+  and a writer whose deltas to an index reach 256, mark the index; after the
+  script ends, the engine seeds or folds it in short transactions of its own.
+  An index is therefore seeded by the first script that searches it after a
+  reset, and that script pays one posting scan. A failed automatic seed is not
+  retried for 30 seconds. Opt out per open with
+  `{"persisted_fts_stats": false}` in the RocksDB options (or
+  `new_cozo_rocksdb_without_fts_stats`); `Db::set_fts_stats_upkeep(false)`
+  keeps the records but leaves seeding and folding to the host. No format
+  change: an older engine's writes still invalidate the records at the next
+  open. `cozo-core/src/fts/persist.rs`, `runtime/db.rs`, `storage/rocks.rs`,
+  `lib.rs`; guarded by `cozo-core/tests/fts_persisted_stats.rs`.
 
 - **A new HNSW vertex selects `m` links on layer 0, not `2m`.** Layer 0 caps
   every vertex at `m_max0 = 2m`, and the insert path selected up to that cap

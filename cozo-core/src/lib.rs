@@ -106,7 +106,8 @@ pub use storage::mem::{new_cozo_mem, MemStorage};
 pub use storage::newrocks::{new_cozo_newrocksdb, NewRocksDbStorage};
 #[cfg(feature = "storage-rocksdb")]
 pub use storage::rocks::{
-    new_cozo_rocksdb, new_cozo_rocksdb_with_memory, process_default_rocks_memory, RocksDbStorage,
+    new_cozo_rocksdb, new_cozo_rocksdb_with_memory, new_cozo_rocksdb_without_fts_stats,
+    process_default_rocks_memory, RocksDbStorage,
     RocksMemoryConfig, RocksMemoryConfigError, RocksMemoryResources, RocksMemoryStats,
     SharedMemoryConfigConflict,
 };
@@ -255,23 +256,34 @@ impl DbInstance {
                     #[serde(default = "default_memtable_fraction")]
                     memtable_fraction: f64,
                 }
+                fn on() -> bool {
+                    true
+                }
                 #[derive(serde_derive::Deserialize)]
                 struct RocksDbOpts {
                     #[serde(default)]
                     shared_memory: Option<SharedMemoryOpts>,
+                    /// Persisted BM25 corpus totals (mnestic fork); on unless
+                    /// `false`. See `Db::enable_persisted_fts_stats`.
+                    #[serde(default = "on")]
+                    persisted_fts_stats: bool,
                 }
                 let opts: RocksDbOpts = serde_json::from_str(options).into_diagnostic()?;
-                match opts.shared_memory {
-                    None => Self::RocksDb(new_cozo_rocksdb(path)?),
+                let db = match opts.shared_memory {
+                    None => storage::rocks::new_cozo_rocksdb_without_fts_stats(path)?,
                     Some(shared) => {
                         let config = RocksMemoryConfig {
                             total_bytes: shared.total_bytes,
                             memtable_fraction: shared.memtable_fraction,
                         };
                         let handle = process_default_rocks_memory(config)?;
-                        Self::RocksDb(new_cozo_rocksdb_with_memory(path, &handle)?)
+                        storage::rocks::open_with_memory(path, &handle)?
                     }
+                };
+                if opts.persisted_fts_stats {
+                    db.enable_persisted_fts_stats()?;
                 }
+                Self::RocksDb(db)
             }
             #[cfg(feature = "storage-new-rocksdb")]
             "newrocksdb" => Self::NewRocksDb(new_cozo_newrocksdb(path)?),

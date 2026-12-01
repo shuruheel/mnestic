@@ -788,12 +788,15 @@ impl CozoDbPy {
     /// index, a cost that grows with the corpus. With them, each search reads
     /// the totals from a few records.
     ///
-    /// Call right after opening, before other work. Returns `"trusted"` when
-    /// nothing wrote to the store since the last clean close, so the stored
-    /// totals are reused; `"reset"` when they were invalidated, in which case
-    /// every index stays unseeded (searches behave as without this feature)
-    /// until [`Self::seed_fts_stats`] runs; `"unsupported"` on backends other
-    /// than RocksDB, where nothing changes. Forwards to
+    /// A RocksDB open already turns them on (unless its options carry
+    /// `"persisted_fts_stats": false`) and the engine seeds and folds them
+    /// itself, so this call only reports what that open found; it never starts
+    /// a new epoch. Returns `"trusted"` when nothing wrote to the store since
+    /// the last clean close, so the stored totals are reused; `"reset"` when
+    /// they were invalidated, in which case each index is seeded by the first
+    /// search that needs it (or by [`Self::seed_fts_stats`]);
+    /// `"unsupported"` on backends other than RocksDB, where nothing changes.
+    /// After an open with persisted totals off it turns them on. Forwards to
     /// [`DbInstance::enable_persisted_fts_stats`].
     pub fn enable_persisted_fts_stats(&self, py: Python<'_>) -> PyResult<&'static str> {
         let db = self.db_for_storage(py)?;
@@ -808,8 +811,9 @@ impl CozoDbPy {
     }
     /// Seed persisted BM25 totals for every full-text index whose records are
     /// missing or invalid (mnestic fork). Each such index is scanned once in a
-    /// read-only transaction; writers are not paused. Call after
-    /// [`Self::enable_persisted_fts_stats`] returns `"reset"`, and after
+    /// read-only transaction; writers are not paused. Optional: the engine
+    /// seeds an index on the first search that needs it, and this moves that
+    /// scan ahead of the first search, for example right after open or after
     /// creating a full-text index. Returns the number of indexes seeded; 0
     /// when persisted totals are not enabled. Forwards to
     /// [`DbInstance::seed_fts_stats`].
