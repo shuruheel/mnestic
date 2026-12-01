@@ -175,6 +175,7 @@ fn main() {
 /// the engine's persisted-totals upkeep off. Prints write and search
 /// latency percentiles.
 fn mixed(db: &DbInstance, queries: &[String], secs: u64, docs: usize) {
+    #[cfg(feature = "storage-rocksdb")]
     if std::env::var("FTS_UPKEEP").as_deref() == Ok("0") {
         if let DbInstance::RocksDb(inner) = db {
             inner.set_fts_stats_upkeep(false);
