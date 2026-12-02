@@ -1,6 +1,6 @@
 # Filtered ranked full-text retrieval
 
-Status: **DRAFT v5, 2026-12-02. External review folded; confirmation round pending.**
+Status: **DRAFT v6, 2026-12-02. Two external review rounds folded.**
 Covers mnestic and its adoption in mindgraph-rs. Roadmap row: MNESTIC-ROADMAP E7.
 
 Provenance:
@@ -17,7 +17,10 @@ Provenance:
 - External review of v4 (2026-12-02, owner's request): Codex (gpt-6.2-astra, high) and
   Gemini 4 Neon (high), each read-only against both checkouts and the evidence. 27
   findings (8 blockers, 17 major, 2 minor); both verdicts "do not approve" as drafted.
-  All folded in v5; the record is at the end.
+  All folded in v5.
+- Confirmation round on v5 (2026-12-02, same reviewers): Gemini "approve with changes"
+  (5 changes); Codex "do not approve" (1 blocker, 8 major, all on v5's new text). All
+  folded in v6; the record is at the end.
 
 ## Problem
 
@@ -99,7 +102,9 @@ Seam: `fts_search` (`indexing.rs:1150`), `fts_search_topk` (`:941`), `fts_fetch_
 
 - A filtered atom takes the top-k path (S5 no longer skips it). The merge ranks the best
   `h = 2k + 16` matches (saturating) without reading any row; an unfiltered atom keeps
-  `h = k`.
+  `h = k`. `k` may be any positive integer, so neither heap reserves capacity from it:
+  both grow with the matches found, with checked arithmetic and a memory-budget check
+  before each growth.
 - `fts_fetch_ranked` is unchanged (S9): it reads that list best first in batches of the
   rows still needed and stops at the k-th survivor. Per ranked key, in this order: base
   row present (else a dangling posting, skipped); with D2, lookup row present (else a
@@ -111,11 +116,14 @@ Seam: `fts_search` (`indexing.rs:1150`), `fts_search_topk` (`:941`), `fts_fetch_
   `fts_fetch_ranked` continues from that heap until k rows survive or no match is left.
   Postings are not scanned again: today's S10 scan goes away for filtered and unfiltered
   atoms alike.
-- **Total order.** Score descending, then document key ascending, compared as encoded
-  key bytes on every path. The top-k path runs only for an index whose document-key
-  column types all encode in value order (a per-type property test establishes the list;
-  a vector-typed key does not qualify, S8); any other index keeps the exhaustive path.
-  Summation stays in query-term order.
+- **Total order.** Score descending, then document key ascending in decoded tuple order,
+  as `fts_ranked_exhaustive` sorts today (S8). The top-k path compares encoded key bytes
+  and runs only for an index whose document-key column types all encode in exactly that
+  order; a per-type property test establishes the list, and vector columns, untyped
+  (`Any`) columns and lists containing either do not qualify. Any other index keeps the
+  exhaustive path and its tuple comparator. Admission to the list, the list's output, the
+  widening boundary and the heap all use this one order. Summation stays in query-term
+  order.
 - **Exactness.** The list and the heap are consecutive prefixes of that order and rows
   are filtered in it, so the result is the first k passing matches: the same rows, order
   and scores as the exhaustive path.
@@ -135,8 +143,9 @@ Seam: `fts_search` (`indexing.rs:1150`), `fts_search_topk` (`:941`), `fts_fetch_
 - `fts_search` receives the caller's `Poison` (S15; the engine hybrid leg passes its own).
   One counter per search is checked every 65,536 postings or documents across the corpus
   statistics scan on a cold cache, the term scans (`fts_term_postings` and the exhaustive
-  scan), both merges and the heap build, and at every read batch, so a long search honours
-  cancel and deadline. Charging the postings themselves to the memory budget is a separate
+  scan), both merges, the heap build, the ordered extraction of the list and of the heap,
+  and between read chunks (a batch is read in chunks of at most 1,024 rows), so a long
+  search honours cancel and deadline. Charging the postings themselves to the memory budget is a separate
   change to `docs/specs/memory-budget.md`.
 - Query shapes outside S6 keep today's path.
 
@@ -154,15 +163,18 @@ relation that `filter:` may use:
 
 - **Grammar.** Two options, each evaluated to a constant like `candidates:`
   (`program.rs:1578-1620`; options are `ident: expr`, `cozoscript.pest:69`, `:113`).
-  They come as a pair and need `filter:`; any one without the others is an error.
+  `filter:` alone stays valid. If either lookup option is given, both of them and
+  `filter:` are required.
   `lookup_bind` is a non-empty list of distinct column names of the lookup relation, none
   equal to a binding the atom writes, to `bind_score` or to `bind_spans` (checked on the
   names as written, before the compiler renames repeated variables).
 - **Resolution** (in `SearchInput::normalize`, which passes its transaction on to
-  `normalize_fts`): the target is a stored base relation, resolved with
-  `get_relation_for_read` (`cozo-core/src/runtime/relation.rs:143`), so an index
-  (`rel:idx`) or a temporary relation is rejected and the effective read permission
-  applies. Its logical key (`index_key_len`, `runtime/relation.rs:580-582`) must equal the
+  `normalize_fts`): the option is evaluated once per search atom, and that one name and
+  handle serve target validation, the access check, the `:as_of` check, column binding and
+  execution. The target is a stored base relation: a name containing `:` (an index) and a
+  temporary relation (`_` prefix) are rejected explicitly, and the relation is resolved
+  with `get_relation_for_read` (`cozo-core/src/runtime/relation.rs:143`) so the effective
+  read permission applies. Its logical key (`index_key_len`, `runtime/relation.rs:580-582`) must equal the
   base relation's in length and in exact column type; a lookup relation with a Validity
   column anywhere in its key is rejected.
 - **Binding.** Lookup columns are filter-local names, appended to the filter's bindings
@@ -175,8 +187,8 @@ relation that `filter:` may use:
   shapes outside S6, `FTS_FORCE_EXHAUSTIVE`).
 - **As-of.** A lookup reads current belief. A query with `:as_of` whose FTS atom names a
   transaction-time lookup relation fails with `search::as_of_unsupported`, also when the
-  base relation is plain; `apply_as_of_default` evaluates the option to a constant to see
-  it (`program.rs:1023-1117`).
+  base relation is plain; `apply_as_of_default` sees the target through the same single
+  evaluation (`program.rs:1023-1117`).
 - **Missing rows.** A document with a base row and no lookup row fails the filter and is
   counted in its own counter and diagnostic naming the lookup relation. With neither row
   it is a dangling posting.
@@ -198,19 +210,24 @@ Seam: `query_fts_search` in rs `cozo.rs`; it serves every caller in S3.
 - A type restriction over at most `N` live nodes is passed as a candidate set, read as in
   D4a on the search's snapshot, instead of a filter condition, so a rare type never drives
   the read count; liveness, layer and exclusions stay in `filter:`.
-- Exact scope stays `candidates:`. The final rule keeps its join, its filters and its
-  scope rules (they recheck a scope that was resolved in an earlier read) and now covers
-  at most `3 × limit` rows.
+- **Scope.** An unscoped search, and one whose exact scope `query_fts_search` resolves
+  itself, take this path; the scope is then resolved on the search's snapshot and passed
+  as `candidates:`. The final rule keeps its join, its filters and its scope rules and now
+  covers at most `3 × limit` rows.
 - **What the result is.** Each atom returns its `limit` best eligible hits in the order
   `score DESC, uid ASC`. A node in the top `limit` of the full eligible ranking by
   `max(score)` is among the `limit` best of the atom that gives its maximum, so it is
   returned with its true score; every other node is returned with a score no higher than
-  its true one. The result is therefore the top `limit` of the full eligible ranking. It
-  equals today's result except where today's cut at 1,000 hits removed eligible nodes
-  (I4); there the new result is the correct one.
-- **Residual 1, Broad scope.** Any `ScopedUids::Broad` (project documents, spaces, or
-  their intersection above the 20,000-node exact threshold) keeps `k = max(limit, 1000)`
-  and the post-join scope rules. The request records which path ran.
+  its true one. The result is therefore the top `limit` of the full eligible ranking on
+  that snapshot. It equals today's result except where today's cut at 1,000 hits removed
+  eligible nodes (I4); there the new result is the correct one.
+- **Residual 1, scopes this path cannot make exact.** Two cases keep today's query
+  unchanged (`k = max(limit, 1000)`, candidates as today, post-join scope rules): any
+  `ScopedUids::Broad` (project documents, spaces, or their intersection above the
+  20,000-node exact threshold), and an exact scope the caller resolved earlier and passed
+  in (`opts.resolved_scope`), whose members can have changed before the search's snapshot:
+  with `k = limit`, a member revoked in between could take a place and then be dropped by
+  the recheck. The request records which path ran.
 - **Residual 2, post-storage filters (S22).** The classification ceiling and `source`
   filter keep their current behaviour and can still return fewer than `limit` rows.
 
@@ -228,12 +245,17 @@ engine change.
 - With the option set and a non-empty type restriction, rs opens one read snapshot (S21)
   and on it reads the live nodes of the requested types (deduplicated, minus
   `exclude_node_types`) from `node:type_tombstone_idx`, stopping at `N + 1` rows in all,
-  `N = 10,000`.
+  `N = 10,000`. A snapshot holds an execution permit until it is closed, so every read the
+  search makes while it is open (scope, the embedding count, the vector leg's sizing
+  probe, the fused query) goes through it, and it is closed before the rows are read,
+  before the vector extras are fetched and before any fallback to today's path.
 - At most `N` rows: the set, intersected with an exact scope when there is one, is passed
   to every enabled FTS atom as `candidates:` (S12, S20), and the fused query runs on the
   same snapshot. Every full-text hit is then a live node of a requested type. The depth is
   unchanged: `max(limit, depth)`, an explicit `fts_depth` honoured as today. An empty set
-  returns no results (the same snapshot shows no live node of those types).
+  returns no results (the same snapshot shows no live node of those types). An exact scope
+  the caller resolved earlier restricts the set as given; the eligibility join rechecks
+  it, as today.
 - More than `N` rows: today's path, and a counter records it. `N` is an enumeration
   budget, not a claim about selectivity: at this graph's 2% chunk share it covers graphs
   up to about 500,000 live nodes. Past it the search degrades to today's behaviour, not
@@ -253,25 +275,34 @@ engine change.
   vectors, compared per request:
   1. Free, on the owner's-graph copy, through `/retrieve/context` in the request shapes
      of `context-depth/README.md` plus one with a time filter (48 candidates) and one with
-     passages (`vector_extra`). Arms: off; on; on with the source-text search's depth
-     capped at 100 chunks; and a reference that fuses the full eligible lexical ranking
-     with an exact vector ranking of the candidate set's embeddings (the comparison Vespa
-     makes when a filter is selective). Pass for "on": the path's counter shows it ran for
-     every chunk-bearing request; ordered chunk ids equal the depth-10000 arm's wherever
-     that arm returned `chunk_limit` chunks, and no request returns fewer chunks than it;
-     node and article ids identical to off; context p50 on a quiet box, arms interleaved,
-     not more than 5% above off. Reported, not gating: overlap of every arm with the
-     reference, and the capped arm on 40 queries not used to choose the cap. The cap and
-     an exact vector leg are adopted only by a later ruling on those numbers.
+     passages (`vector_extra`); the manifest of requests and the held-out queries are
+     frozen before the first run. Arms: `off`; `off-10000` (the source-text search at
+     depth 10,000, every other search at baseline); `on`; `on-full` (`on` with the
+     source-text depth at `N`, so every candidate chunk is ranked); `on-100` (`on` capped
+     at 100 chunks); and `reference`, which fuses the full eligible lexical ranking with an
+     exact vector ranking of the candidate set's embeddings (the comparison Vespa makes
+     when a filter is selective). Recorded per request: ordered chunk, node and article
+     ids, counts, whether the candidate path ran, and a hash of the rendered text. Pass for
+     `on`: the path ran for every request whose source-text search had a lexical query; no
+     request returns fewer chunks than `off` or `off-10000`; node and article ids identical
+     to `off`; context p50 on a quiet box, arms interleaved, not more than 5% above `off`.
+     Reported, not gating: ordered chunk ids of `on` against `off-10000`, `on-full` and
+     `reference`, and `on-100` on the 40 held-out queries. A cap and an exact vector leg
+     are adopted only by a later ruling on those numbers.
   2. Free: a replay of the retrieval requests of BEAM-100K and of HERB (their own
      questions, request shapes and settings) with the setting on and off. If the path ran
      and every response is identical in what the reader model receives, the setting
      changes nothing those benchmarks can measure and it turns on without a paid run.
+     Gates 1 and 2 are repeated on the build that carries Batch 2 before that conclusion
+     is relied on, since D3 changes the text-only searches inside a context read.
   3. Otherwise one arm in the next paid BEAM and HERB run (already planned, owner
-     2026-12-02), scored on the same questions as the baseline arm. Pass: not below the
-     baseline by more than the margin fixed before the run (BEAM: 1.3 points, the
-     two-run null of 2026-11-17; HERB: its null from a repeated baseline arm in that
-     run). Inside the margin on the low side is inconclusive, and the setting stays off.
+     2026-12-02), scored on the same questions as the baseline arm. For each benchmark let
+     Δ be the arm's score minus the baseline's on those questions and `m` the margin: for
+     BEAM 1.3 points (the two-run null of 2026-11-17); for HERB the spread of a repeated
+     baseline arm in that run, by a calculation written down before scoring and applied
+     before the treatment arm's scores are read. Δ ≥ 0 passes; −m ≤ Δ < 0 is
+     inconclusive, and the setting stays off unless a repeat run passes; Δ < −m fails.
+     Both benchmarks must pass.
   The setting is removed once the default is decided.
 
 **D4b. The depth of searches with no type restriction.** With D4a on, the source-text
@@ -280,9 +311,13 @@ not move. The evidence for 300: on `/retrieve hybrid`, 3 of 800 top-10 results c
 at positions 8–10, and the top 3 are the same for 79 of 80 queries; in
 `/retrieve/context`, 2 of 655 nodes in the 8-node shape and 28 of 2,215 in the 27-node
 shape; hybrid p50 on the copy falls 40% with rows read after the fusion (97.6 to 58.3 ms).
-Depth 300 runs as one arm of the same paid run, against D4a on at depth 1000, with gate
-3's pass rule; the default moves only on that result and the owner's ruling. Until then
-it stays 1000.
+Depth 300 runs as one arm of the same paid run with gate 3's rule. Both arms have D4a
+on, honour an explicit `fts_depth`, and keep 1,000 for every type-restricted search (the
+candidate path and the above-`N` path alike); only the default for unrestricted searches
+differs, 1,000 against 300, and the effective depth is recorded per call. A default
+approved on that result uses the same rule: the setting then governs unrestricted searches
+only. The default moves only on that result and the owner's ruling. Until then it stays
+1000.
 
 **Not done: in-atom filters for hybrid searches.** Unrestricted searches' filters pass
 70–97% of hits, so moving them into the atoms saves one join of ids and changes the fused
@@ -354,35 +389,42 @@ bound, and when it is rebuilt, and must store (tf, length) summaries, never scor
   every match has been considered.
 - I3. No result is dropped to fit a cap. Resource limits fail the query; a long search
   honours cancel and deadline.
-- I4. With no Broad scope, `query_fts_search` returns the top `limit` of the full eligible
-  ranking (`max(score)` over the enabled indexes; `score DESC, uid ASC`), before S22's
+- I4. Outside Residual 1 (unscoped, or an exact scope resolved on the search's snapshot),
+  `query_fts_search` returns the top `limit` of the full eligible ranking on that snapshot
+  (`max(score)` over the enabled indexes; `score DESC, uid ASC`), before S22's
   post-storage filters. It differs from the result at k = 1000 only where that cut removed
-  eligible nodes.
-- I5. Hybrid searches with a query vector, and `/retrieve/context` responses apart from
-  its text-only calls (S3), are unchanged by Batches 1–2 with
-  `MINDGRAPH_HYBRID_TYPE_CANDIDATES` off and the depth at 1000. The text-only calls change
-  only as I4 allows.
+  eligible nodes. Inside Residual 1 the query and its results are today's.
+- I5. A search that runs the fused path (a query vector is given and embeddings are
+  configured) is unchanged by Batches 1–2 with `MINDGRAPH_HYBRID_TYPE_CANDIDATES` off and
+  the depth at 1000. A search that falls back to `query_fts_search`, and whatever a context
+  read derives from its text-only searches, changes only as I4 allows.
 - I6. With `type_candidates` set and at most `N` live nodes of the requested types, every
   node in a full-text list of the fused query is a live node of a requested type on the
-  query's snapshot, and the set is complete for that snapshot.
+  query's snapshot, and the set is complete for that snapshot within any scope the caller
+  supplied.
 
 ## Acceptance tests
 
-Test set, frozen in `mindgraph-benchmarks/rank-eval/` before Batch 1 with its manifest
+Test set, frozen in `mindgraph-benchmarks/rank-eval/` before Batch 0's gate 1 with its manifest
 (query files, request shapes, harness revision, limits, warm-up and repeats): the 40
 rank-eval queries as keywords and as sentences; 20 added short questions (under 7
 distinct terms, so they keep their stop words); the five-word stop-word control
 (reported, no threshold); 40 further queries held out for gate 1's capped arm. Each action
 is timed in its own pass, at the storage level and through the endpoint separately.
 
-- A1 (engine, property, against a brute-force reference written in the test: score every
-  document, filter, sort): random corpora, OR queries, filters and lookups; filtered top-k
+- A1 (engine, property, against a reference written in the test: score every
+  candidate-admissible match, sort by D1's total order, then visit in rank order checking
+  base row, lookup row when asked for, and predicate, stopping at the k-th admission or
+  the first evaluated error): random corpora, OR queries, filters and lookups; filtered
+  top-k
   and the exhaustive path both equal the reference (I1), with ties (an equal-score group
   on both sides of `h`), repeated terms, boosters, dangling postings, missing lookup rows,
   both missing, `candidates:` with `filter:` and `lookup:`, plain and transaction-time
   base and lookup relations in every combination with updated and retracted rows, filters
   that pass every list entry, none of the first list, and nothing at all (the widening
-  pass). An index with a vector-typed key takes the exhaustive path. Every D2 compile
+  pass). An index with a vector-typed key takes the exhaustive path, and of two
+  equal-score documents keyed `[-1]` and `[+1]` it returns `[-1]` at k = 1. Validation
+  and execution of a lookup use one resolution of its target. Every D2 compile
   error has a case: an unpaired option, an empty or repeated `lookup_bind`, an unknown
   column, a name collision, an index or temporary relation as target, an unreadable
   target, a key mismatch, a Validity key, and `:as_of` with a transaction-time lookup.
@@ -391,8 +433,11 @@ is timed in its own pass, at the storage level and through the endpoint separate
   k-th survivor does not fail the query; one that errors on a dangling posting's lookup
   row does not either; one that errors at or before the k-th survivor does.
 - A4 (engine): cancel and deadline interrupt a search during the cold statistics scan, a
-  term scan, each merge and the read loop; on the 1,500,000-document corpus the overshoot
-  past the deadline is at most 50 ms.
+  term scan, each merge, the extraction of the list and of the heap, and the read loop; on
+  the 1,500,000-document corpus the overshoot past the deadline is at most 50 ms, and the
+  longest uninterruptible storage call is reported. A very large `k` on a tiny corpus
+  neither panics nor allocates for `k`; a memory budget too small for the heap fails the
+  query.
 - A5 (engine, timing, the `fts_topk` harness with the stop-word corpus generator of
   mnestic #120, brought in with Batch 1, at 150,000 and 1,500,000 documents): filters
   passing 70%, 1%, 0.1% and 0% of documents, and one that rejects in rank order; filtered
@@ -401,16 +446,22 @@ is timed in its own pass, at the storage level and through the endpoint separate
   reported per case.
 - A6 (rs, on the owner's-graph copy): every test-set query through `query_fts_search`
   returns the top `limit` of the full eligible ranking (I4), computed by the exhaustive
-  path at unbounded depth; differences from today's k = 1000 are listed and each traced to
-  a hit the cut removed. Covered: `node_type`, `node_types` (within and above `N`, and
-  empty), `layer`, `min_score`, limit 0, exact and Broad scope.
+  path at unbounded depth over an independently computed eligible set; differences from
+  today's k = 1000 are listed and each traced to a hit the cut removed. Covered:
+  `node_type`, `node_types` (within and above `N`, and empty), `layer`, `min_score`,
+  limit 0, and an exact scope resolved by the call. Under Residual 1 (Broad scope, or an
+  exact scope passed in) results equal today's query, and their gap to the full ranking is
+  reported separately.
 - A7 (rs, on the copy): the `/retrieve text` shape at the storage level, keyword p50
   ≤ 8 ms and sentence p50 ≤ 15 ms; the endpoint's figures are reported beside them.
-- A8 (rs): I5 with and without a query vector; D4a's gate 1; a test that a type with more
-  than `N` live nodes takes today's path and counts it; tests that a node inserted,
-  retyped or tombstoned between two requests is seen or not seen by both the candidate
-  set and the search of the later request (one snapshot); `explain` returns the same
-  ranking.
+- A8 (rs): I5 with a query vector, without one, and with one while embeddings are not
+  configured; D4a's gate 1; a test that a type with more than `N` live nodes takes today's
+  path and counts it; with a test hook between the candidate read and the fused query of
+  one request, a commit that inserts a higher-scoring node, retypes or tombstones the best
+  hit, or creates the first node of the type changes neither that request's set nor its
+  ranking, and the next request sees it in both; passages and a Broad scope's sizing run
+  with execution admission at one permit; on a pinned graph the fused ranking is the same
+  with and without `explain`, the vector extras checked separately.
 - A9 (production, after the owner deploys Batches 1–2): `/retrieve text` p50 < 25 ms on
   the keyword and sentence forms; the short questions and the control are reported.
 - A10 (after D5, on the copy and in production): every form p50 < 25 ms and p90 ≤ 30 ms,
@@ -475,12 +526,13 @@ the fusion depth stay in rs.
 
 ## Batches
 
-0. **D4a**: one rs PR (the option, the setting, the candidate path on one snapshot, A8's
-   D4a tests), then gates 1 and 2 on the build box. No engine change, no dependency on the
-   other batches.
+0. **D4a**: the frozen test set and gate manifest; one rs PR (the option, the setting, the
+   candidate path on one snapshot, A8's D4a tests); then gates 1 and 2 on the build box.
+   No engine change, no dependency on the other batches.
 1. **D1 + D2**: one mnestic PR with A1–A5. No storage-format change. Before merge, the rs
    suite runs against the branch (mnestic CI has no rs job).
-2. **D3**: one rs PR with A6–A8, after Batch 1 merges.
+2. **D3**: one rs PR with A6–A8, after Batch 1 merges; then gates 1 and 2 again on that
+   build.
 3. **Measure**: after the owner deploys Batches 0–2, the test set on production (A9). The
    next paid BEAM and HERB run carries D4b's depth-300 arm and, if gate 2 did not settle
    it, D4a's arm.
@@ -561,5 +613,35 @@ folded in v5:
   S18, S19, S23.
 - Prior art: Vespa's exact nearest-neighbour search under a selective filter (Codex 17):
   gate 1's reference arm. Lucene's cached filter sets (Gemini): D4a's follow-up.
+
+Rejected: none.
+
+**Confirmation round on v5 (2026-12-02).** Gemini: 8 of its 9 findings resolved, 1 partly;
+5 changes required. Codex: 7 resolved, 9 partly; 9 new findings. All accepted and folded
+in v6:
+
+- The normative tie order is the decoded tuple order; byte comparison only where a key
+  type preserves it; `Any` and lists excluded as well as vectors; A1 asserts the winner
+  (Codex 2, Gemini 1): D1, A1.
+- An exact scope resolved before the search's snapshot can lose a result at `k = limit`
+  (Codex 1, Gemini 3): D3 resolves its own exact scope on the snapshot; a scope passed in
+  keeps today's query (Residual 1); I4, I6, A6.
+- The test reference must stop at the k-th admission or first evaluated error, and
+  `filter:` alone stays valid (Codex 3): D2 grammar, A1, A3.
+- The lookup target is evaluated once and used for every check; indexes and temporary
+  relations are rejected explicitly, since `get_relation_for_read` accepts both (Codex 4,
+  Gemini 2): D2, A1.
+- Broad scope keeps today's query in full; I5 follows whether the fused path runs;
+  `explain` compared on the fused ranking only (Codex 5): Residual 1, I5, A6, A8.
+- A snapshot holds an execution permit: every read while it is open goes through it
+  (Codex 6): D4a, A8.
+- Heaps must not reserve from `k`; cancellation during extraction and inside large read
+  batches (Codex 7): D1, A4.
+- Gate 1 lacked its comparison arms and compared against a shallower list; gate 3 had
+  overlapping outcomes and an undefined HERB margin; the manifest could be frozen after
+  gate 1; a waiver from Batch 0 need not hold after Batch 2 (Codex 8, Gemini 4, 5): gates
+  1–3, test set, Batches 0 and 2.
+- The depth-300 arm also changed type-restricted searches (Codex 9): D4b's selection rule.
+- A8's snapshot tests placed the write between requests (Codex, finding 2 status): A8.
 
 Rejected: none.
