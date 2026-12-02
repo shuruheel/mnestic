@@ -171,6 +171,7 @@ impl HnswIndexManifest {
 pub(crate) mod kernels;
 pub(crate) mod layout_v2;
 mod repair;
+mod v2_ops;
 pub(crate) use repair::PrecomputedLayerRemoval;
 
 pub(crate) type CompoundKey = (Tuple, usize, i32);
@@ -1018,6 +1019,11 @@ impl SessionTx<'_> {
         idx_table: &RelationHandle,
         vec_cache: &mut VectorCache<'_, '_>,
     ) -> Result<HnswPrewarmResult> {
+        if manifest.is_layout_v2()? {
+            return self.hnsw_presearch_and_warm_v2(
+                old_row, new_row, manifest, orig_table, idx_table, vec_cache,
+            );
+        }
         let mut res = HnswPrewarmResult::default();
         // 1. Warm incident neighbour vectors and pre-compute removal repair
         //    plans across all layers where `old_row` is indexed.
@@ -1267,6 +1273,7 @@ impl SessionTx<'_> {
                                     &shrink_cands,
                                     &heuristic_pq,
                                     Some(&inserted_key),
+                                    false,
                                 )
                                 .ok()
                                 .flatten()
@@ -1330,6 +1337,11 @@ impl SessionTx<'_> {
         no_concurrent_mutations: bool,
         touched_by_remove: Option<&FxHashSet<CompoundKey>>,
     ) -> Result<()> {
+        if manifest.is_layout_v2()? {
+            return self.hnsw_put_vector_v2(
+                tuple, q, idx, subidx, manifest, orig_table, idx_table, vec_cache, presearch,
+            );
+        }
         let tuple_key = &tuple[..orig_table.index_key_len()];
         let inserted_key = (tuple_key.to_vec(), idx, subidx);
         vec_cache.insert(inserted_key.clone(), q.clone());
@@ -1627,6 +1639,7 @@ impl SessionTx<'_> {
                         current_level,
                         m_max,
                         idx_table,
+                        false,
                     )?;
                 }
             }
@@ -1819,6 +1832,7 @@ impl SessionTx<'_> {
                     &heuristic,
                     m,
                     Some(inserted),
+                    false,
                 )
             };
             match preserved {
@@ -1849,6 +1863,7 @@ impl SessionTx<'_> {
                                 idx_table,
                                 &candidates,
                                 heuristic,
+                                false,
                             )?
                         }
                     }
@@ -2913,6 +2928,19 @@ impl SessionTx<'_> {
         no_concurrent_mutations: bool,
         mut touched_neighbours: Option<&mut FxHashSet<CompoundKey>>,
     ) -> Result<()> {
+        if manifest.is_layout_v2()? {
+            return self.hnsw_remove_except_v2(
+                manifest,
+                orig_table,
+                idx_table,
+                tuple,
+                keep,
+                vec_cache,
+                pre_removals,
+                no_concurrent_mutations,
+                touched_neighbours,
+            );
+        }
         let mut prefix = vec![DataValue::from(0)];
         prefix.extend_from_slice(&tuple[0..orig_table.index_key_len()]);
         let candidates: FxHashSet<_> = idx_table
@@ -2971,6 +2999,20 @@ impl SessionTx<'_> {
         no_concurrent_mutations: bool,
         mut touched_neighbours: Option<&mut FxHashSet<CompoundKey>>,
     ) -> Result<()> {
+        if manifest.is_layout_v2()? {
+            return self.hnsw_remove_vec_v2(
+                tuple_key,
+                idx,
+                subidx,
+                manifest,
+                orig_table,
+                idx_table,
+                vec_cache,
+                pre_removals,
+                no_concurrent_mutations,
+                touched_neighbours,
+            );
+        }
         let compound_key = (tuple_key.to_vec(), idx, subidx);
         // Go down the layers and remove all the links
         let mut encountered_singletons = false;
