@@ -1,6 +1,6 @@
 # HNSW Optional Deferred Maintenance (W4 / D6)
 
-**Status:** DRAFT v2, 2026-12-02 (Pass 1 grounding + Pass 2 draft + Pass 3 adversarial review: 4 Blockers, 3 Majors, 3 Minors all folded; awaiting Pass 3 re-verification). Not approved — specs never self-approve.
+**Status:** APPROVED, 2026-12-02 (Pass 1 grounding + Pass 2 draft + Pass 3 adversarial review PASS + Owner approval with all 4 §9 decisions resolved).
 **Tracks:** Mnestic W4 / D6 (`docs/plans/mnestic-write-path.md` §Decisions D6, D8, §Targets, §Invariants, §Acceptance tests).
 **Grounding commit:** `mnestic` `origin/main` `18a57b3a962001723eb29d0e69b987cabce18d17` (`18a57b3a`, includes W1 `#117`, W3 `#124`, W3b `#125`, and D8 persisted-FTS after-script upkeep). All `file:line` citations below are verified against this SHA.
 
@@ -417,19 +417,20 @@ Per `docs/plans/mnestic-write-path.md:469-471`, deferred maintenance remains **o
 
 ---
 
-## 9. Open Decisions for the Owner
+## 9. Owner Decisions (Resolved 2026-12-02)
 
-1. **Default `pending_cap`:** Proposed `512` (exact-scan overhead ~0.31 ms at 384d, ~0.87 ms at 1,536d; automatic drain fires on ~0.39% of single-row scripts, staying outside p99). Alternative: `256` (half the read overhead, but automatic drain fires on ~0.78% of scripts) or `1024`.
-2. **Create-time only vs online toggle (`::hnsw alter`):** W4 specifies `deferred_maintenance` and `pending_cap` at `::hnsw create` time only (preserved across `::reindex`). Should toggling `deferred_maintenance` on an existing v2 index without rebuilding be deferred to a follow-up (recommended to keep W4 lean) or included in W4?
-3. **Inline vectors in `PENDING` vs base-row `MultiGet`:** This spec stores inline vectors in `PENDING` (1.56 KiB at 384d / 6.17 KiB at 1,536d per pending row) so reads pay 1 sequential scan (~0.3–0.9 ms) instead of up to 512 random `orig_table` `MultiGet` probes (2.5–7.5 ms on a 400k cold-cache store), and drain needs zero `orig_table` reads for `Upsert` keys. Trade-off: 2× WAL/memtable write volume for vector bytes while pending. Confirm inline storage is preferred.
-4. **Automatic drain budget per script (`drain_trigger` vs single sub-batch):** Proposed draining up to `drain_trigger` (`pending_cap / 2 = 256`) rows in 64-row sub-batches when triggered so automatic drain hits < 0.4% of single-row scripts (outside p99), while still allowing hosts like `mindgraph-cloud` to disable automatic upkeep (`set_hnsw_deferred_upkeep(false)`) and call `drain_hnsw_pending` on a dedicated schedule. Confirm this default or prefer draining only 1 sub-batch (64 rows) per triggered script for a lower worst-case single-script spike (p99.9).
+1. **Default `pending_cap`:** **Approved: `512`** (`HNSW_DEFAULT_PENDING_CAP = 512`, `HNSW_MAX_PENDING_CAP = 4096`; exact-scan overhead ~0.31 ms at 384d, ~0.87 ms at 1,536d; automatic drain fires on ~0.39% of single-row scripts, staying outside p99).
+2. **Enablement surface:** **Approved: create-time only** for W4 (`::hnsw create` options `deferred_maintenance` and `pending_cap`, preserved across `::reindex`; online `::hnsw alter` deferred to a follow-up).
+3. **Pending storage:** **Approved: inline vectors in `PENDING`** (1.56 KiB at 384d / 6.17 KiB at 1,536d per pending row so reads pay 1 sequential scan instead of random `orig_table` `MultiGet` probes, and drain needs zero `orig_table` reads for `Upsert` keys).
+4. **Automatic drain budget per script:** **Approved: `drain_trigger = 256` (`pending_cap / 2`) drained in 64-row sub-batches** (32-row sub-batches for txtime relations), with `Db::set_hnsw_deferred_upkeep(false)` + `Db::drain_hnsw_pending(max_rows)` available for hosts that want manual scheduling.
 
 ---
 
 ## Status Log
 
 - **2026-12-02, DRAFT v1 (`5facbb6a`):** Initial Pass 1 grounding against `mnestic` `origin/main` `18a57b3a` and Pass 2 draft.
-- **2026-12-02, Pass 3 adversarial review & DRAFT v2:** Folded all 10 findings (4 Blockers, 3 Majors, 3 Minors):
+- **2026-12-02, Pass 3 adversarial review & DRAFT v2 (`8f375302`):** Folded all 10 findings (4 Blockers, 3 Majors, 3 Minors); Pass 3 re-verification PASS.
   - *Blockers folded:* (1) End-to-end suppressed-aware `hnsw_put_vector_v2` / `extend_candidates` / `hnsw_shrink_neighbour_v2` / cap-fallback `hnsw_remove_except_v2`; (2) Serialized lazy init + strictly relative-delta `approx_pending` updates (never absolute `store`); (3) Panic-free `hnsw_search_level_v2` on suppressed entry points (`seed_suppressed`, no `.peek().unwrap()`, upper-layer carry-down) + bypass all 3 `hnsw_knn` early returns when `!pending_candidates.is_empty()`; (4) `verify_hnsw_index_v2` scans `PENDING` first, skips `diverse_prefix` on pending-touched edges, asserts exact non-pending `OUT(0)` set equality, and verifies inline pending vectors against `orig`.
   - *Majors folded:* (5) Unconditional `prewarm_tt_hnsw_outside_lock` skip for deferred indexes; (6) TxTime drain acquires `tt_commit_queue` -> `tt_commit_lock`, opens `transact_write()` under lock, drops `tx` before unlocking, calls `invalidate_all()` only after commit; (7) Explicit sync-only entrypoints (`force_sync: true`) for shadow builds, off-lock catchup, cap-fallback, and drain.
   - *Minors folded:* (8) Verified `v2_ops.rs` / `repair.rs` / `verify.rs` citations and removed nonexistent `get_current_raw` (drain uses inline vectors directly); (9) `Delete`-first ordering across sub-batches; (10) Partial-index `index_filter` check on plain `:rm`.
+- **2026-12-02, APPROVED:** Owner approved DRAFT v2 with all 4 §9 decisions resolved (`pending_cap = 512`, create-time only, inline vectors in `PENDING`, `drain_trigger = 256` drained in 64-row sub-batches).
