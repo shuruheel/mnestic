@@ -53,6 +53,27 @@ impl Default for PruningWitnesses {
     }
 }
 
+struct RawPruningWitnesses {
+    adjacency: FxHashMap<Vec<u8>, RawWitnessNeighbours>,
+    rows_left: usize,
+    steps_left: usize,
+}
+
+struct RawWitnessNeighbours {
+    outgoing: Option<Vec<Vec<u8>>>,
+    incoming: Option<Vec<Vec<u8>>>,
+}
+
+impl Default for RawPruningWitnesses {
+    fn default() -> Self {
+        Self {
+            adjacency: FxHashMap::default(),
+            rows_left: MAX_WITNESS_ROWS,
+            steps_left: MAX_REACH_STEPS,
+        }
+    }
+}
+
 #[derive(Debug, Error, Diagnostic)]
 #[error("HNSW mutation repair limit: {0}; abort the mutation and rebuild the index or reduce the mutation scope")]
 #[diagnostic(code(hnsw::repair_limit))]
@@ -181,6 +202,527 @@ fn prune_redundant_edges(
 }
 
 impl SessionTx<'_> {
+    /// Raw-byte layout v2 path-preserving shrink (`hnsw_preserve_pruned_paths`
+    /// without `CompoundKey` decode/re-encode or per-candidate `REV` seeks).
+    ///
+    /// Preserves exact drop order, 2-hop-first preference, local reachability,
+    /// external bidirectional witness proofs, and all work budgets.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn hnsw_preserve_pruned_paths_v2(
+        &self,
+        target_bytes: &[u8],
+        layer: i64,
+        table: &RelationHandle,
+        candidates: &[(Vec<u8>, u16, f64)],
+        preferred: &FxHashSet<Vec<u8>>,
+        cap: usize,
+        inserted_bytes: Option<&[u8]>,
+    ) -> Result<Vec<layout_v2::V2NeighbourEntry>> {
+        if candidates.len() > MAX_NEIGHBOURS {
+            return Err(limit("pruning vertices"));
+        }
+        let mut sorted: Vec<(Vec<u8>, u16, f64)> = candidates.to_vec();
+        sorted.sort_by(|a, b| a.0.cmp(&b.0));
+        let n = sorted.len();
+        let positions: FxHashMap<&[u8], usize> = sorted
+            .iter()
+            .enumerate()
+            .map(|(i, (k, _, _))| (k.as_slice(), i))
+            .collect();
+
+        let mut removable: Vec<(usize, usize, f64)> = Vec::with_capacity(n);
+        for (i, (_, _, d)) in sorted.iter().enumerate() {
+            removable.push((n, i, *d));
+        }
+        removable.sort_by(|a, b| {
+            preferred
+                .contains(sorted[a.1].0.as_slice())
+                .cmp(&preferred.contains(sorted[b.1].0.as_slice()))
+                .then_with(|| OrderedFloat(b.2).cmp(&OrderedFloat(a.2)))
+                .then_with(|| a.1.cmp(&b.1))
+        });
+
+        let mut degree = n;
+        let mut kept = vec![true; n];
+
+        // Fast path for the common single-edge shrink (`n == cap + 1`):
+        // probe ONLY the first removable old candidate via a single raw-byte
+        // early-exit `REV` scan (0 `CompoundKey` decodes, 0 `OUT` reads).
+        if n == cap + 1 {
+            if let Some(&(_, i, _)) = removable
+                .iter()
+                .find(|&&(_, i, _)| inserted_bytes != Some(sorted[i].0.as_slice()))
+            {
+                let (lower, upper) =
+                    layout_v2::encode_rev_prefix_bounds(table.id, layer, &sorted[i].0);
+                let prefix_len = lower.len();
+                let mut has_two_hop = false;
+                let mut row_count = 0usize;
+                self.idx_range_visit(table, &lower, &upper, &mut |k, _v| {
+                    if row_count >= MAX_ADJACENCY_ROWS {
+                        return Err(limit("adjacency rows"));
+                    }
+                    row_count += 1;
+                    if k.len() <= prefix_len {
+                        bail!("corrupt HNSW v2 REV key: missing src suffix");
+                    }
+                    let src = &k[prefix_len..];
+                    if let Some(&j) = positions.get(src) {
+                        if j != i && kept[j] {
+                            has_two_hop = true;
+                            return Ok(false);
+                        }
+                    }
+                    Ok(true)
+                })?;
+                if has_two_hop {
+                    kept[i] = false;
+                    let mut ret = Vec::with_capacity(cap);
+                    for (idx, (kb, tlen, dist)) in sorted.into_iter().enumerate() {
+                        if kept[idx] {
+                            ret.push(layout_v2::V2NeighbourEntry {
+                                dist,
+                                tuple_key_len: tlen,
+                                key_bytes: kb,
+                            });
+                        }
+                    }
+                    return Ok(ret);
+                }
+            }
+        }
+
+        // Batched `OUT` MultiGet: fetches the entire induced neighbourhood in
+        // ONE RocksDB MultiGet (~25 us) instead of up to 33 serial `REV` seeks,
+        // building `edges` directly on raw `key_bytes` with 0 `CompoundKey` decodes.
+        let out_keys: Vec<Vec<u8>> = sorted
+            .iter()
+            .map(|(k, _, _)| layout_v2::encode_out_key_raw(table.id, layer, k))
+            .collect();
+        let raw_outs = self.idx_multi_get(table, &out_keys)?;
+        let mut edges = vec![vec![false; n + 1]; n + 1];
+        for (i, opt_val) in raw_outs.into_iter().enumerate() {
+            edges[n][i] = kept[i];
+            if let Some(val_bytes) = opt_val {
+                let rec = layout_v2::V2VertexRecord::decode(&val_bytes)?;
+                for entry in &rec.entries {
+                    if entry.key_bytes.as_slice() == target_bytes {
+                        edges[i][n] = true;
+                    } else if let Some(&j) = positions.get(entry.key_bytes.as_slice()) {
+                        edges[i][j] = true;
+                    }
+                }
+            }
+        }
+
+        // Exact 2-hop pass in RAM over `edges` (matches v1's 2-hop-first order).
+        for &(_, i, _) in &removable {
+            if degree <= cap {
+                break;
+            }
+            if inserted_bytes == Some(sorted[i].0.as_slice()) || !edges[n][i] {
+                continue;
+            }
+            if (0..n).any(|j| j != i && edges[n][j] && edges[j][i]) {
+                edges[n][i] = false;
+                degree -= 1;
+            }
+        }
+        if degree <= cap {
+            let mut ret = Vec::with_capacity(degree);
+            for (idx, (kb, tlen, dist)) in sorted.into_iter().enumerate() {
+                if edges[n][idx] {
+                    ret.push(layout_v2::V2NeighbourEntry {
+                        dist,
+                        tuple_key_len: tlen,
+                        key_bytes: kb,
+                    });
+                }
+            }
+            return Ok(ret);
+        }
+
+        // Slow path: >= 3-hop local paths, then raw-byte external witnesses.
+        let mut local_work = MAX_REACH_STEPS;
+        let mut scratch = ReachabilityScratch::default();
+        let mut witnesses = RawPruningWitnesses::default();
+        for new_edge in [false, true] {
+            let phase: Vec<usize> = removable
+                .iter()
+                .filter(|(_, i, _)| (inserted_bytes == Some(sorted[*i].0.as_slice())) == new_edge)
+                .map(|(_, i, _)| *i)
+                .collect();
+            for &i in &phase {
+                if degree <= cap {
+                    break;
+                }
+                if !edges[n][i] {
+                    continue;
+                }
+                edges[n][i] = false;
+                if scratch.reachable(&edges, n, i, &mut local_work)? {
+                    degree -= 1;
+                } else {
+                    edges[n][i] = true;
+                }
+            }
+            for &i in &phase {
+                if degree <= cap {
+                    break;
+                }
+                if !edges[n][i] {
+                    continue;
+                }
+                let sources: Vec<Vec<u8>> = (0..n)
+                    .filter(|&j| j != i && edges[n][j])
+                    .map(|j| sorted[j].0.clone())
+                    .collect();
+                if self.hnsw_pruning_witness_v2(
+                    table,
+                    layer,
+                    target_bytes,
+                    &sorted[i].0,
+                    sources,
+                    &mut witnesses,
+                )? {
+                    edges[n][i] = false;
+                    degree -= 1;
+                }
+            }
+        }
+        if degree > cap {
+            return Err(limit("insertion degree cap cannot preserve bypass paths"));
+        }
+        let mut ret = Vec::with_capacity(degree);
+        for (idx, (kb, tlen, dist)) in sorted.into_iter().enumerate() {
+            if edges[n][idx] {
+                ret.push(layout_v2::V2NeighbourEntry {
+                    dist,
+                    tuple_key_len: tlen,
+                    key_bytes: kb,
+                });
+            }
+        }
+        Ok(ret)
+    }
+
+    /// Raw-byte layout v2 bidirectional witness search (zero `CompoundKey`
+    /// decoding, batched forward-frontier `OUT` MultiGet).
+    fn hnsw_pruning_witness_v2(
+        &self,
+        table: &RelationHandle,
+        layer: i64,
+        target_bytes: &[u8],
+        destination_bytes: &[u8],
+        sources: Vec<Vec<u8>>,
+        witnesses: &mut RawPruningWitnesses,
+    ) -> Result<bool> {
+        let mut forward_seen: FxHashSet<Vec<u8>> = sources.iter().cloned().collect();
+        if forward_seen.contains(destination_bytes) {
+            return Ok(true);
+        }
+        let mut backward_seen: FxHashSet<Vec<u8>> =
+            FxHashSet::from_iter([destination_bytes.to_vec()]);
+        if forward_seen.len() + backward_seen.len() > MAX_WITNESS_VERTICES {
+            return Err(limit("pruning witness vertices"));
+        }
+        let mut forward = sources;
+        let mut backward = vec![destination_bytes.to_vec()];
+        while !forward.is_empty() && !backward.is_empty() {
+            let reverse = backward.len() < forward.len();
+            let mut next_frontier = Vec::new();
+            let frontier_nodes: Vec<Vec<u8>> = if reverse {
+                std::mem::take(&mut backward)
+            } else {
+                std::mem::take(&mut forward)
+            };
+
+            // Batch-load uncached forward frontier vertices in one MultiGet.
+            if !reverse {
+                let mut to_fetch: Vec<Vec<u8>> = Vec::new();
+                for node in &frontier_nodes {
+                    if !witnesses.adjacency.contains_key(node.as_slice()) {
+                        if witnesses.adjacency.len() >= MAX_WITNESS_VERTICES {
+                            return Err(limit("pruning witness vertices"));
+                        }
+                        witnesses.adjacency.insert(
+                            node.clone(),
+                            RawWitnessNeighbours {
+                                outgoing: None,
+                                incoming: None,
+                            },
+                        );
+                    }
+                    if witnesses.adjacency[node.as_slice()].outgoing.is_none() {
+                        to_fetch.push(node.clone());
+                    }
+                }
+                if !to_fetch.is_empty() {
+                    witnesses.rows_left = witnesses
+                        .rows_left
+                        .checked_sub(to_fetch.len())
+                        .ok_or_else(|| limit("pruning witness adjacency rows"))?;
+                    let out_keys: Vec<Vec<u8>> = to_fetch
+                        .iter()
+                        .map(|n| layout_v2::encode_out_key_raw(table.id, layer, n))
+                        .collect();
+                    let raw_outs = self.idx_multi_get(table, &out_keys)?;
+                    for (node, opt_val) in to_fetch.into_iter().zip(raw_outs) {
+                        let outs = match opt_val {
+                            Some(val_bytes) => {
+                                let rec = layout_v2::V2VertexRecord::decode(&val_bytes)?;
+                                rec.entries
+                                    .into_iter()
+                                    .map(|e| e.key_bytes)
+                                    .filter(|k| k.as_slice() != target_bytes)
+                                    .collect()
+                            }
+                            None => Vec::new(),
+                        };
+                        witnesses.adjacency.get_mut(node.as_slice()).unwrap().outgoing = Some(outs);
+                    }
+                }
+            }
+
+            for node in frontier_nodes {
+                if reverse {
+                    if !witnesses.adjacency.contains_key(node.as_slice()) {
+                        if witnesses.adjacency.len() >= MAX_WITNESS_VERTICES {
+                            return Err(limit("pruning witness vertices"));
+                        }
+                        witnesses.adjacency.insert(
+                            node.clone(),
+                            RawWitnessNeighbours {
+                                outgoing: None,
+                                incoming: None,
+                            },
+                        );
+                    }
+                    if witnesses.adjacency[node.as_slice()].incoming.is_none() {
+                        let preds: Vec<Vec<u8>> = self
+                            .v2_incoming_raw_with_budget(
+                                table,
+                                layer,
+                                &node,
+                                &mut witnesses.rows_left,
+                            )?
+                            .into_iter()
+                            .filter(|k| k.as_slice() != target_bytes)
+                            .collect();
+                        witnesses.adjacency.get_mut(node.as_slice()).unwrap().incoming =
+                            Some(preds);
+                    }
+                }
+                let stored_entry = &witnesses.adjacency[node.as_slice()];
+                let stored: &[Vec<u8>] = if reverse {
+                    stored_entry.incoming.as_deref().unwrap()
+                } else {
+                    stored_entry.outgoing.as_deref().unwrap()
+                };
+                let (seen, opposite) = if reverse {
+                    (&mut backward_seen, &forward_seen)
+                } else {
+                    (&mut forward_seen, &backward_seen)
+                };
+                for next in stored {
+                    witnesses.steps_left = witnesses
+                        .steps_left
+                        .checked_sub(1)
+                        .ok_or_else(|| limit("pruning witness reachability work"))?;
+                    if opposite.contains(next.as_slice()) {
+                        return Ok(true);
+                    }
+                    if !seen.contains(next.as_slice()) {
+                        if seen.len() + opposite.len() >= MAX_WITNESS_VERTICES {
+                            return Err(limit("pruning witness vertices"));
+                        }
+                        seen.insert(next.clone());
+                        next_frontier.push(next.clone());
+                    }
+                }
+            }
+            if reverse {
+                backward = next_frontier;
+            } else {
+                forward = next_frontier;
+            }
+        }
+        Ok(false)
+    }
+
+    /// Raw-byte layout v2 fast 2-hop witness finder for `tt.prewarm`: probes
+    /// the first removable old candidate via 1 early-exit `REV` scan, and if
+    /// that misses, uses ONE batched `OUT` MultiGet instead of up to 32 more
+    /// `REV` seeks. Decodes only the winning `(dropped_v, witness_u)` pair.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn hnsw_find_fast_drop_v2(
+        &self,
+        layer: i64,
+        table: &RelationHandle,
+        candidates: &[(Vec<u8>, u16, f64)],
+        preferred: &FxHashSet<Vec<u8>>,
+        inserted_bytes: &[u8],
+        key_len: usize,
+    ) -> Result<Option<(CompoundKey, CompoundKey)>> {
+        if candidates.len() > MAX_NEIGHBOURS {
+            return Ok(None);
+        }
+        let mut sorted: Vec<(Vec<u8>, u16, f64)> = candidates.to_vec();
+        sorted.sort_by(|a, b| a.0.cmp(&b.0));
+        let n = sorted.len();
+        let positions: FxHashMap<&[u8], usize> = sorted
+            .iter()
+            .enumerate()
+            .map(|(i, (k, _, _))| (k.as_slice(), i))
+            .collect();
+        let mut removable: Vec<(usize, usize, f64)> = Vec::with_capacity(n);
+        for (i, (_, _, d)) in sorted.iter().enumerate() {
+            removable.push((n, i, *d));
+        }
+        removable.sort_by(|a, b| {
+            preferred
+                .contains(sorted[a.1].0.as_slice())
+                .cmp(&preferred.contains(sorted[b.1].0.as_slice()))
+                .then_with(|| OrderedFloat(b.2).cmp(&OrderedFloat(a.2)))
+                .then_with(|| a.1.cmp(&b.1))
+        });
+
+        let old_removable: Vec<usize> = removable
+            .iter()
+            .filter(|&&(_, i, _)| sorted[i].0.as_slice() != inserted_bytes)
+            .map(|&(_, i, _)| i)
+            .collect();
+        let Some(&first_i) = old_removable.first() else {
+            return Ok(None);
+        };
+
+        // 1. Single raw-byte early-exit REV probe on `first_i`.
+        {
+            let (lower, upper) =
+                layout_v2::encode_rev_prefix_bounds(table.id, layer, &sorted[first_i].0);
+            let prefix_len = lower.len();
+            let mut found_u: Option<usize> = None;
+            let mut row_count = 0usize;
+            self.idx_range_visit(table, &lower, &upper, &mut |k, _v| {
+                if row_count >= MAX_ADJACENCY_ROWS {
+                    return Err(limit("adjacency rows"));
+                }
+                row_count += 1;
+                if k.len() <= prefix_len {
+                    bail!("corrupt HNSW v2 REV key: missing src suffix");
+                }
+                let src = &k[prefix_len..];
+                if let Some(&j) = positions.get(src) {
+                    if j != first_i {
+                        found_u = Some(j);
+                        return Ok(false);
+                    }
+                }
+                Ok(true)
+            })?;
+            if let Some(j) = found_u {
+                let dropped_ck = layout_v2::decode_compound_key(&sorted[first_i].0, key_len)?;
+                let witness_ck = layout_v2::decode_compound_key(&sorted[j].0, key_len)?;
+                return Ok(Some((dropped_ck, witness_ck)));
+            }
+        }
+
+        // 2. One batched OUT MultiGet covers all remaining candidates in RAM.
+        let out_keys: Vec<Vec<u8>> = sorted
+            .iter()
+            .map(|(k, _, _)| layout_v2::encode_out_key_raw(table.id, layer, k))
+            .collect();
+        let raw_outs = self.idx_multi_get(table, &out_keys)?;
+        let mut edges = vec![vec![false; n]; n];
+        for (u, opt_val) in raw_outs.into_iter().enumerate() {
+            if let Some(val_bytes) = opt_val {
+                let rec = layout_v2::V2VertexRecord::decode(&val_bytes)?;
+                for entry in &rec.entries {
+                    if let Some(&v) = positions.get(entry.key_bytes.as_slice()) {
+                        edges[u][v] = true;
+                    }
+                }
+            }
+        }
+        for &i in &old_removable[1..] {
+            if let Some(j) = (0..n).find(|&j| j != i && edges[j][i]) {
+                let dropped_ck = layout_v2::decode_compound_key(&sorted[i].0, key_len)?;
+                let witness_ck = layout_v2::decode_compound_key(&sorted[j].0, key_len)?;
+                return Ok(Some((dropped_ck, witness_ck)));
+            }
+        }
+        Ok(None)
+    }
+
+    pub(super) fn has_other_live_in_raw(
+        &self,
+        table: &RelationHandle,
+        layer: i64,
+        dst_bytes: &[u8],
+        exclude_bytes: &[u8],
+    ) -> Result<bool> {
+        let (lower, upper) = layout_v2::encode_rev_prefix_bounds(table.id, layer, dst_bytes);
+        let prefix_len = lower.len();
+        let mut found = false;
+        self.idx_range_visit(table, &lower, &upper, &mut |k, _v| {
+            if k.len() <= prefix_len {
+                bail!("corrupt HNSW v2 REV key: missing src suffix");
+            }
+            if &k[prefix_len..] != exclude_bytes {
+                found = true;
+                return Ok(false);
+            }
+            Ok(true)
+        })?;
+        Ok(found)
+    }
+
+    pub(super) fn hnsw_protect_sole_in_edges_v2(
+        &self,
+        n_bytes: &[u8],
+        layer: i64,
+        table: &RelationHandle,
+        candidates: &[(Vec<u8>, u16, f64)],
+        mut selected: Vec<layout_v2::V2NeighbourEntry>,
+    ) -> Result<Vec<layout_v2::V2NeighbourEntry>> {
+        let mut selected_set: FxHashSet<Vec<u8>> =
+            selected.iter().map(|e| e.key_bytes.clone()).collect();
+        let mut dropped: Vec<(Vec<u8>, u16, f64)> = candidates
+            .iter()
+            .filter(|(k, _, _)| !selected_set.contains(k.as_slice()))
+            .cloned()
+            .collect();
+        dropped.sort_by(|a, b| {
+            OrderedFloat(a.2)
+                .cmp(&OrderedFloat(b.2))
+                .then_with(|| a.0.cmp(&b.0))
+        });
+        for (y_bytes, y_tlen, y_dist) in dropped {
+            if self.has_other_live_in_raw(table, layer, &y_bytes, n_bytes)? {
+                continue;
+            }
+            // Swap out the farthest selected edge whose target keeps another live in-edge.
+            selected.sort_by(|a, b| b.sort_key().cmp(&a.sort_key()));
+            if let Some(pos) = selected
+                .iter()
+                .position(|z| {
+                    self.has_other_live_in_raw(table, layer, &z.key_bytes, n_bytes)
+                        .unwrap_or(false)
+                })
+            {
+                let removed = selected.remove(pos);
+                selected_set.remove(removed.key_bytes.as_slice());
+                selected_set.insert(y_bytes.clone());
+                selected.push(layout_v2::V2NeighbourEntry {
+                    dist: y_dist,
+                    tuple_key_len: y_tlen,
+                    key_bytes: y_bytes,
+                });
+            }
+        }
+        Ok(selected)
+    }
+
     /// Preserve paths during incremental pruning too: a replacement insertion
     /// must not immediately discard the bridges just repaired by deletion.
     /// As in the bulk builder, shrinking does not extend the neighbourhood.

@@ -244,7 +244,7 @@ impl SessionTx<'_> {
                 let q_norm_sq = vec_cache.vec_norm_sq(q);
                 let ep_distance = vec_cache.v_dist_raw_with_norm(q, q_norm_sq, &ep_bytes);
                 let mut found_nn = PriorityQueue::new();
-                found_nn.push(ep_bytes, OrderedFloat(ep_distance));
+                found_nn.push((ep_bytes, ep_tlen), OrderedFloat(ep_distance));
                 let target_level = manifest.get_random_level();
                 if target_level < bottom_level {
                     // New global entry point on layers `target_level..bottom_level`.
@@ -334,10 +334,8 @@ impl SessionTx<'_> {
                     vec_cache,
                 )?;
                 let mut cands: Vec<(Vec<u8>, u16, f64)> = Vec::with_capacity(found_nn_raw.len());
-                for (raw_ck, OrderedFloat(dist)) in found_nn_raw.iter() {
-                    let ck = layout_v2::decode_compound_key(raw_ck, key_len)?;
-                    let (nb_bytes, nb_tlen) = layout_v2::encode_compound_key(&ck)?;
-                    cands.push((nb_bytes, nb_tlen, *dist));
+                for ((raw_ck, nb_tlen), OrderedFloat(dist)) in found_nn_raw.iter() {
+                    cands.push((raw_ck.clone(), *nb_tlen, *dist));
                 }
                 cands.sort_by(|a, b| {
                     OrderedFloat(a.2)
@@ -415,13 +413,15 @@ impl SessionTx<'_> {
                 let already_present = nb_rec.find_entry(&inserted_bytes).is_some();
 
                 if !already_present && nb_rec.entries.len() + 1 > m_max {
-                    let nb_ck = layout_v2::decode_compound_key(&nb.key_bytes, key_len)?;
-                    let pre_shrink = pre_shrinks
-                        .as_ref()
-                        .and_then(|map| map.get(&(current_level, nb_ck.clone())));
+                    let pre_shrink = match pre_shrinks.as_ref() {
+                        Some(map) => {
+                            let nb_ck = layout_v2::decode_compound_key(&nb.key_bytes, key_len)?;
+                            map.get(&(current_level, nb_ck))
+                        }
+                        None => None,
+                    };
                     let (new_rec, dropped_bytes, kept_inserted) = self.hnsw_shrink_neighbour_v2(
                         nb_rec,
-                        &nb_ck,
                         &nb.key_bytes,
                         nb.tuple_key_len,
                         &inserted_key,
@@ -511,7 +511,6 @@ impl SessionTx<'_> {
     fn hnsw_shrink_neighbour_v2(
         &self,
         mut nb_rec: V2VertexRecord,
-        target_key: &CompoundKey,
         target_bytes: &[u8],
         target_tlen: u16,
         inserted: &CompoundKey,
@@ -527,80 +526,107 @@ impl SessionTx<'_> {
         pre_shrink: Option<&PrecomputedShrink>,
     ) -> Result<(V2VertexRecord, Vec<Vec<u8>>, bool)> {
         let _shrink = timer(Counter::HnswShrink, Counter::HnswShrinkNs);
-        let key_len = orig_table.index_key_len();
 
-        // Decode current live entries from `nb_rec`.
-        let mut old_keys_map: FxHashMap<CompoundKey, (Vec<u8>, u16, f64)> =
-            FxHashMap::with_capacity_and_hasher(nb_rec.entries.len() + 1, Default::default());
-        let mut candidates_pq: PriorityQueue<CompoundKey, OrderedFloat<f64>> =
-            PriorityQueue::with_capacity(nb_rec.entries.len() + 1);
-        let mut live_existing_sorted: Vec<CompoundKey> = Vec::with_capacity(nb_rec.entries.len());
-
-        for entry in &nb_rec.entries {
-            let ck = layout_v2::decode_compound_key(&entry.key_bytes, key_len)?;
-            live_existing_sorted.push(ck.clone());
-            candidates_pq.push(ck.clone(), OrderedFloat(entry.dist));
-            old_keys_map.insert(
-                ck,
-                (entry.key_bytes.clone(), entry.tuple_key_len, entry.dist),
-            );
-        }
-        candidates_pq.push(inserted.clone(), OrderedFloat(dist_to_inserted));
-        old_keys_map.insert(
-            inserted.clone(),
-            (inserted_bytes.to_vec(), inserted_tlen, dist_to_inserted),
-        );
-
-        // Exact live validation of `PrecomputedShrink` (§5.2 item 2).
-        let matched_pre = pre_shrink.filter(|pre| {
-            if live_existing_sorted.len() != pre.expected_existing.len() {
-                return false;
+        // Exact live validation of `PrecomputedShrink` (§5.2 item 2) only when
+        // a precomputation is supplied (txtime path). Plain relations skip all
+        // `CompoundKey` decoding here.
+        let matched_pre = if let Some(pre) = pre_shrink {
+            if nb_rec.entries.len() == pre.expected_existing.len() {
+                let mut expected_raw: Vec<Vec<u8>> = pre
+                    .expected_existing
+                    .iter()
+                    .map(|ck| layout_v2::encode_compound_key(ck).map(|(b, _)| b))
+                    .collect::<Result<Vec<_>>>()?;
+                expected_raw.sort();
+                let mut live_raw: Vec<&[u8]> = nb_rec
+                    .entries
+                    .iter()
+                    .map(|e| e.key_bytes.as_slice())
+                    .collect();
+                live_raw.sort();
+                if live_raw
+                    .iter()
+                    .zip(expected_raw.iter())
+                    .all(|(a, b)| *a == b.as_slice())
+                {
+                    Some(pre)
+                } else {
+                    None
+                }
+            } else {
+                None
             }
-            let mut sorted = live_existing_sorted.clone();
-            sorted.sort();
-            sorted
-                .iter()
-                .zip(&pre.expected_existing)
-                .all(|(a, b)| a == b)
-        });
+        } else {
+            None
+        };
 
         // Fast 2-hop witness drop if precomputed shrink matched live `OUT`.
         if let Some(pre) = matched_pre {
             if nb_rec.entries.len() == m {
                 if let Some((dropped_v, witness_u)) = &pre.fast_drop {
-                    if dropped_v != inserted
-                        && old_keys_map.contains_key(dropped_v)
-                        && old_keys_map.contains_key(witness_u)
-                        && self.v2_edge_is_live(idx_table, level, witness_u, dropped_v)?
-                    {
-                        let dropped_bytes = old_keys_map[dropped_v].0.clone();
-                        nb_rec.remove_entry(&dropped_bytes);
-                        nb_rec.insert_non_shrinking(
-                            dist_to_inserted,
-                            inserted_tlen,
-                            inserted_bytes.to_vec(),
-                        );
-                        nb_rec.clear_diverse_prefix();
-                        count(Counter::HnswShrinkFast, 1);
-                        return Ok((nb_rec, vec![dropped_bytes], true));
+                    if dropped_v != inserted {
+                        let (dropped_bytes, _) = layout_v2::encode_compound_key(dropped_v)?;
+                        let (witness_bytes, _) = layout_v2::encode_compound_key(witness_u)?;
+                        if nb_rec.find_entry(&dropped_bytes).is_some()
+                            && nb_rec.find_entry(&witness_bytes).is_some()
+                        {
+                            let rev_key = layout_v2::encode_rev_key_raw(
+                                idx_table.id,
+                                level,
+                                &dropped_bytes,
+                                &witness_bytes,
+                            );
+                            if self.idx_exists(idx_table, &rev_key)? {
+                                nb_rec.remove_entry(&dropped_bytes);
+                                nb_rec.insert_non_shrinking(
+                                    dist_to_inserted,
+                                    inserted_tlen,
+                                    inserted_bytes.to_vec(),
+                                );
+                                nb_rec.clear_diverse_prefix();
+                                count(Counter::HnswShrinkFast, 1);
+                                return Ok((nb_rec, vec![dropped_bytes], true));
+                            }
+                        }
                     }
                 }
             }
         }
 
+        // Build sorted raw candidate list `nb_rec.entries ∪ {inserted}` once.
+        let p = nb_rec.sorted_insertion_index(dist_to_inserted, inserted_bytes);
+        let mut sorted_cands: Vec<(Vec<u8>, u16, f64)> =
+            Vec::with_capacity(nb_rec.entries.len() + 1);
+        for entry in &nb_rec.entries[..p] {
+            sorted_cands.push((entry.key_bytes.clone(), entry.tuple_key_len, entry.dist));
+        }
+        sorted_cands.push((inserted_bytes.to_vec(), inserted_tlen, dist_to_inserted));
+        for entry in &nb_rec.entries[p..] {
+            sorted_cands.push((entry.key_bytes.clone(), entry.tuple_key_len, entry.dist));
+        }
+
         // Compute heuristic preferred set (either from matched precomputation
         // or live with `!extend_candidates`-gated `diverse_prefix` shortcut).
-        let (heuristic_pq, heuristic_diverse_prefix) = if let Some(pre) = matched_pre {
-            let mut pq = PriorityQueue::with_capacity(pre.heuristic.len());
+        let (heuristic_entries, heuristic_set, heuristic_diverse_prefix) = if let Some(pre) =
+            matched_pre
+        {
+            let mut h_entries = Vec::with_capacity(pre.heuristic.len());
+            let mut h_set =
+                FxHashSet::with_capacity_and_hasher(pre.heuristic.len(), Default::default());
             for (k, d) in &pre.heuristic {
-                pq.push(k.clone(), Reverse(OrderedFloat(*d)));
+                let (kb, tlen) = layout_v2::encode_compound_key(k)?;
+                h_set.insert(kb.clone());
+                h_entries.push(V2NeighbourEntry {
+                    dist: *d,
+                    tuple_key_len: tlen,
+                    key_bytes: kb,
+                });
             }
-            (pq, 0usize)
+            (h_entries, h_set, 0usize)
         } else {
             vec_cache.ensure_raw_keys(&[(target_bytes.to_vec(), target_tlen)], orig_table, self)?;
             let target_vec = vec_cache.get_raw_key(target_bytes).clone();
 
-            let p = nb_rec.sorted_insertion_index(dist_to_inserted, inserted_bytes);
             let trusted_prefix = if !manifest.extend_candidates
                 && nb_rec.diverse_prefix_valid()
                 && nb_rec.diverse_prefix > 0
@@ -610,19 +636,9 @@ impl SessionTx<'_> {
                 0
             };
 
-            let mut sorted_cands: Vec<(Vec<u8>, u16, f64)> =
-                Vec::with_capacity(nb_rec.entries.len() + 1);
-            for entry in &nb_rec.entries[..p] {
-                sorted_cands.push((entry.key_bytes.clone(), entry.tuple_key_len, entry.dist));
-            }
-            sorted_cands.push((inserted_bytes.to_vec(), inserted_tlen, dist_to_inserted));
-            for entry in &nb_rec.entries[p..] {
-                sorted_cands.push((entry.key_bytes.clone(), entry.tuple_key_len, entry.dist));
-            }
-
             let (h_entries, h_div_prefix) = self.hnsw_select_neighbours_heuristic_v2(
                 &target_vec,
-                sorted_cands,
+                sorted_cands.clone(),
                 m,
                 level,
                 manifest,
@@ -631,54 +647,47 @@ impl SessionTx<'_> {
                 vec_cache,
                 trusted_prefix,
             )?;
-            let mut pq = PriorityQueue::with_capacity(h_entries.len());
-            for e in h_entries {
-                let ck = layout_v2::decode_compound_key(&e.key_bytes, key_len)?;
-                old_keys_map
-                    .entry(ck.clone())
-                    .or_insert((e.key_bytes, e.tuple_key_len, e.dist));
-                pq.push(ck, Reverse(OrderedFloat(e.dist)));
-            }
-            (pq, h_div_prefix)
+            let h_set: FxHashSet<Vec<u8>> = h_entries.iter().map(|e| e.key_bytes.clone()).collect();
+            (h_entries, h_set, h_div_prefix)
         };
 
-        // Hard invariant (§3.4): `hnsw_preserve_pruned_paths` ALWAYS runs.
+        // Hard invariant (§3.4): path-preserving shrink ALWAYS runs.
         let mut used_fallback = false;
         let preserved = {
             let _t = timer(Counter::HnswPathProof, Counter::HnswPathProofNs);
-            self.hnsw_preserve_pruned_paths(
-                target_key,
+            self.hnsw_preserve_pruned_paths_v2(
+                target_bytes,
                 level,
                 idx_table,
-                &candidates_pq,
-                &heuristic_pq,
+                &sorted_cands,
+                &heuristic_set,
                 m,
-                Some(inserted),
-                true,
+                Some(inserted_bytes),
             )
         };
-        let final_pq = match preserved {
+        let mut new_entries = match preserved {
             Ok(p) => p,
             Err(err) => match repair::repair_limit_reason(&err) {
                 Some(reason) => {
                     used_fallback = true;
                     repair::emit_repair_fallback(&orig_table.name, "insertion", level, reason);
-                    if candidates_pq.get(inserted).is_some() && candidates_pq.len() - 1 <= m {
-                        let mut keep = PriorityQueue::new();
-                        for (k, d) in candidates_pq.iter() {
-                            if k != inserted {
-                                keep.push(k.clone(), Reverse(*d));
-                            }
-                        }
-                        keep
+                    if sorted_cands.len() - 1 <= m {
+                        sorted_cands
+                            .iter()
+                            .filter(|(k, _, _)| k.as_slice() != inserted_bytes)
+                            .map(|(k, tlen, d)| V2NeighbourEntry {
+                                dist: *d,
+                                tuple_key_len: *tlen,
+                                key_bytes: k.clone(),
+                            })
+                            .collect()
                     } else {
-                        self.hnsw_protect_sole_in_edges(
-                            target_key,
+                        self.hnsw_protect_sole_in_edges_v2(
+                            target_bytes,
                             level,
                             idx_table,
-                            &candidates_pq,
-                            heuristic_pq.clone(),
-                            true,
+                            &sorted_cands,
+                            heuristic_entries,
                         )?
                     }
                 }
@@ -687,25 +696,14 @@ impl SessionTx<'_> {
         };
 
         let matches_heuristic = !used_fallback
-            && final_pq.len() == heuristic_pq.len()
-            && final_pq.iter().all(|(k, _)| heuristic_pq.get(k).is_some());
+            && new_entries.len() == heuristic_set.len()
+            && new_entries
+                .iter()
+                .all(|e| heuristic_set.contains(e.key_bytes.as_slice()));
 
-        let mut new_entries = Vec::with_capacity(final_pq.len());
-        let mut new_raw_set: FxHashSet<Vec<u8>> =
-            FxHashSet::with_capacity_and_hasher(final_pq.len(), Default::default());
-        for (ck, Reverse(OrderedFloat(dist))) in final_pq {
-            let (kb, tlen) = match old_keys_map.get(&ck) {
-                Some((b, t, _)) => (b.clone(), *t),
-                None => layout_v2::encode_compound_key(&ck)?,
-            };
-            new_raw_set.insert(kb.clone());
-            new_entries.push(V2NeighbourEntry {
-                dist,
-                tuple_key_len: tlen,
-                key_bytes: kb,
-            });
-        }
         new_entries.sort_by(|a, b| a.sort_key().cmp(&b.sort_key()));
+        let new_raw_set: FxHashSet<&[u8]> =
+            new_entries.iter().map(|e| e.key_bytes.as_slice()).collect();
 
         let dropped_bytes: Vec<Vec<u8>> = nb_rec
             .entries
@@ -1137,7 +1135,7 @@ impl SessionTx<'_> {
             let q_norm_sq = vec_cache.vec_norm_sq(q);
             let ep_distance = vec_cache.v_dist_raw_with_norm(q, q_norm_sq, &ep_bytes);
             let mut found_nn_raw = PriorityQueue::new();
-            found_nn_raw.push(ep_bytes.clone(), OrderedFloat(ep_distance));
+            found_nn_raw.push((ep_bytes.clone(), ep_tlen), OrderedFloat(ep_distance));
 
             for current_level in bottom_level..target_level {
                 self.hnsw_search_level_v2(
@@ -1154,6 +1152,7 @@ impl SessionTx<'_> {
             let mut levels = Vec::with_capacity((1 - target_level) as usize);
             let mut shrinks: FxHashMap<(i64, CompoundKey), PrecomputedShrink> =
                 FxHashMap::default();
+            let tuple_key_bytes = &inserted_bytes[..inserted_tlen as usize];
 
             for current_level in target_level..=0 {
                 let m_max = if current_level == 0 {
@@ -1175,13 +1174,12 @@ impl SessionTx<'_> {
                     PriorityQueue::with_capacity(found_nn_raw.len());
                 let mut raw_cands: Vec<(Vec<u8>, u16, f64)> =
                     Vec::with_capacity(found_nn_raw.len());
-                for (raw_ck, OrderedFloat(dist)) in found_nn_raw.iter() {
-                    let ck = layout_v2::decode_compound_key(raw_ck, key_len)?;
-                    if ck.0.as_slice() == tuple_key {
+                for ((raw_ck, tlen), OrderedFloat(dist)) in found_nn_raw.iter() {
+                    if &raw_ck[..*tlen as usize] == tuple_key_bytes {
                         continue;
                     }
-                    let (kb, tlen) = layout_v2::encode_compound_key(&ck)?;
-                    raw_cands.push((kb, tlen, *dist));
+                    raw_cands.push((raw_ck.clone(), *tlen, *dist));
+                    let ck = layout_v2::decode_compound_key(raw_ck, key_len)?;
                     level_candidates.push(ck, OrderedFloat(*dist));
                 }
                 raw_cands.sort_by(|a, b| {
@@ -1220,7 +1218,7 @@ impl SessionTx<'_> {
                     for (entry, opt_val) in tentative_entries.iter().zip(nb_out_vals) {
                         let nb_ck = layout_v2::decode_compound_key(&entry.key_bytes, key_len)?;
                         tentative_pq.push(nb_ck.clone(), Reverse(OrderedFloat(entry.dist)));
-                        if nb_ck.0.as_slice() == tuple_key {
+                        if &entry.key_bytes[..entry.tuple_key_len as usize] == tuple_key_bytes {
                             continue;
                         }
                         if let Some(val_bytes) = opt_val {
@@ -1264,19 +1262,18 @@ impl SessionTx<'_> {
                             }
                             let nb_vec = vec_cache.get_raw_key(&nb_bytes).clone();
                             let mut existing_cks = Vec::with_capacity(rec.entries.len());
-                            let mut shrink_cands_pq =
-                                PriorityQueue::with_capacity(rec.entries.len() + 1);
                             let mut raw_shrink_cands = Vec::with_capacity(rec.entries.len() + 1);
+                            let mut filtered_any = false;
                             for e in &rec.entries {
+                                if &e.key_bytes[..e.tuple_key_len as usize] == tuple_key_bytes {
+                                    filtered_any = true;
+                                    continue;
+                                }
                                 let Ok(ck) = layout_v2::decode_compound_key(&e.key_bytes, key_len)
                                 else {
                                     continue;
                                 };
-                                if ck.0.as_slice() == tuple_key {
-                                    continue;
-                                }
-                                existing_cks.push(ck.clone());
-                                shrink_cands_pq.push(ck, OrderedFloat(e.dist));
+                                existing_cks.push(ck);
                                 raw_shrink_cands.push((
                                     e.key_bytes.clone(),
                                     e.tuple_key_len,
@@ -1287,7 +1284,16 @@ impl SessionTx<'_> {
                                 continue;
                             }
                             existing_cks.sort();
-                            shrink_cands_pq.push(inserted_key.clone(), OrderedFloat(dist_to_q));
+                            let trusted_prefix = if !filtered_any
+                                && !manifest.extend_candidates
+                                && rec.diverse_prefix_valid()
+                                && rec.diverse_prefix > 0
+                            {
+                                let p = rec.sorted_insertion_index(dist_to_q, &inserted_bytes);
+                                p.min(rec.diverse_prefix as usize)
+                            } else {
+                                0
+                            };
                             raw_shrink_cands.push((
                                 inserted_bytes.clone(),
                                 inserted_tlen,
@@ -1301,35 +1307,38 @@ impl SessionTx<'_> {
 
                             let Ok((h_entries, _)) = self.hnsw_select_neighbours_heuristic_v2(
                                 &nb_vec,
-                                raw_shrink_cands,
+                                raw_shrink_cands.clone(),
                                 m_max,
                                 current_level,
                                 manifest,
                                 idx_table,
                                 orig_table,
                                 vec_cache,
-                                0,
+                                trusted_prefix,
                             ) else {
                                 continue;
                             };
-                            let mut h_pq = PriorityQueue::with_capacity(h_entries.len());
+                            let mut h_set = FxHashSet::with_capacity_and_hasher(
+                                h_entries.len(),
+                                Default::default(),
+                            );
                             let mut heuristic = Vec::with_capacity(h_entries.len());
                             for e in h_entries {
+                                h_set.insert(e.key_bytes.clone());
                                 if let Ok(ck) =
                                     layout_v2::decode_compound_key(&e.key_bytes, key_len)
                                 {
-                                    h_pq.push(ck.clone(), Reverse(OrderedFloat(e.dist)));
                                     heuristic.push((ck, e.dist));
                                 }
                             }
                             let fast_drop = if existing_cks.len() == m_max {
-                                self.hnsw_find_fast_drop(
+                                self.hnsw_find_fast_drop_v2(
                                     current_level,
                                     idx_table,
-                                    &shrink_cands_pq,
-                                    &h_pq,
-                                    Some(&inserted_key),
-                                    true,
+                                    &raw_shrink_cands,
+                                    &h_set,
+                                    &inserted_bytes,
+                                    key_len,
                                 )
                                 .ok()
                                 .flatten()

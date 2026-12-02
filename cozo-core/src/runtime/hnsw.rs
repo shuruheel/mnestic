@@ -2116,7 +2116,7 @@ impl SessionTx<'_> {
         cur_level: i64,
         orig_table: &RelationHandle,
         idx_table: &RelationHandle,
-        found_nn: &mut PriorityQueue<Vec<u8>, OrderedFloat<f64>>,
+        found_nn: &mut PriorityQueue<(Vec<u8>, u16), OrderedFloat<f64>>,
         vec_cache: &mut VectorCache<'_, '_>,
     ) -> Result<()> {
         let _search = timer(Counter::HnswSearch, Counter::HnswSearchNs);
@@ -2125,7 +2125,7 @@ impl SessionTx<'_> {
         let mut candidates: PriorityQueue<Vec<u8>, Reverse<OrderedFloat<f64>>> =
             PriorityQueue::new();
 
-        for (item, dist) in found_nn.iter() {
+        for ((item, _tlen), dist) in found_nn.iter() {
             visited.insert(item.clone());
             candidates.push(item.clone(), Reverse(*dist));
         }
@@ -2155,7 +2155,7 @@ impl SessionTx<'_> {
                 continue;
             }
             vec_cache.ensure_raw_keys(&unvisited, orig_table, self)?;
-            for (nb_bytes, _) in unvisited.drain(..) {
+            for (nb_bytes, nb_tlen) in unvisited.drain(..) {
                 if visited.contains(nb_bytes.as_slice()) {
                     continue;
                 }
@@ -2165,7 +2165,7 @@ impl SessionTx<'_> {
                     || distance_is_closer(neighbour_dist, *candidate_furthest_dist)
                 {
                     candidates.push(nb_bytes.clone(), Reverse(OrderedFloat(neighbour_dist)));
-                    found_nn.push(nb_bytes.clone(), OrderedFloat(neighbour_dist));
+                    found_nn.push((nb_bytes.clone(), nb_tlen), OrderedFloat(neighbour_dist));
                     if found_nn.len() > ef {
                         found_nn.pop();
                     }
@@ -3234,7 +3234,7 @@ impl SessionTx<'_> {
             let q_norm_sq = vec_cache.vec_norm_sq(&q);
             let ep_distance = vec_cache.v_dist_raw_with_norm(&q, q_norm_sq, &ep_bytes);
             let mut raw_nn = PriorityQueue::new();
-            raw_nn.push(ep_bytes, OrderedFloat(ep_distance));
+            raw_nn.push((ep_bytes, ep_tlen), OrderedFloat(ep_distance));
             for current_level in bottom_level..0 {
                 self.hnsw_search_level_v2(
                     &q,
@@ -3265,7 +3265,7 @@ impl SessionTx<'_> {
             }
             let key_len = config.base_handle.index_key_len();
             let mut decoded_nn = PriorityQueue::with_capacity(raw_nn.len());
-            for (raw_ck, dist) in raw_nn.into_iter() {
+            for ((raw_ck, _), dist) in raw_nn.into_iter() {
                 let ck = layout_v2::decode_compound_key(&raw_ck, key_len)?;
                 decoded_nn.push(ck, dist);
             }
