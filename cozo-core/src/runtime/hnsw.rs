@@ -214,6 +214,8 @@ impl HnswIndexManifest {
 }
 
 pub(crate) mod deferred;
+#[cfg(test)]
+mod deferred_tests;
 pub(crate) mod kernels;
 pub(crate) mod layout_v2;
 mod repair;

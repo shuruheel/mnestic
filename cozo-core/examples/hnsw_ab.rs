@@ -85,9 +85,25 @@ fn put(db: &DbInstance, rel: &str, data: &[(i64, Vec<f32>)]) {
     .unwrap();
 }
 
-fn create_index(db: &DbInstance, rel: &str, dim: usize, m: usize, efc: usize) {
+fn create_index(
+    db: &DbInstance,
+    rel: &str,
+    dim: usize,
+    m: usize,
+    efc: usize,
+    deferred: bool,
+    pending_cap: Option<u32>,
+) {
+    let extra = if deferred {
+        match pending_cap {
+            Some(cap) => format!(", deferred_maintenance: true, pending_cap: {cap}"),
+            None => ", deferred_maintenance: true".to_string(),
+        }
+    } else {
+        String::new()
+    };
     db.run_script(
-        &format!("::hnsw create {rel}:idx {{ dim: {dim}, dtype: F32, fields: [e], distance: Cosine, m: {m}, ef_construction: {efc}, extend_candidates: false, keep_pruned_connections: false }}"),
+        &format!("::hnsw create {rel}:idx {{ dim: {dim}, dtype: F32, fields: [e], distance: Cosine, m: {m}, ef_construction: {efc}, extend_candidates: false, keep_pruned_connections: false{extra} }}"),
         Default::default(),
         ScriptMutability::Mutable,
     )
@@ -284,9 +300,11 @@ fn main() {
     let replace_stmt: usize = opt("replace_stmt").map_or(10, |s| s.parse().unwrap());
     let n_queries: usize = opt("queries").map_or(200, |s| s.parse().unwrap());
     let paths: Vec<&str> = opt("paths").unwrap_or("inc,tt,bulk").split(',').collect();
+    let deferred: bool = opt("deferred").map_or(false, |s| s == "true" || s == "1");
+    let pending_cap: Option<u32> = opt("pending_cap").map(|s| s.parse().unwrap());
     println!(
         "n={n} dim={dim} seed={seed} m={m} ef_construction={efc} engine={engine} \
-         stmt={stmt} replace_stmt={replace_stmt} paths={} test_hooks={}",
+         stmt={stmt} replace_stmt={replace_stmt} paths={} deferred={deferred} pending_cap={pending_cap:?} test_hooks={}",
         paths.join(","),
         cfg!(feature = "test-hooks")
     );
@@ -337,7 +355,7 @@ fn main() {
         if !paths.contains(&path) {
             continue;
         }
-        create_index(&db, rel, dim, m, efc);
+        create_index(&db, rel, dim, m, efc, deferred, pending_cap);
         let mut ins = Phase::default();
         for chunk in data.chunks(stmt) {
             ins.run(&db, rel, chunk);
@@ -357,7 +375,7 @@ fn main() {
             put(&db, "bulk", chunk);
         }
         let t = Instant::now();
-        create_index(&db, "bulk", dim, m, efc);
+        create_index(&db, "bulk", dim, m, efc, deferred, pending_cap);
         println!("bulk build_s={:.2}", t.elapsed().as_secs_f64());
         let base: BTreeMap<i64, Vec<f32>> = data.iter().cloned().collect();
         recall(&db, "bulk", &base, &queries, "bulk");
