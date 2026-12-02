@@ -989,8 +989,17 @@ impl StoredBitemporalRA {
     ) -> Result<TupleIter<'a>> {
         let mut right_invert_indices = right_join_indices.iter().enumerate().collect_vec();
         right_invert_indices.sort_by_key(|(_, b)| **b);
+        // Seek on the leading run of the plain key only; every other join pair
+        // is checked on the resolved row (keyed-access batch 3). For the
+        // `0..n` positions this join has always taken, the run is all of them
+        // and nothing is checked.
+        let plain_len = self.storage.metadata.keys.len().saturating_sub(2);
+        let seek_len = crate::query::keyed_access::leading_len(&right_join_indices, plain_len);
+        let checked_pairs =
+            temporal_checked_pairs(&left_join_indices, &right_join_indices, seek_len);
         let left_to_prefix_indices = right_invert_indices
             .into_iter()
+            .take(seek_len)
             .map(|(a, _)| left_join_indices[a])
             .collect_vec();
         let it = left_iter
@@ -1000,6 +1009,7 @@ impl StoredBitemporalRA {
                     .map(|i| tuple[*i].clone())
                     .collect_vec();
                 let mut stack = vec![];
+                let checked_pairs = checked_pairs.clone();
                 poisoned(
                     self.storage
                         .bitemporal_scan_prefix(tx, &prefix, self.vt_at, self.tt_at),
@@ -1007,6 +1017,9 @@ impl StoredBitemporalRA {
                 )
                 .map(move |res_found| -> Result<Option<Tuple>> {
                     let found = res_found?;
+                    if checked_pairs.iter().any(|(l, r)| tuple[*l] != found[*r]) {
+                        return Ok(None);
+                    }
                     for (p, span) in self.filters_bytecodes.iter() {
                         if !eval_bytecode_pred(p, &found, &mut stack, *span)? {
                             return Ok(None);
@@ -1584,8 +1597,20 @@ impl StoredWithValidityRA {
     ) -> Result<TupleIter<'a>> {
         let mut right_invert_indices = right_join_indices.iter().enumerate().collect_vec();
         right_invert_indices.sort_by_key(|(_, b)| **b);
+        // Seek on the leading run of the plain key only; every other join pair
+        // is checked on the resolved row (keyed-access batch 3). For the
+        // `0..n` positions this join has always taken, the run is all of them
+        // and nothing is checked.
+        let key_len = self.storage.metadata.keys.len();
+        let seek_len = crate::query::keyed_access::leading_len(
+            &right_join_indices,
+            key_len.saturating_sub(1),
+        );
+        let checked_pairs =
+            temporal_checked_pairs(&left_join_indices, &right_join_indices, seek_len);
         let left_to_prefix_indices = right_invert_indices
             .into_iter()
+            .take(seek_len)
             .map(|(a, _)| left_join_indices[a])
             .collect_vec();
 
@@ -1601,8 +1626,7 @@ impl StoredWithValidityRA {
                     .collect_vec();
 
                 if !skip_range_check && !self.filters.is_empty() {
-                    let other_bindings =
-                        &self.bindings[right_join_indices.len()..self.storage.metadata.keys.len()];
+                    let other_bindings = &self.bindings[seek_len..key_len];
                     let (l_bound, u_bound) =
                         compute_bounds(&self.filters, other_bindings).unwrap_or_default();
                     if !l_bound.iter().all(|v| *v == DataValue::Null)
@@ -1610,6 +1634,7 @@ impl StoredWithValidityRA {
                     {
                         let mut stack = vec![];
                         let counter = scanned_counter.clone();
+                        let checked_pairs = checked_pairs.clone();
                         return Left(
                             poisoned(
                                 self.storage.skip_scan_bounded_prefix(
@@ -1635,6 +1660,9 @@ impl StoredWithValidityRA {
                                     counter.set(n + 1);
                                 }
                                 let found = res_found?;
+                                if checked_pairs.iter().any(|(l, r)| tuple[*l] != found[*r]) {
+                                    return Ok(None);
+                                }
                                 for (p, span) in self.filters_bytecodes.iter() {
                                     if !eval_bytecode_pred(p, &found, &mut stack, *span)? {
                                         return Ok(None);
@@ -1651,6 +1679,7 @@ impl StoredWithValidityRA {
                 skip_range_check = true;
                 let mut stack = vec![];
                 let counter = scanned_counter.clone();
+                let checked_pairs = checked_pairs.clone();
                 Right(
                     poisoned(
                         self.storage.skip_scan_prefix(tx, &prefix, self.valid_at),
@@ -1670,6 +1699,9 @@ impl StoredWithValidityRA {
                             counter.set(n + 1);
                         }
                         let found = res_found?;
+                        if checked_pairs.iter().any(|(l, r)| tuple[*l] != found[*r]) {
+                            return Ok(None);
+                        }
                         for (p, span) in self.filters_bytecodes.iter() {
                             if !eval_bytecode_pred(p, &found, &mut stack, *span)? {
                                 return Ok(None);
@@ -1988,6 +2020,22 @@ impl StoredRA {
 /// materialized join over the resolved scan.
 fn join_prefix_is_temporally_safe(right_join_indices: &[usize], plain_len: usize) -> bool {
     join_is_prefix(right_join_indices) && right_join_indices.iter().all(|i| *i < plain_len)
+}
+
+/// The join pairs a temporal prefix join checks on the resolved row instead of
+/// seeking on: every pair past the leading `seek_len` run of the plain key.
+/// Shared, because one left row can produce several scanned rows.
+fn temporal_checked_pairs(
+    left_join_indices: &[usize],
+    right_join_indices: &[usize],
+    seek_len: usize,
+) -> std::rc::Rc<[(usize, usize)]> {
+    left_join_indices
+        .iter()
+        .zip(right_join_indices)
+        .filter(|(_, r)| **r >= seek_len)
+        .map(|(l, r)| (*l, *r))
+        .collect()
 }
 
 fn join_is_prefix(right_join_indices: &[usize]) -> bool {
@@ -2682,19 +2730,21 @@ impl InnerJoin {
                         &self.right.bindings_after_eliminate(),
                     )
                     .unwrap();
-                if join_prefix_is_temporally_safe(
+                use crate::query::keyed_access::{temporal_access, StoredAccess};
+                let access = temporal_access(
+                    &r.storage,
                     &join_indices.1,
+                    &r.filters,
                     r.storage.metadata.keys.len().saturating_sub(1),
-                ) {
-                    if r.historical_scan_limit.is_some() {
-                        "stored_history_prefix_join"
-                    } else {
-                        "stored_prefix_join"
-                    }
-                } else if r.historical_scan_limit.is_some() {
-                    "stored_history_mat_join"
-                } else {
-                    "stored_mat_join"
+                    keyed_access,
+                );
+                match (access, r.historical_scan_limit.is_some()) {
+                    (StoredAccess::Prefix, true) => "stored_history_prefix_join",
+                    (StoredAccess::Prefix, false) => "stored_prefix_join",
+                    (StoredAccess::Point, true) => "stored_history_point_join",
+                    (StoredAccess::Point, false) => "stored_vld_point_join",
+                    (StoredAccess::Materialized, true) => "stored_history_mat_join",
+                    (StoredAccess::Materialized, false) => "stored_mat_join",
                 }
             }
             RelAlgebra::StoredBitemporal(r) => {
@@ -2705,10 +2755,17 @@ impl InnerJoin {
                         &self.right.bindings_after_eliminate(),
                     )
                     .unwrap();
-                if join_prefix_is_temporally_safe(&join_indices.1, r.storage.metadata.keys.len().saturating_sub(2)) {
-                    "stored_bt_prefix_join"
-                } else {
-                    "stored_bt_mat_join"
+                use crate::query::keyed_access::{temporal_access, StoredAccess};
+                match temporal_access(
+                    &r.storage,
+                    &join_indices.1,
+                    &r.filters,
+                    r.storage.metadata.keys.len().saturating_sub(2),
+                    keyed_access,
+                ) {
+                    StoredAccess::Prefix => "stored_bt_prefix_join",
+                    StoredAccess::Point => "stored_bt_point_join",
+                    StoredAccess::Materialized => "stored_bt_mat_join",
                 }
             }
             RelAlgebra::Join(_) | RelAlgebra::Filter(_) | RelAlgebra::Unification(_) => {
@@ -2798,7 +2855,14 @@ impl InnerJoin {
                     )
                     .unwrap();
                 let plain_len = r.storage.metadata.keys.len().saturating_sub(1);
-                if join_prefix_is_temporally_safe(&join_indices.1, plain_len) {
+                if crate::query::keyed_access::temporal_access(
+                    &r.storage,
+                    &join_indices.1,
+                    &r.filters,
+                    plain_len,
+                    tx.keyed_access,
+                ) != crate::query::keyed_access::StoredAccess::Materialized
+                {
                     r.prefix_join(
                         tx,
                         self.left.iter(tx, delta_rule, stores, poison.clone())?,
@@ -2819,7 +2883,14 @@ impl InnerJoin {
                     )
                     .unwrap();
                 let plain_len = r.storage.metadata.keys.len().saturating_sub(2);
-                if join_prefix_is_temporally_safe(&join_indices.1, plain_len) {
+                if crate::query::keyed_access::temporal_access(
+                    &r.storage,
+                    &join_indices.1,
+                    &r.filters,
+                    plain_len,
+                    tx.keyed_access,
+                ) != crate::query::keyed_access::StoredAccess::Materialized
+                {
                     r.prefix_join(
                         tx,
                         self.left.iter(tx, delta_rule, stores, poison.clone())?,

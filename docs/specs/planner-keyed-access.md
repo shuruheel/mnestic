@@ -452,3 +452,67 @@ The open questions are closed:
 2. Stored negation: the D2 full-key gate and label in `StoredRA::neg_join`.
 3. Temporal relations, if a consumer needs them: the same full-key rule in
    `StoredWithValidityRA` and `StoredBitemporalRA`, with their own labels.
+   **Implemented December 2, 2026** (see below).
+
+## Batch 3: the full-key rule on temporal relations (December 2, 2026)
+
+**The consumer need.** MindGraph's EA5 Stage 2 moved `edge` and `node_space`
+to transaction time, and Stage 3 moves `node`. A transaction-time relation
+keeps its `tt` column as the last key column, so on
+`node_space {node_uid, tt => space_uid}` a join on `node_uid` and `space_uid`
+has positions `{0, 2}`. That was never a leading run, so the join materialized
+the relation, and so did every `*node{uid: $u, some_value: 'literal'}`. On the
+plain relations the same joins had been key lookups. Measured with `::explain`
+and timings on a 160k-row in-memory `node_space`: a Space-scoped search took
+255 ms against 18 ms, and the Space-admitted update's guard query 182 ms
+against 0.1 ms. MindGraph rewrote the queries it could (`mindgraph-rs#311`);
+rules whose adornment depends on the surrounding query cannot be rewritten to
+be right in both cases.
+
+**The rule.** One function, `keyed_access::temporal_access`, gates dispatch
+and labels for a positive join on a validity, transaction-time or bitemporal
+relation. With `plain_len` the key length without the temporal column(s):
+
+- positions exactly `0..n`, all inside the plain key: the prefix join these
+  relations have always had. Plans and labels are unchanged.
+- positions that cover the whole plain key and at least one value column,
+  none of them a temporal column: seek on the plain key, resolve the version
+  as before, and check every other join pair on the resolved row. Labels
+  `stored_vld_point_join`, `stored_history_point_join` (under `:as_of` with a
+  scan limit) and `stored_bt_point_join`; `::explain` lists the checked pairs
+  as it does for `stored_point_join`.
+- everything else materializes as before: a partial plain key with a value
+  position (the reason D2 gives), any join pair on a temporal column, an
+  untyped (`Any`) plain key, and a right side with a filter that is not total.
+
+The gate is `stored_access`'s: the switch, exact key types, total filters.
+Invariant 4 holds by construction: the seek prefix is cut at `plain_len`.
+The checked pairs compare with the same equality the plain point join uses.
+
+**The history scan limit under `:as_of` counts differently.** No query
+returns different rows. Which queries reach the limit changes, both ways:
+
+- The materialized join counted the relation's resolved rows, once. A
+  relation above the limit failed with `query::as_of_scan_limit` however few
+  keys the query needed. The seek reads one key's versions, so such a query
+  can now succeed.
+- The point join counts each row it finds, across every left tuple, as the
+  temporal prefix join always has. A join whose left side matches more rows
+  than the limit now fails where a relation under the limit used to be
+  materialized once. Example: one stored row, and a left side of 200,001
+  tuples that all carry its key and value. This is the accounting a join on
+  the plain key alone already had; the batch extends it to the full-key
+  shapes rather than leaving the two to differ. Found by independent review
+  on December 2, 2026, after the first version of this section claimed that
+  no query that succeeded before could fail.
+
+**Not in this batch.** D1 and D3 (local bindings from a trailing `=` or `==`)
+stay excluded for temporal reads, as D1 condition 4 says. Temporal negation
+keeps `join_prefix_is_temporally_safe`. Both wait for a consumer.
+
+**Tests** (`cozo-core/tests/keyed_access.rs`, switch on against switch off, on
+every compiled backend): current-state, `:as_of`, `@`-selected validity and
+bitemporal reads, including a correction that changes the resolved row; the
+MindGraph shape with both columns bound by derived rules, which loses its
+missing-index advisory; the four shapes that keep their plans; `Int` and
+`Float` keys and values probed across types, `-0.0` and `NaN` included.

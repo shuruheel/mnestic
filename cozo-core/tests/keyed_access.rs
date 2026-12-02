@@ -621,3 +621,206 @@ fn negated_full_key_plus_value_seeks_and_checks_every_pair() {
         assert_eq!(neg_op(&plan(db, q, true)), "stored_neg_point_join");
     });
 }
+
+fn join_ops(plan: &[BTreeMap<String, Value>]) -> Vec<&str> {
+    ops(plan)
+        .into_iter()
+        .filter(|op| op.starts_with("stored_") && op.ends_with("_join"))
+        .collect()
+}
+
+/// Same rows with the full-key rule on and off, whatever they are.
+fn same_rows_either_way(db: &DbInstance, query: &str) -> Value {
+    db.set_keyed_access_for_tests(false);
+    let baseline = rows(db, query);
+    equivalent(db, query, baseline.clone());
+    baseline
+}
+
+fn now_micros() -> i64 {
+    std::thread::sleep(std::time::Duration::from_millis(3));
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_micros() as i64;
+    std::thread::sleep(std::time::Duration::from_millis(3));
+    now
+}
+
+/// Batch 3: the full-key rule on temporal relations. A transaction-time
+/// relation keeps a hidden `tt` key column between the key and the values, so
+/// a join on the key plus any value column was never a leading run: it
+/// materialized the relation (MindGraph `allowed[space], *node_space{node_uid,
+/// space_uid}` with both bound, 255 ms against 18 ms at 160k rows). It now
+/// seeks on the plain key and checks the value on the resolved row.
+#[test]
+fn temporal_full_key_plus_value_seeks_the_plain_key_and_checks_the_resolved_row() {
+    engines(|db| {
+        // Transaction time, current state.
+        run(db, ":create tt {k:String, tt:TxTime => a:String, b:String}");
+        run(
+            db,
+            "?[k,a,b] <- [['x','gap','yes'],['y','gap','no']] :put tt{k=>a,b}",
+        );
+        let before_correction = now_micros();
+        // A correction: the resolved row for `x` now says `no`.
+        run(db, "?[k,a,b] <- [['x','gap','no']] :put tt{k=>a,b}");
+        let q = |value: &str| format!("?[k] := k='x', b='{value}', *tt{{k,a,b}} :reorder written");
+        equivalent(db, &q("no"), json!([["x"]]));
+        equivalent(db, &q("yes"), json!([]));
+        assert_eq!(join_ops(&plan(db, &q("no"), false)), ["stored_mat_join"]);
+        let optimized = plan(db, &q("no"), true);
+        assert_eq!(join_ops(&optimized), ["stored_vld_point_join"]);
+        let point = optimized
+            .iter()
+            .find(|r| r["op"] == "stored_vld_point_join")
+            .unwrap();
+        // One sought pair (the key), one checked pair (the value).
+        assert_eq!(point["joins_on"].as_object().unwrap().len(), 1);
+        assert!(point.values().any(|v| v.as_array().is_some_and(|a| a
+            .iter()
+            .any(|v| v.as_str().is_some_and(|s| s.contains("=="))))));
+        // The consumer shape: both columns bound by derived rules.
+        let scoped = "wanted[k] <- [['x'],['y'],['z']]\n\
+                      allowed[b] <- [['no']]\n\
+                      ?[k] := wanted[k], allowed[b], *tt{k, b}";
+        equivalent(db, scoped, json!([["x"], ["y"]]));
+        assert_eq!(join_ops(&plan(db, scoped, true)), ["stored_vld_point_join"]);
+        assert!(!ops(&plan(db, scoped, true)).contains(&"missing_index_advisory"));
+        assert!(ops(&plan(db, scoped, false)).contains(&"missing_index_advisory"));
+        // History: the row as it stood before the correction.
+        let historical = |value: &str| format!("{} :as_of {before_correction}", q(value));
+        equivalent(db, &historical("yes"), json!([["x"]]));
+        equivalent(db, &historical("no"), json!([]));
+        assert_eq!(
+            join_ops(&plan(db, &historical("yes"), true)),
+            ["stored_history_point_join"]
+        );
+
+        // Validity, selected with `@`.
+        run(
+            db,
+            ":create vt {k:String, at:Validity => a:String, b:String}",
+        );
+        run(
+            db,
+            "?[k,at,a,b] <- [['x',[1000000,true],'gap','old'],['x',[2000000,true],'gap','new']] :put vt{k,at=>a,b}",
+        );
+        for (at, value, want) in [
+            (1500000, "old", json!([["x"]])),
+            (1500000, "new", json!([])),
+            (2500000, "new", json!([["x"]])),
+            (500000, "old", json!([])),
+        ] {
+            let q = format!("?[k] := k='x', b='{value}', *vt{{k,a,b @ {at}}} :reorder written");
+            equivalent(db, &q, want);
+            assert_eq!(join_ops(&plan(db, &q, false)), ["stored_mat_join"]);
+            assert_eq!(join_ops(&plan(db, &q, true)), ["stored_vld_point_join"]);
+        }
+
+        // Bitemporal.
+        run(
+            db,
+            ":create bt {k:String, vt:Validity, tt:TxTime => a:String, b:String}",
+        );
+        run(
+            db,
+            "?[k,vt,a,b] <- [['x',[1000000,true],'gap','yes'],['y',[1000000,true],'gap','no']] :put bt{k,vt=>a,b}",
+        );
+        for (value, want) in [("yes", json!([["x"]])), ("no", json!([]))] {
+            let q = format!("?[k] := k='x', b='{value}', *bt{{k,a,b @ 'NOW'}} :reorder written");
+            equivalent(db, &q, want);
+            assert_eq!(join_ops(&plan(db, &q, false)), ["stored_bt_mat_join"]);
+            assert_eq!(join_ops(&plan(db, &q, true)), ["stored_bt_point_join"]);
+        }
+    });
+}
+
+/// What batch 3 leaves alone: a partial plain key, a join pair on a temporal
+/// column, an untyped key, and a right side whose filters can fail.
+#[test]
+fn temporal_joins_outside_the_full_key_rule_keep_their_plans() {
+    engines(|db| {
+        run(db, ":create c {a:String, b:String, tt:TxTime => v:String}");
+        run(
+            db,
+            "?[a,b,v] <- [['x','1','yes'],['x','2','no']] :put c{a,b=>v}",
+        );
+        // Partial composite key plus value: a seek on `a` could scan a wide
+        // range per left row, so it stays a materialization.
+        let q = "?[b] := a='x', v='no', *c{a,b,v} :reorder written";
+        equivalent(db, q, json!([["2"]]));
+        assert_eq!(plan(db, q, false), plan(db, q, true));
+        assert_eq!(join_ops(&plan(db, q, true)), ["stored_mat_join"]);
+        // Full composite key plus value: the rule applies.
+        let q = "?[b] := a='x', b='2', v='no', *c{a,b,v} :reorder written";
+        equivalent(db, q, json!([["2"]]));
+        assert_eq!(join_ops(&plan(db, q, true)), ["stored_vld_point_join"]);
+
+        // A join pair on the temporal column itself: never part of a seek,
+        // and never a checked pair either.
+        run(db, ":create tt {k:String, tt:TxTime => v:String}");
+        run(db, "?[k,v] <- [['x','yes']] :put tt{k=>v}");
+        let q = "stamp[k, tt] := *tt{k, tt}\n\
+                 ?[k, v] := stamp[k, tt], v='yes', *tt{k, tt, v} :reorder written";
+        same_rows_either_way(db, q);
+        assert_eq!(plan(db, q, false), plan(db, q, true));
+
+        // An untyped key gets no new seek-based equality.
+        run(db, ":create anyk {k, tt:TxTime => w, v}");
+        run(db, "?[k,w,v] <- [['x','-','yes']] :put anyk{k=>w,v}");
+        let q = "?[k] := k='x', v='yes', *anyk{k,w,v} :reorder written";
+        equivalent(db, q, json!([["x"]]));
+        assert_eq!(plan(db, q, false), plan(db, q, true));
+
+        // A fallible right-side filter is evaluated on every row by the
+        // materialization; a seek would skip the failing row.
+        run(db, ":create f {k:String, tt:TxTime => a:String, b:String}");
+        run(
+            db,
+            "?[k,a,b] <- [['x','1','yes'],['z','invalid','no']] :put f{k=>a,b}",
+        );
+        let q = "?[k] := k='x', b='yes', *f{k,a,b}, assert(to_int(a)>0) :reorder written";
+        for enabled in [false, true] {
+            db.set_keyed_access_for_tests(enabled);
+            assert!(
+                db.run_script(q, BTreeMap::new(), ScriptMutability::Immutable)
+                    .is_err(),
+                "{enabled}: {q}"
+            );
+        }
+        assert_eq!(plan(db, q, false), plan(db, q, true));
+    });
+}
+
+/// Numeric keys and values: the seek and the check agree with the
+/// materialization for every cross-type probe.
+#[test]
+fn temporal_full_key_rule_preserves_numeric_equality() {
+    engines(|db| {
+        run(db, ":create n {k:Int, tt:TxTime => f:Float, s:String}");
+        run(
+            db,
+            "?[k,f,s] <- [[5,0.0,'five'],[6,2.5,'six']] :put n{k=>f,s}",
+        );
+        for key in ["5", "5.0", "6", "7"] {
+            for value in ["0", "0.0", "-0.0", "2.5", "to_float('NaN')"] {
+                let q = format!("?[s] := k={key}, f={value}, *n{{k,f,s}} :reorder written");
+                same_rows_either_way(db, &q);
+            }
+            let q = format!("?[k] := k={key}, s='five', *n{{k,f,s}} :reorder written");
+            same_rows_either_way(db, &q);
+        }
+        run(db, ":create fk {k:Float, tt:TxTime => a:String, s:String}");
+        run(
+            db,
+            "?[k,a,s] <- [[0.0,'-','zero'],[5.0,'-','five']] :put fk{k=>a,s}",
+        );
+        for key in ["0.0", "-0.0", "0", "5", "5.0", "to_float('NaN')"] {
+            for value in ["zero", "five"] {
+                let q = format!("?[k] := k={key}, s='{value}', *fk{{k,a,s}} :reorder written");
+                same_rows_either_way(db, &q);
+            }
+        }
+    });
+}
