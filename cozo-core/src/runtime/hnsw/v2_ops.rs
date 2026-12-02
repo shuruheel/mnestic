@@ -35,6 +35,7 @@ impl SessionTx<'_> {
         orig_table: &RelationHandle,
         vec_cache: &mut VectorCache<'_, '_>,
         trusted_diverse_prefix: usize,
+        suppressed_base_keys: Option<&FxHashSet<Vec<u8>>>,
     ) -> Result<(Vec<V2NeighbourEntry>, usize)> {
         if manifest.extend_candidates && !candidates.is_empty() {
             let mut seen: FxHashSet<Vec<u8>> =
@@ -48,6 +49,11 @@ impl SessionTx<'_> {
             for val_bytes in raw_outs.into_iter().flatten() {
                 let rec = V2VertexRecord::decode(&val_bytes)?;
                 for entry in rec.entries {
+                    if suppressed_base_keys.is_some_and(|s| {
+                        s.contains(&entry.key_bytes[..entry.tuple_key_len as usize])
+                    }) {
+                        continue;
+                    }
                     if seen.insert(entry.key_bytes.clone()) {
                         extra.push((entry.key_bytes, entry.tuple_key_len));
                     }
@@ -163,6 +169,7 @@ impl SessionTx<'_> {
         idx_table: &RelationHandle,
         vec_cache: &mut VectorCache<'_, '_>,
         presearch: Option<HnswPresearch>,
+        suppressed_base_keys: Option<&FxHashSet<Vec<u8>>>,
     ) -> Result<()> {
         let key_len = orig_table.index_key_len();
         let tuple_key = &tuple[..key_len];
@@ -191,8 +198,17 @@ impl SessionTx<'_> {
                 return Ok(());
             }
             self.hnsw_remove_vec_v2(
-                tuple_key, idx, subidx, manifest, orig_table, idx_table, vec_cache, None, false,
+                tuple_key,
+                idx,
+                subidx,
+                manifest,
+                orig_table,
+                idx_table,
+                vec_cache,
                 None,
+                false,
+                None,
+                suppressed_base_keys,
             )?;
         }
 
@@ -226,52 +242,71 @@ impl SessionTx<'_> {
                 && pre.is_usable(manifest)
         });
 
-        let (target_level, mut found_nn_raw, mut pre_levels, pre_shrinks) = match presearch {
-            Some(pre) => {
-                let level_map: BTreeMap<i64, PresearchedLevel> =
-                    pre.levels.into_iter().map(|l| (l.level, l)).collect();
-                (
-                    pre.target_level,
-                    PriorityQueue::new(),
-                    Some(level_map),
-                    Some(pre.shrinks),
-                )
-            }
-            None => {
-                vec_cache.ensure_raw_keys(&[(ep_bytes.clone(), ep_tlen)], orig_table, self)?;
-                let q_norm_sq = vec_cache.vec_norm_sq(q);
-                let ep_distance = vec_cache.v_dist_raw_with_norm(q, q_norm_sq, &ep_bytes);
-                let mut found_nn = PriorityQueue::new();
-                found_nn.push((ep_bytes, ep_tlen), OrderedFloat(ep_distance));
-                let target_level = manifest.get_random_level();
-                if target_level < bottom_level {
-                    // New global entry point on layers `target_level..bottom_level`.
-                    let empty_val = V2VertexRecord::new_empty(vec_hash).encode()?;
-                    for layer in target_level..bottom_level {
-                        let k = layout_v2::encode_out_key_raw(idx_table.id, layer, &inserted_bytes);
-                        self.idx_put(idx_table, &k, &empty_val)?;
-                    }
-                    let canary = V2CanaryRecord {
-                        top_level: target_level,
-                        ep_key_bytes: inserted_bytes.clone(),
+        let (target_level, mut found_nn_raw, mut pre_levels, pre_shrinks, mut carry_seed_suppressed) =
+            match presearch {
+                Some(pre) => {
+                    let level_map: BTreeMap<i64, PresearchedLevel> =
+                        pre.levels.into_iter().map(|l| (l.level, l)).collect();
+                    (
+                        pre.target_level,
+                        PriorityQueue::new(),
+                        Some(level_map),
+                        Some(pre.shrinks),
+                        None,
+                    )
+                }
+                None => {
+                    let ep_is_suppressed = suppressed_base_keys
+                        .is_some_and(|s| s.contains(&ep_bytes[..ep_tlen as usize]));
+                    let mut found_nn = PriorityQueue::new();
+                    let mut seed_supp = if ep_is_suppressed {
+                        Some(ep_bytes)
+                    } else {
+                        vec_cache.ensure_raw_keys(
+                            &[(ep_bytes.clone(), ep_tlen)],
+                            orig_table,
+                            self,
+                        )?;
+                        let q_norm_sq = vec_cache.vec_norm_sq(q);
+                        let ep_distance = vec_cache.v_dist_raw_with_norm(q, q_norm_sq, &ep_bytes);
+                        found_nn.push((ep_bytes, ep_tlen), OrderedFloat(ep_distance));
+                        None
                     };
-                    let ck = layout_v2::encode_canary_key(idx_table.id);
-                    self.idx_put(idx_table, &ck, &canary.encode()?)?;
+                    let target_level = manifest.get_random_level();
+                    if target_level < bottom_level {
+                        // New global entry point on layers `target_level..bottom_level`.
+                        let empty_val = V2VertexRecord::new_empty(vec_hash).encode()?;
+                        for layer in target_level..bottom_level {
+                            let k =
+                                layout_v2::encode_out_key_raw(idx_table.id, layer, &inserted_bytes);
+                            self.idx_put(idx_table, &k, &empty_val)?;
+                        }
+                        let canary = V2CanaryRecord {
+                            top_level: target_level,
+                            ep_key_bytes: inserted_bytes.clone(),
+                        };
+                        let ck = layout_v2::encode_canary_key(idx_table.id);
+                        self.idx_put(idx_table, &ck, &canary.encode()?)?;
+                    }
+                    for current_level in bottom_level..target_level {
+                        self.hnsw_search_level_v2(
+                            q,
+                            1,
+                            current_level,
+                            orig_table,
+                            idx_table,
+                            &mut found_nn,
+                            vec_cache,
+                            suppressed_base_keys,
+                            seed_supp.clone(),
+                        )?;
+                        if !found_nn.is_empty() {
+                            seed_supp = None;
+                        }
+                    }
+                    (target_level, found_nn, None, None, seed_supp)
                 }
-                for current_level in bottom_level..target_level {
-                    self.hnsw_search_level_v2(
-                        q,
-                        1,
-                        current_level,
-                        orig_table,
-                        idx_table,
-                        &mut found_nn,
-                        vec_cache,
-                    )?;
-                }
-                (target_level, found_nn, None, None)
-            }
-        };
+            };
 
         for current_level in max(target_level, bottom_level)..=0 {
             let m_max = if current_level == 0 {
@@ -319,6 +354,7 @@ impl SessionTx<'_> {
                         orig_table,
                         vec_cache,
                         0,
+                        suppressed_base_keys,
                     )?
                 }
             } else {
@@ -330,7 +366,12 @@ impl SessionTx<'_> {
                     idx_table,
                     &mut found_nn_raw,
                     vec_cache,
+                    suppressed_base_keys,
+                    carry_seed_suppressed.clone(),
                 )?;
+                if !found_nn_raw.is_empty() {
+                    carry_seed_suppressed = None;
+                }
                 let mut cands: Vec<(Vec<u8>, u16, f64)> = Vec::with_capacity(found_nn_raw.len());
                 for ((raw_ck, nb_tlen), OrderedFloat(dist)) in found_nn_raw.iter() {
                     cands.push((raw_ck.clone(), *nb_tlen, *dist));
@@ -350,6 +391,7 @@ impl SessionTx<'_> {
                     orig_table,
                     vec_cache,
                     0,
+                    suppressed_base_keys,
                 )?
             };
 
@@ -433,6 +475,7 @@ impl SessionTx<'_> {
                         orig_table,
                         vec_cache,
                         pre_shrink,
+                        suppressed_base_keys,
                     )?;
                     // Unconditional OUT(layer, n_i) write even when `kept_inserted == false`
                     // so RocksDB detects write-write conflicts with concurrent deletes of n_i (§5.1).
@@ -522,6 +565,7 @@ impl SessionTx<'_> {
         orig_table: &RelationHandle,
         vec_cache: &mut VectorCache<'_, '_>,
         pre_shrink: Option<&PrecomputedShrink>,
+        suppressed_base_keys: Option<&FxHashSet<Vec<u8>>>,
     ) -> Result<(V2VertexRecord, Vec<Vec<u8>>, bool)> {
         let _shrink = timer(Counter::HnswShrink, Counter::HnswShrinkNs);
 
@@ -625,7 +669,7 @@ impl SessionTx<'_> {
             vec_cache.ensure_raw_keys(&[(target_bytes.to_vec(), target_tlen)], orig_table, self)?;
             let target_vec = vec_cache.get_raw_key(target_bytes).clone();
 
-            let trusted_prefix = if !manifest.extend_candidates
+            let mut trusted_prefix = if !manifest.extend_candidates
                 && nb_rec.diverse_prefix_valid()
                 && nb_rec.diverse_prefix > 0
             {
@@ -634,9 +678,27 @@ impl SessionTx<'_> {
                 0
             };
 
+            let heuristic_cands = if let Some(suppressed) = suppressed_base_keys {
+                if let Some(first_supp_idx) = sorted_cands
+                    .iter()
+                    .position(|(k, tlen, _)| suppressed.contains(&k[..*tlen as usize]))
+                {
+                    trusted_prefix = trusted_prefix.min(first_supp_idx);
+                    sorted_cands
+                        .iter()
+                        .filter(|(k, tlen, _)| !suppressed.contains(&k[..*tlen as usize]))
+                        .cloned()
+                        .collect()
+                } else {
+                    sorted_cands.clone()
+                }
+            } else {
+                sorted_cands.clone()
+            };
+
             let (h_entries, h_div_prefix) = self.hnsw_select_neighbours_heuristic_v2(
                 &target_vec,
-                sorted_cands.clone(),
+                heuristic_cands,
                 m,
                 level,
                 manifest,
@@ -644,6 +706,7 @@ impl SessionTx<'_> {
                 orig_table,
                 vec_cache,
                 trusted_prefix,
+                suppressed_base_keys,
             )?;
             let h_set: FxHashSet<Vec<u8>> = h_entries.iter().map(|e| e.key_bytes.clone()).collect();
             (h_entries, h_set, h_div_prefix)
@@ -711,13 +774,22 @@ impl SessionTx<'_> {
             .collect();
         let kept_inserted = new_raw_set.contains(inserted_bytes);
 
+        let any_suppressed_in_new = suppressed_base_keys.is_some_and(|suppressed| {
+            new_entries
+                .iter()
+                .any(|e| suppressed.contains(&e.key_bytes[..e.tuple_key_len as usize]))
+        });
         let mut new_rec = V2VertexRecord {
             flags: 0,
             diverse_prefix: 0,
             vec_hash: nb_rec.vec_hash,
             entries: new_entries,
         };
-        if matches_heuristic && !manifest.extend_candidates && heuristic_diverse_prefix > 0 {
+        if !any_suppressed_in_new
+            && matches_heuristic
+            && !manifest.extend_candidates
+            && heuristic_diverse_prefix > 0
+        {
             new_rec.set_diverse_prefix(heuristic_diverse_prefix)?;
         }
 
@@ -738,6 +810,7 @@ impl SessionTx<'_> {
         pre_removals: Option<&BTreeMap<(usize, i32), Vec<PrecomputedLayerRemoval>>>,
         no_concurrent_mutations: bool,
         mut touched_neighbours: Option<&mut FxHashSet<CompoundKey>>,
+        suppressed_base_keys: Option<&FxHashSet<Vec<u8>>>,
     ) -> Result<()> {
         let key_len = orig_table.index_key_len();
         let tuple_key = &tuple[..key_len];
@@ -766,6 +839,7 @@ impl SessionTx<'_> {
                     pre,
                     no_concurrent_mutations && !multi,
                     touched_neighbours.as_deref_mut(),
+                    suppressed_base_keys,
                 )?;
             }
         }
@@ -786,6 +860,7 @@ impl SessionTx<'_> {
         pre_removals: Option<&[PrecomputedLayerRemoval]>,
         no_concurrent_mutations: bool,
         mut touched_neighbours: Option<&mut FxHashSet<CompoundKey>>,
+        suppressed_base_keys: Option<&FxHashSet<Vec<u8>>>,
     ) -> Result<()> {
         let key_len = orig_table.index_key_len();
         let compound_key: CompoundKey = (tuple_key.to_vec(), idx, subidx);
@@ -870,6 +945,7 @@ impl SessionTx<'_> {
                         orig_table,
                         idx_table,
                         vec_cache,
+                        suppressed_base_keys,
                     ) {
                         Ok(plan) => plan,
                         Err(err) => match repair::repair_limit_reason(&err) {
@@ -888,6 +964,7 @@ impl SessionTx<'_> {
                                     orig_table,
                                     idx_table,
                                     vec_cache,
+                                    suppressed_base_keys,
                                 )?
                             }
                             None => return Err(err),
@@ -904,6 +981,7 @@ impl SessionTx<'_> {
                     orig_table,
                     idx_table,
                     vec_cache,
+                    suppressed_base_keys,
                 ) {
                     Ok(plan) => plan,
                     Err(err) => match repair::repair_limit_reason(&err) {
@@ -922,6 +1000,7 @@ impl SessionTx<'_> {
                                 orig_table,
                                 idx_table,
                                 vec_cache,
+                                suppressed_base_keys,
                             )?
                         }
                         None => return Err(err),
@@ -1144,6 +1223,8 @@ impl SessionTx<'_> {
                     idx_table,
                     &mut found_nn_raw,
                     vec_cache,
+                    None,
+                    None,
                 )?;
             }
 
@@ -1166,6 +1247,8 @@ impl SessionTx<'_> {
                     idx_table,
                     &mut found_nn_raw,
                     vec_cache,
+                    None,
+                    None,
                 )?;
 
                 let mut level_candidates: PriorityQueue<CompoundKey, OrderedFloat<f64>> =
@@ -1199,6 +1282,7 @@ impl SessionTx<'_> {
                         orig_table,
                         vec_cache,
                         0,
+                        None,
                     )?;
                     let mut tentative_pq = PriorityQueue::with_capacity(tentative_entries.len());
                     let nb_out_keys: Vec<Vec<u8>> = tentative_entries
@@ -1313,6 +1397,7 @@ impl SessionTx<'_> {
                                 orig_table,
                                 vec_cache,
                                 trusted_prefix,
+                                None,
                             ) else {
                                 continue;
                             };
@@ -1383,5 +1468,309 @@ impl SessionTx<'_> {
         }
 
         Ok(res)
+    }
+
+    /// Extract all valid `(field, sub_idx, vec)` pairs matching `(manifest.vec_dim, manifest.dtype)`.
+    pub(crate) fn extract_hnsw_pending_entries(
+        manifest: &HnswIndexManifest,
+        tuple: &[DataValue],
+    ) -> Vec<layout_v2::V2PendingEntry> {
+        let mut out = Vec::new();
+        for &field in &manifest.vec_fields {
+            let Some(val) = tuple.get(field) else {
+                continue;
+            };
+            match val {
+                DataValue::Vec(v) => {
+                    if Self::vec_matches_manifest(v, manifest) {
+                        out.push(layout_v2::V2PendingEntry {
+                            field,
+                            sub_idx: -1,
+                            vec: v.clone(),
+                        });
+                    }
+                }
+                DataValue::List(list) => {
+                    for (sidx, el) in list.iter().enumerate() {
+                        if let DataValue::Vec(v) = el {
+                            if Self::vec_matches_manifest(v, manifest) {
+                                out.push(layout_v2::V2PendingEntry {
+                                    field,
+                                    sub_idx: sidx as i32,
+                                    vec: v.clone(),
+                                });
+                            }
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        out
+    }
+
+    #[inline]
+    fn vec_matches_manifest(v: &Vector, manifest: &HnswIndexManifest) -> bool {
+        match (v, manifest.dtype) {
+            (Vector::F32(arr), crate::data::relation::VecElementType::F32) => {
+                arr.len() == manifest.vec_dim
+            }
+            (Vector::F64(arr), crate::data::relation::VecElementType::F64) => {
+                arr.len() == manifest.vec_dim
+            }
+            _ => false,
+        }
+    }
+
+    /// Count on-disk `PENDING` keys in `idx_table` (used for serialized lazy counter init).
+    pub(crate) fn count_hnsw_pending_keys(&self, idx_table: &RelationHandle) -> Result<u32> {
+        let (lower, upper) = layout_v2::encode_all_pending_bounds(idx_table.id);
+        let mut n: u32 = 0;
+        self.idx_range_visit(idx_table, &lower, &upper, &mut |_k, _v| {
+            n = n.saturating_add(1);
+            Ok(true)
+        })?;
+        Ok(n)
+    }
+
+    /// Scan all `PENDING` base-row keys (`raw_tuple_key` bytes) in `idx_table`.
+    pub(crate) fn scan_hnsw_pending_base_keys(
+        &self,
+        idx_table: &RelationHandle,
+    ) -> Result<FxHashSet<Vec<u8>>> {
+        let (lower, upper) = layout_v2::encode_all_pending_bounds(idx_table.id);
+        let mut keys = FxHashSet::default();
+        self.idx_range_visit(idx_table, &lower, &upper, &mut |k, _v| {
+            let raw_tk = layout_v2::split_pending_key(k)?;
+            keys.insert(raw_tk.to_vec());
+            Ok(true)
+        })?;
+        Ok(keys)
+    }
+
+    /// Live-write entrypoint for HNSW upserts: routes to `PENDING` when
+    /// `manifest.deferred_maintenance == true`, otherwise delegates to the
+    /// synchronous path. Shadow builds and off-lock catchup call `hnsw_put*`
+    /// directly (`force_sync`) and never enter here.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn hnsw_put_deferred_or_sync(
+        &mut self,
+        manifest: &HnswIndexManifest,
+        orig_table: &RelationHandle,
+        idx_table: &RelationHandle,
+        filter: Option<&Vec<Bytecode>>,
+        stack: &mut Vec<DataValue>,
+        old: Option<&[DataValue]>,
+        new_kv: &[DataValue],
+        commit_tt: i64,
+        vec_cache: Option<&mut VectorCache<'_, '_>>,
+    ) -> Result<()> {
+        if !manifest.deferred_maintenance {
+            match vec_cache {
+                Some(cache) => {
+                    self.hnsw_put_with_cache(
+                        manifest, orig_table, idx_table, filter, stack, new_kv, cache,
+                    )?;
+                }
+                None => {
+                    self.hnsw_put(manifest, orig_table, idx_table, filter, stack, new_kv)?;
+                }
+            }
+            return Ok(());
+        }
+        manifest.validate_deferred_config()?;
+
+        let passes_filter = match filter {
+            None => true,
+            Some(code) => eval_bytecode_pred(code, new_kv, stack, Default::default())?,
+        };
+        let op = if passes_filter {
+            let entries = Self::extract_hnsw_pending_entries(manifest, new_kv);
+            if entries.is_empty() {
+                layout_v2::V2PendingOp::Delete
+            } else {
+                layout_v2::V2PendingOp::Upsert(entries)
+            }
+        } else {
+            layout_v2::V2PendingOp::Delete
+        };
+
+        // Brand-new row that fails index_filter or has no valid vectors: nothing to defer or remove.
+        if matches!(op, layout_v2::V2PendingOp::Delete) && old.is_none() {
+            return Ok(());
+        }
+
+        let tuple_key = &new_kv[..orig_table.index_key_len()];
+        self.hnsw_apply_deferred_op(
+            manifest,
+            orig_table,
+            idx_table,
+            tuple_key,
+            op,
+            commit_tt,
+            vec_cache,
+        )
+    }
+
+    /// Live-write entrypoint for HNSW deletes/retracts: evaluates `index_filter`
+    /// on `old_row` when available so non-matching rows skip writing a wasted
+    /// `PENDING(K) = Delete` tombstone and cap slot.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn hnsw_remove_deferred_or_sync(
+        &mut self,
+        manifest: &HnswIndexManifest,
+        orig_table: &RelationHandle,
+        idx_table: &RelationHandle,
+        filter: Option<&Vec<Bytecode>>,
+        stack: &mut Vec<DataValue>,
+        old_row: &[DataValue],
+        commit_tt: i64,
+    ) -> Result<()> {
+        if !manifest.deferred_maintenance {
+            return self.hnsw_remove(manifest, orig_table, idx_table, old_row);
+        }
+        manifest.validate_deferred_config()?;
+
+        if let Some(code) = filter {
+            if !eval_bytecode_pred(code, old_row, stack, Default::default())? {
+                return Ok(());
+            }
+        }
+
+        let tuple_key = &old_row[..orig_table.index_key_len()];
+        self.hnsw_apply_deferred_op(
+            manifest,
+            orig_table,
+            idx_table,
+            tuple_key,
+            layout_v2::V2PendingOp::Delete,
+            commit_tt,
+            None,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn hnsw_apply_deferred_op(
+        &mut self,
+        manifest: &HnswIndexManifest,
+        orig_table: &RelationHandle,
+        idx_table: &RelationHandle,
+        tuple_key: &[DataValue],
+        op: layout_v2::V2PendingOp,
+        commit_tt: i64,
+        vec_cache: Option<&mut VectorCache<'_, '_>>,
+    ) -> Result<()> {
+        let raw_tuple_key = layout_v2::encode_tuple_key(tuple_key);
+        let pending_key = layout_v2::encode_pending_key_raw(idx_table.id, &raw_tuple_key);
+
+        let counter = self.hnsw_deferred.counter(idx_table.id);
+        counter.ensure_initialized(|| self.count_hnsw_pending_keys(idx_table))?;
+
+        let already_pending = self.idx_exists(idx_table, &pending_key)?;
+        if already_pending {
+            let rec = layout_v2::V2PendingRecord { commit_tt, op };
+            let val = rec.encode(manifest.dtype, manifest.vec_dim)?;
+            self.hnsw_mutations_incomplete += 1;
+            let res = self.idx_put(idx_table, &pending_key, &val);
+            if res.is_ok() {
+                self.hnsw_mutations_incomplete -= 1;
+            }
+            return res;
+        }
+
+        if let Some(new_count) = counter.try_reserve(manifest.pending_cap) {
+            *self
+                .hnsw_deferred_reserved
+                .entry(idx_table.id)
+                .or_default() += 1;
+            if new_count >= manifest.drain_trigger() {
+                self.hnsw_deferred_mark_on_commit.insert(idx_table.id);
+            }
+            let rec = layout_v2::V2PendingRecord { commit_tt, op };
+            let val = rec.encode(manifest.dtype, manifest.vec_dim)?;
+            self.hnsw_mutations_incomplete += 1;
+            let res = self.idx_put(idx_table, &pending_key, &val);
+            if res.is_ok() {
+                self.hnsw_mutations_incomplete -= 1;
+            }
+            return res;
+        }
+
+        // At pending_cap: mark index for drain and fall back synchronously
+        // using end-to-end suppressed-aware v2 maintenance (§3.4).
+        self.hnsw_deferred.want(idx_table.id);
+        self.hnsw_deferred_mark_on_commit.insert(idx_table.id);
+
+        let suppressed = self.scan_hnsw_pending_base_keys(idx_table)?;
+        let suppressed_opt = if suppressed.is_empty() {
+            None
+        } else {
+            Some(&suppressed)
+        };
+
+        let mut local_cache;
+        let cache = match vec_cache {
+            Some(c) => c,
+            None => {
+                local_cache = VectorCache::new(manifest.distance);
+                &mut local_cache
+            }
+        };
+
+        self.hnsw_mutations_incomplete += 1;
+        let result = match op {
+            layout_v2::V2PendingOp::Delete => self.hnsw_remove_except_v2(
+                manifest,
+                orig_table,
+                idx_table,
+                tuple_key,
+                &FxHashSet::default(),
+                cache,
+                None,
+                false,
+                None,
+                suppressed_opt,
+            ),
+            layout_v2::V2PendingOp::Upsert(entries) => {
+                let keep: FxHashSet<(usize, i32)> =
+                    entries.iter().map(|e| (e.field, e.sub_idx)).collect();
+                let mut res = self.hnsw_remove_except_v2(
+                    manifest,
+                    orig_table,
+                    idx_table,
+                    tuple_key,
+                    &keep,
+                    cache,
+                    None,
+                    false,
+                    None,
+                    suppressed_opt,
+                );
+                if res.is_ok() {
+                    for entry in entries {
+                        res = self.hnsw_put_vector_v2(
+                            tuple_key,
+                            &entry.vec,
+                            entry.field,
+                            entry.sub_idx,
+                            manifest,
+                            orig_table,
+                            idx_table,
+                            cache,
+                            None,
+                            suppressed_opt,
+                        );
+                        if res.is_err() {
+                            break;
+                        }
+                    }
+                }
+                res
+            }
+        };
+        if result.is_ok() {
+            self.hnsw_mutations_incomplete -= 1;
+        }
+        result
     }
 }

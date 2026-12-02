@@ -540,6 +540,9 @@ impl SessionTx<'_> {
             if has_attached {
                 let filters = Self::make_hnsw_filters(&current_handle)?;
                 for (idx_name, (idx_handle, manifest)) in &current_handle.hnsw_indices {
+                    if manifest.deferred_maintenance {
+                        continue;
+                    }
                     let filter = filters.get(idx_name);
                     let mut vec_cache = VectorCache::new(manifest.distance);
                     let mut presearch_map = BTreeMap::new();
@@ -662,6 +665,7 @@ impl SessionTx<'_> {
         &mut self,
         touched: &BTreeMap<u64, TouchedRelation>,
         prewarm: &mut PrewarmedTtHnsw,
+        commit_tt: i64,
     ) -> Result<()> {
         let _t = timer(Counter::TtMaintain, Counter::TtMaintainNs);
         for entry in touched.values() {
@@ -707,6 +711,49 @@ impl SessionTx<'_> {
             }
             for (name, (index, manifest)) in &handle.hnsw_indices {
                 let filter = filters.get(name);
+                if manifest.deferred_maintenance {
+                    for (old, new) in &changes {
+                        if let (Some(old), Some(new)) = (old, new) {
+                            let same_vectors = manifest
+                                .vec_fields
+                                .iter()
+                                .all(|&i| old.get(i) == new.get(i));
+                            let same_filter = match filter {
+                                None => true,
+                                Some(code) => {
+                                    eval_bytecode_pred(code, old, &mut stack, Default::default())?
+                                        == eval_bytecode_pred(
+                                            code,
+                                            new,
+                                            &mut stack,
+                                            Default::default(),
+                                        )?
+                                }
+                            };
+                            if same_vectors && same_filter {
+                                continue;
+                            }
+                        }
+                        if let Some(new_row) = new {
+                            self.hnsw_put_deferred_or_sync(
+                                manifest,
+                                handle,
+                                index,
+                                filter,
+                                &mut stack,
+                                old.map(|r| r.as_slice()),
+                                new_row,
+                                commit_tt,
+                                None,
+                            )?;
+                        } else if let Some(old_row) = old {
+                            self.hnsw_remove_deferred_or_sync(
+                                manifest, handle, index, filter, &mut stack, old_row, commit_tt,
+                            )?;
+                        }
+                    }
+                    continue;
+                }
                 let mut removed = Vec::new();
                 let mut inserted = Vec::new();
                 for (old, new) in &changes {

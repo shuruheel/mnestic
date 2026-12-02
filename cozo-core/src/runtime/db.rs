@@ -203,6 +203,8 @@ pub struct Db<S> {
     fts_doc_stats_cache: Arc<FtsStatsCache>,
     /// Persisted corpus totals, off unless enabled; see `fts/persist.rs`.
     pub(crate) fts_persist: Arc<crate::fts::persist::FtsPersist>,
+    /// Per-Db coordinator for optional deferred HNSW maintenance (W4 / D6).
+    pub(crate) hnsw_deferred: Arc<crate::runtime::hnsw::deferred::HnswDeferredState>,
     /// Db-wide default per-query wall-clock budget in milliseconds (mnestic
     /// fork, query budget). `0` = unset. Set via
     /// [`Db::set_default_query_timeout`]; folded (via `min`) into every
@@ -526,6 +528,7 @@ impl<'s, S: Storage<'s>> Db<S> {
             index_builds_in_progress: Default::default(),
             fts_doc_stats_cache: Default::default(),
             fts_persist: Default::default(),
+            hnsw_deferred: Default::default(),
             default_query_timeout_ms: Default::default(),
             default_query_mem_limit: Default::default(),
             // DEFAULT for the automatic factorized-count rewrite: ON as of
@@ -3019,6 +3022,10 @@ impl<'s, S: Storage<'s>> Db<S> {
             fts_stats,
             fts_persist: self.fts_persist.clone(),
             fts_pending: Default::default(),
+            hnsw_deferred: self.hnsw_deferred.clone(),
+            hnsw_deferred_reserved: Default::default(),
+            hnsw_deferred_mark_on_commit: Default::default(),
+            hnsw_deferred_cleared_on_commit: Default::default(),
             hnsw_mutations_incomplete: 0,
             keyed_access: self.enable_keyed_access.load(Ordering::Relaxed),
             tt_clock: self.tt_clock.clone(),
@@ -3064,6 +3071,10 @@ impl<'s, S: Storage<'s>> Db<S> {
             fts_stats,
             fts_persist: self.fts_persist.clone(),
             fts_pending: Default::default(),
+            hnsw_deferred: self.hnsw_deferred.clone(),
+            hnsw_deferred_reserved: Default::default(),
+            hnsw_deferred_mark_on_commit: Default::default(),
+            hnsw_deferred_cleared_on_commit: Default::default(),
             hnsw_mutations_incomplete: 0,
             keyed_access: self.enable_keyed_access.load(Ordering::Relaxed),
             tt_clock: self.tt_clock.clone(),

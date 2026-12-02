@@ -213,6 +213,7 @@ impl HnswIndexManifest {
     }
 }
 
+pub(crate) mod deferred;
 pub(crate) mod kernels;
 pub(crate) mod layout_v2;
 mod repair;
@@ -1386,7 +1387,7 @@ impl SessionTx<'_> {
     ) -> Result<()> {
         if manifest.is_layout_v2()? {
             return self.hnsw_put_vector_v2(
-                tuple, q, idx, subidx, manifest, orig_table, idx_table, vec_cache, presearch,
+                tuple, q, idx, subidx, manifest, orig_table, idx_table, vec_cache, presearch, None,
             );
         }
         let tuple_key = &tuple[..orig_table.index_key_len()];
@@ -2164,24 +2165,45 @@ impl SessionTx<'_> {
         idx_table: &RelationHandle,
         found_nn: &mut PriorityQueue<(Vec<u8>, u16), OrderedFloat<f64>>,
         vec_cache: &mut VectorCache<'_, '_>,
+        suppressed_base_keys: Option<&FxHashSet<Vec<u8>>>,
+        seed_suppressed: Option<Vec<u8>>,
     ) -> Result<()> {
         let _search = timer(Counter::HnswSearch, Counter::HnswSearchNs);
         let q_norm_sq = vec_cache.vec_norm_sq(q);
         let mut visited: FxHashSet<Vec<u8>> = FxHashSet::default();
         let mut candidates: PriorityQueue<Vec<u8>, Reverse<OrderedFloat<f64>>> =
             PriorityQueue::new();
+        let mut suppressed_expand: std::collections::VecDeque<Vec<u8>> =
+            std::collections::VecDeque::new();
 
         for ((item, _tlen), dist) in found_nn.iter() {
             visited.insert(item.clone());
             candidates.push(item.clone(), Reverse(*dist));
         }
+        if let Some(ep) = seed_suppressed {
+            if visited.insert(ep.clone()) {
+                suppressed_expand.push_back(ep);
+            }
+        }
 
         let mut unvisited: Vec<(Vec<u8>, u16)> = Vec::new();
-        while let Some((candidate, Reverse(OrderedFloat(candidate_dist)))) = candidates.pop() {
-            let (_, OrderedFloat(furthest_dist)) = found_nn.peek().unwrap();
-            if distance_is_farther(candidate_dist, *furthest_dist) {
+        loop {
+            let candidate = if let Some(supp) = suppressed_expand.pop_front() {
+                supp
+            } else if let Some((candidate, Reverse(OrderedFloat(candidate_dist)))) = candidates.pop()
+            {
+                if found_nn.len() >= ef {
+                    if let Some((_, OrderedFloat(furthest_dist))) = found_nn.peek() {
+                        if distance_is_farther(candidate_dist, *furthest_dist) {
+                            break;
+                        }
+                    }
+                }
+                candidate
+            } else {
                 break;
-            }
+            };
+
             count(Counter::HnswAdjScan, 1);
             let out_key = layout_v2::encode_out_key_raw(idx_table.id, cur_level, &candidate);
             let Some(val_bytes) = self.idx_get(idx_table, &out_key)? else {
@@ -2193,7 +2215,17 @@ impl SessionTx<'_> {
             let record = layout_v2::V2VertexRecord::decode(&val_bytes)?;
             unvisited.clear();
             for entry in record.entries {
-                if !visited.contains(entry.key_bytes.as_slice()) {
+                if visited.contains(entry.key_bytes.as_slice()) {
+                    continue;
+                }
+                let is_suppressed = suppressed_base_keys.is_some_and(|s| {
+                    s.contains(&entry.key_bytes[..entry.tuple_key_len as usize])
+                });
+                if is_suppressed {
+                    if visited.insert(entry.key_bytes.clone()) {
+                        suppressed_expand.push_back(entry.key_bytes);
+                    }
+                } else {
                     unvisited.push((entry.key_bytes, entry.tuple_key_len));
                 }
             }
@@ -2202,21 +2234,21 @@ impl SessionTx<'_> {
             }
             vec_cache.ensure_raw_keys(&unvisited, orig_table, self)?;
             for (nb_bytes, nb_tlen) in unvisited.drain(..) {
-                if visited.contains(nb_bytes.as_slice()) {
+                if !visited.insert(nb_bytes.clone()) {
                     continue;
                 }
                 let neighbour_dist = vec_cache.v_dist_raw_with_norm(q, q_norm_sq, &nb_bytes);
-                let (_, OrderedFloat(candidate_furthest_dist)) = found_nn.peek().unwrap();
-                if found_nn.len() < ef
-                    || distance_is_closer(neighbour_dist, *candidate_furthest_dist)
-                {
+                let should_insert = found_nn.len() < ef
+                    || found_nn
+                        .peek()
+                        .is_none_or(|(_, OrderedFloat(f))| distance_is_closer(neighbour_dist, *f));
+                if should_insert {
                     candidates.push(nb_bytes.clone(), Reverse(OrderedFloat(neighbour_dist)));
-                    found_nn.push((nb_bytes.clone(), nb_tlen), OrderedFloat(neighbour_dist));
+                    found_nn.push((nb_bytes, nb_tlen), OrderedFloat(neighbour_dist));
                     if found_nn.len() > ef {
                         found_nn.pop();
                     }
                 }
-                visited.insert(nb_bytes);
             }
         }
 
@@ -2986,6 +3018,7 @@ impl SessionTx<'_> {
                 pre_removals,
                 no_concurrent_mutations,
                 touched_neighbours,
+                None,
             );
         }
         let mut prefix = vec![DataValue::from(0)];
@@ -3058,6 +3091,7 @@ impl SessionTx<'_> {
                 pre_removals,
                 no_concurrent_mutations,
                 touched_neighbours,
+                None,
             );
         }
         let compound_key = (tuple_key.to_vec(), idx, subidx);
@@ -3290,6 +3324,8 @@ impl SessionTx<'_> {
                     &config.idx_handle,
                     &mut raw_nn,
                     &mut vec_cache,
+                    None,
+                    None,
                 )?;
             }
             self.hnsw_search_level_v2(
@@ -3300,6 +3336,8 @@ impl SessionTx<'_> {
                 &config.idx_handle,
                 &mut raw_nn,
                 &mut vec_cache,
+                None,
+                None,
             )?;
             if raw_nn.is_empty() {
                 return Ok(vec![]);

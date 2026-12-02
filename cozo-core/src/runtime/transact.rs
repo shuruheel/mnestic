@@ -61,6 +61,14 @@ pub struct SessionTx<'a> {
     /// See `fts/persist.rs`.
     pub(crate) fts_persist: Arc<crate::fts::persist::FtsPersist>,
     pub(crate) fts_pending: crate::fts::persist::FtsPending,
+    /// Per-`Db` deferred HNSW maintenance coordinator (W4 / D6).
+    pub(crate) hnsw_deferred: Arc<crate::runtime::hnsw::deferred::HnswDeferredState>,
+    /// Slots reserved by this transaction in `hnsw_deferred`; rolled back on abort/Drop.
+    pub(crate) hnsw_deferred_reserved: rustc_hash::FxHashMap<RelationId, u32>,
+    /// Indexes that hit `drain_trigger` in this tx; marked wanted on commit.
+    pub(crate) hnsw_deferred_mark_on_commit: BTreeSet<RelationId>,
+    /// Pending keys cleared by `::reindex` in this tx; subtracted on commit.
+    pub(crate) hnsw_deferred_cleared_on_commit: rustc_hash::FxHashMap<RelationId, u32>,
     /// An interrupted graph mutation must never be committed by a legacy client.
     pub(crate) hnsw_mutations_incomplete: usize,
     pub(crate) keyed_access: bool,
@@ -196,6 +204,11 @@ impl Drop for SessionTx<'_> {
         } else if !self.dirty_relations.is_empty() {
             self.projections.bump_aborted(&self.dirty_relations);
         }
+        for (id, reserved) in std::mem::take(&mut self.hnsw_deferred_reserved) {
+            self.hnsw_deferred.sub_delta(id, reserved);
+        }
+        self.hnsw_deferred_mark_on_commit.clear();
+        self.hnsw_deferred_cleared_on_commit.clear();
     }
 }
 
@@ -354,6 +367,9 @@ impl<'a> SessionTx<'a> {
             let result = self.commit_tx_inner();
             if result.is_ok() {
                 self.fts_stats.committed();
+                self.commit_hnsw_deferred_state();
+            } else {
+                self.rollback_hnsw_deferred_state();
             }
             #[cfg(feature = "test-hooks")]
             if result.is_ok() { commit_span.finish(); }
@@ -391,10 +407,31 @@ impl<'a> SessionTx<'a> {
         self.dirty_relations.clear();
         if res.is_ok() {
             self.fts_stats.committed();
+            self.commit_hnsw_deferred_state();
+        } else {
+            self.rollback_hnsw_deferred_state();
         }
         #[cfg(feature = "test-hooks")]
         if res.is_ok() { commit_span.finish(); }
         res
+    }
+
+    fn commit_hnsw_deferred_state(&mut self) {
+        self.hnsw_deferred_reserved.clear();
+        for id in std::mem::take(&mut self.hnsw_deferred_mark_on_commit) {
+            self.hnsw_deferred.want(id);
+        }
+        for (id, cleared) in std::mem::take(&mut self.hnsw_deferred_cleared_on_commit) {
+            self.hnsw_deferred.sub_delta(id, cleared);
+        }
+    }
+
+    fn rollback_hnsw_deferred_state(&mut self) {
+        for (id, reserved) in std::mem::take(&mut self.hnsw_deferred_reserved) {
+            self.hnsw_deferred.sub_delta(id, reserved);
+        }
+        self.hnsw_deferred_mark_on_commit.clear();
+        self.hnsw_deferred_cleared_on_commit.clear();
     }
 
     fn commit_tx_inner(&mut self) -> Result<()> {
@@ -500,7 +537,7 @@ impl<'a> SessionTx<'a> {
             let touched = self.collect_tt_index_old_rows()?;
             self.apply_tt_evicts()?;
             self.stamp_pending_tt_writes(tt)?;
-            self.maintain_tt_indexes(&touched, &mut prewarm)?;
+            self.maintain_tt_indexes(&touched, &mut prewarm, tt)?;
             self.fire_tt_triggers(&touched, tt)?;
             // If triggers dirtied any additional plain derived relations, enroll
             // them in the in-flight projection commit set before storage commit.

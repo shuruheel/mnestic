@@ -590,23 +590,28 @@ impl<'a> SessionTx<'a> {
                     let old_vec = old.to_vec();
                     vec_cache.evict_row(idx_manifest, relation_store, &old_vec);
                 }
-                self.hnsw_put_with_cache(
+                self.hnsw_put_deferred_or_sync(
                     idx_manifest,
                     relation_store,
                     idx_handle,
                     filter,
                     stack,
+                    old,
                     new_kv,
-                    vec_cache,
+                    0,
+                    Some(vec_cache),
                 )?;
             } else {
-                self.hnsw_put(
+                self.hnsw_put_deferred_or_sync(
                     idx_manifest,
                     relation_store,
                     idx_handle,
                     filter,
                     stack,
+                    old,
                     new_kv,
+                    0,
+                    None,
                 )?;
             }
         }
@@ -643,13 +648,16 @@ impl<'a> SessionTx<'a> {
                     continue;
                 }
             }
-            self.hnsw_put(
+            self.hnsw_put_deferred_or_sync(
                 idx_manifest,
                 relation_store,
                 idx_handle,
                 filter,
                 stack,
+                old,
                 new_kv,
+                0,
+                None,
             )?;
         }
         Ok(())
@@ -664,13 +672,16 @@ impl<'a> SessionTx<'a> {
     ) -> Result<()> {
         for (name, (idx_handle, idx_manifest)) in relation_store.hnsw_indices.iter() {
             let filter = hnsw_filters.get(name);
-            self.hnsw_put(
+            self.hnsw_put_deferred_or_sync(
                 idx_manifest,
                 relation_store,
                 idx_handle,
                 filter,
                 stack,
+                None,
                 new_kv,
+                0,
+                None,
             )?;
         }
         Ok(())
@@ -2197,6 +2208,11 @@ impl<'a> SessionTx<'a> {
         let has_fts_indices = !relation_store.fts_indices.is_empty();
         let has_lsh_indices = !relation_store.lsh_indices.is_empty();
         let fts_processors = self.make_fts_lsh_processors(relation_store)?;
+        let hnsw_filters = if has_hnsw_indices {
+            Self::make_hnsw_filters(relation_store)?
+        } else {
+            BTreeMap::new()
+        };
         let mut new_tuples: Vec<DataValue> = vec![];
         let mut old_tuples: Vec<DataValue> = vec![];
         let mut stack = vec![];
@@ -2241,8 +2257,17 @@ impl<'a> SessionTx<'a> {
                         }
                     }
                     if has_hnsw_indices {
-                        for (idx_handle, manifest) in relation_store.hnsw_indices.values() {
-                            self.hnsw_remove(manifest, relation_store, idx_handle, &tup)?;
+                        for (name, (idx_handle, manifest)) in relation_store.hnsw_indices.iter() {
+                            let filter = hnsw_filters.get(name);
+                            self.hnsw_remove_deferred_or_sync(
+                                manifest,
+                                relation_store,
+                                idx_handle,
+                                filter,
+                                &mut stack,
+                                &tup,
+                                0,
+                            )?;
                         }
                     }
                     if need_to_collect {
