@@ -576,7 +576,7 @@ impl<'s, S: Storage<'s>> Db<S> {
                     }
                     let graph = builder.build(manifest, build_threads());
                     poison.check()?;
-                    let arena = SessionTx::hnsw_serialise_graph_sorted(&build, index, graph)?;
+                    let arena = SessionTx::hnsw_serialise_graph_sorted(manifest, &build, index, graph)?;
                     poison.check()?;
                     self.db.ingest_sorted(Box::new(arena.iter_owned()))?;
                 }
