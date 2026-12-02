@@ -3299,18 +3299,33 @@ impl<'s, S: Storage<'s>> Db<S> {
                                         rel_stack.push(right);
                                         let mut seek_pairs = joiner.as_map();
                                         let mut checked_pairs = Vec::new();
-                                        if t == "stored_point_join" {
-                                            if let RelAlgebra::Stored(stored) = right {
-                                                let (_, positions) = joiner.join_indices(
-                                                    &left.bindings_after_eliminate(),
-                                                    &right.bindings_after_eliminate(),
-                                                )?;
-                                                for ((l, r), pos) in joiner.left_keys.iter()
-                                                    .zip(&joiner.right_keys).zip(positions) {
-                                                    if pos >= stored.storage.metadata.keys.len() {
-                                                        seek_pairs.remove(l.name.as_str());
-                                                        checked_pairs.push(format!("{} == {}", l, r));
-                                                    }
+                                        // A point join seeks on the key and checks the
+                                        // other pairs on the found row. For a temporal
+                                        // relation the key is the plain key: the seek
+                                        // never includes a temporal column.
+                                        let seek_key_len = match (t, right) {
+                                            ("stored_point_join", RelAlgebra::Stored(stored)) => {
+                                                Some(stored.storage.metadata.keys.len())
+                                            }
+                                            (
+                                                "stored_vld_point_join" | "stored_history_point_join",
+                                                RelAlgebra::StoredWithValidity(stored),
+                                            ) => Some(stored.storage.metadata.keys.len().saturating_sub(1)),
+                                            ("stored_bt_point_join", RelAlgebra::StoredBitemporal(stored)) => {
+                                                Some(stored.storage.metadata.keys.len().saturating_sub(2))
+                                            }
+                                            _ => None,
+                                        };
+                                        if let Some(seek_key_len) = seek_key_len {
+                                            let (_, positions) = joiner.join_indices(
+                                                &left.bindings_after_eliminate(),
+                                                &right.bindings_after_eliminate(),
+                                            )?;
+                                            for ((l, r), pos) in joiner.left_keys.iter()
+                                                .zip(&joiner.right_keys).zip(positions) {
+                                                if pos >= seek_key_len {
+                                                    seek_pairs.remove(l.name.as_str());
+                                                    checked_pairs.push(format!("{} == {}", l, r));
                                                 }
                                             }
                                         }

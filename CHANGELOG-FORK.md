@@ -40,6 +40,26 @@ provenance and licensing.
 
 ### Changed
 
+- **A join on a temporal relation's whole key plus a value column seeks the
+  key.** A transaction-time relation keeps its `tt` column as the last key
+  column, so `*node_space{node_uid, space_uid}` with both bound joins on
+  positions `{0, 2}`. That is not a leading key run, and the join used to
+  materialize the whole relation; so did a literal on a value column next to a
+  bound key. Such a join now seeks on the plain key, resolves the version as
+  before, and checks the remaining join pairs on the resolved row, for
+  validity, transaction-time and bitemporal relations (current state, `@`,
+  and `:as_of`). Rows are unchanged. Measured from MindGraph on a 160k-row
+  transaction-time relation: a Space-scoped search 255 ms to 18 ms, a keyed
+  guard query 182 ms to 0.1 ms. `::explain` labels the join
+  `stored_vld_point_join`, `stored_history_point_join` or
+  `stored_bt_point_join` and lists the checked pairs, and the missing-index
+  warning no longer fires for it. A partial key with a value column, a join
+  pair on a temporal column, an untyped key and a fallible right-side filter
+  keep the materialized join. This is batch 3 of
+  `docs/specs/planner-keyed-access.md`. `cozo-core/src/query/keyed_access.rs`,
+  `query/ra.rs`, `runtime/db.rs`; guarded by `cozo-core/tests/keyed_access.rs`,
+  which compares the rule switched on and off on every backend.
+
 - **Full-text search of plain terms ranks only the top k.** A query of one
   term, or of terms joined by `OR` (MindGraph's retrieval form), with no
   spans and no `filter:`, used to decode every posting into a tuple, sum

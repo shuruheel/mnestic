@@ -100,6 +100,54 @@ pub(crate) fn stored_access(
     )
 }
 
+/// The positive-join gate for a validity, transaction-time or bitemporal
+/// relation (keyed-access batch 3: the D2 full-key rule on temporal
+/// relations). `plain_len` is the key length without the trailing temporal
+/// column(s).
+///
+/// - `Prefix`: the join positions are exactly `0..n` and stay inside the plain
+///   key. This is the gate temporal joins have always had.
+/// - `Point`: the positions cover the whole plain key and at least one value
+///   column. The join seeks on the plain key only and checks every other pair
+///   on the resolved row. A temporal relation holds at most one resolved row
+///   per plain key, so the seek is never worse than the materialization it
+///   replaces.
+/// - `Materialized`: everything else, including any join pair on a temporal
+///   column. No seek prefix ever reaches into the temporal columns: the
+///   skip-scan resolves versions from them (invariant 4).
+///
+/// `Point` has the gate of `stored_access`: exact key types, and total
+/// right-side filters, because a seek evaluates the filters on fewer rows
+/// than a materialization does.
+pub(crate) fn temporal_access(
+    store: &RelationHandle,
+    positions: &[usize],
+    filters: &[Expr],
+    plain_len: usize,
+    enabled: bool,
+) -> StoredAccess {
+    let key_len = store.metadata.keys.len();
+    let mut sorted = positions.to_vec();
+    sorted.sort_unstable();
+    let contiguous = sorted.iter().copied().eq(0..sorted.len());
+    if contiguous && positions.iter().all(|i| *i < plain_len) {
+        return StoredAccess::Prefix;
+    }
+    if enabled
+        && plain_len > 0
+        && leading_len(positions, plain_len) == plain_len
+        && !positions.iter().any(|i| (plain_len..key_len).contains(i))
+        && store.metadata.keys[..plain_len]
+            .iter()
+            .all(|c| exact_key_type(&c.typing.coltype))
+        && filters.iter().all(total_predicate)
+    {
+        StoredAccess::Point
+    } else {
+        StoredAccess::Materialized
+    }
+}
+
 fn total_predicate(expr: &Expr) -> bool {
     matches!(
         expr,
