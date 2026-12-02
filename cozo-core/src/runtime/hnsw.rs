@@ -30,6 +30,72 @@ use smartstring::{LazyCompact, SmartString};
 use std::cmp::{max, Reverse};
 use std::collections::BTreeMap;
 
+pub(crate) const HNSW_LAYOUT_V1: u8 = 1;
+pub(crate) const HNSW_LAYOUT_V2: u8 = 2;
+
+fn default_hnsw_layout_v1() -> u8 {
+    HNSW_LAYOUT_V1
+}
+
+#[cfg(test)]
+std::thread_local! {
+    static TEST_NEW_HNSW_LAYOUT_OVERRIDE: std::cell::Cell<Option<u8>> =
+        const { std::cell::Cell::new(None) };
+}
+
+/// Test-only thread-local guard that overrides the layout version chosen by
+/// `prepare_hnsw_index` without racing on process-wide environment variables.
+#[cfg(test)]
+pub(crate) struct TestHnswLayoutGuard {
+    prev: Option<u8>,
+}
+
+#[cfg(test)]
+impl TestHnswLayoutGuard {
+    pub(crate) fn set(version: u8) -> Self {
+        let prev = TEST_NEW_HNSW_LAYOUT_OVERRIDE.with(|c| c.replace(Some(version)));
+        Self { prev }
+    }
+}
+
+#[cfg(test)]
+impl Drop for TestHnswLayoutGuard {
+    fn drop(&mut self) {
+        TEST_NEW_HNSW_LAYOUT_OVERRIDE.with(|c| c.set(self.prev));
+    }
+}
+
+/// Default on-disk layout version for newly created HNSW indexes.
+///
+/// Controlled by `MNESTIC_HNSW_LAYOUT_V2` (`1`/`true`/`v2` => v2; `0`/`false`/`v1` => v1)
+/// or `MNESTIC_HNSW_LAYOUT_VERSION` (`2`/`v2` => v2; `1`/`v1` => v1).
+/// Defaults to v1 during rollout until the W3 benchmark gate passes.
+pub(crate) fn default_new_hnsw_layout_version() -> u8 {
+    #[cfg(test)]
+    if let Some(v) = TEST_NEW_HNSW_LAYOUT_OVERRIDE.with(|c| c.get()) {
+        return v;
+    }
+    if let Ok(val) = std::env::var("MNESTIC_HNSW_LAYOUT_V2") {
+        let v = val.trim().to_ascii_lowercase();
+        if matches!(v.as_str(), "1" | "true" | "yes" | "on" | "v2") {
+            return HNSW_LAYOUT_V2;
+        }
+        if matches!(v.as_str(), "0" | "false" | "no" | "off" | "v1") {
+            return HNSW_LAYOUT_V1;
+        }
+    }
+    if let Ok(val) = std::env::var("MNESTIC_HNSW_LAYOUT_VERSION") {
+        let v = val.trim().to_ascii_lowercase();
+        if matches!(v.as_str(), "2" | "v2") {
+            return HNSW_LAYOUT_V2;
+        }
+        if matches!(v.as_str(), "1" | "v1") {
+            return HNSW_LAYOUT_V1;
+        }
+    }
+    HNSW_LAYOUT_V1
+}
+
 #[derive(Debug, Clone, PartialEq, serde_derive::Serialize, serde_derive::Deserialize)]
 pub(crate) struct HnswIndexManifest {
     pub(crate) base_relation: SmartString<LazyCompact>,
@@ -46,9 +112,42 @@ pub(crate) struct HnswIndexManifest {
     pub(crate) index_filter: Option<String>,
     pub(crate) extend_candidates: bool,
     pub(crate) keep_pruned_connections: bool,
+    /// On-disk graph layout version (1 = per-edge rows, 2 = packed vertex + exact REV rows).
+    ///
+    /// MUST stay the LAST field: legacy pre-`with_struct_map` catalogs serialize
+    /// structs as positional MessagePack arrays, where `#[serde(default)]` only
+    /// rescues a missing trailing element (see `RelationHandle::tt_gc_floor`).
+    #[serde(default = "default_hnsw_layout_v1")]
+    pub(crate) layout_version: u8,
 }
 
 impl HnswIndexManifest {
+    #[inline]
+    pub(crate) fn normalized_layout_version(&self) -> u8 {
+        if self.layout_version == 0 {
+            HNSW_LAYOUT_V1
+        } else {
+            self.layout_version
+        }
+    }
+
+    #[inline]
+    pub(crate) fn validate_layout_version(&self) -> Result<()> {
+        if self.layout_version > HNSW_LAYOUT_V2 {
+            bail!(
+                "unsupported HNSW layout version {}; upgrade mnestic",
+                self.layout_version
+            );
+        }
+        Ok(())
+    }
+
+    #[inline]
+    pub(crate) fn is_layout_v2(&self) -> Result<bool> {
+        self.validate_layout_version()?;
+        Ok(self.layout_version == HNSW_LAYOUT_V2)
+    }
+
     pub(crate) fn get_random_level(&self) -> i64 {
         let mut rng = rand::thread_rng();
         let uniform_num: f64 = rng.gen_range(0.0..1.0);
@@ -70,7 +169,10 @@ impl HnswIndexManifest {
 }
 
 pub(crate) mod kernels;
+pub(crate) mod layout_v2;
 mod repair;
+mod v2_ops;
+pub(crate) mod verify;
 pub(crate) use repair::PrecomputedLayerRemoval;
 
 pub(crate) type CompoundKey = (Tuple, usize, i32);
@@ -202,6 +304,7 @@ mod distance_order_tests {
 
 pub(crate) struct VectorCache<'r, 's> {
     pub(crate) cache: FxHashMap<CompoundKey, Vector>,
+    pub(crate) raw_cache: FxHashMap<Vec<u8>, Vector>,
     pub(crate) distance: HnswDistance,
     pub(crate) base_tx: Option<&'r SessionTx<'s>>,
     pub(crate) shadow: Option<(crate::runtime::txtime_index::SharedBuildRegistry, u64)>,
@@ -212,6 +315,7 @@ impl VectorCache<'static, 'static> {
     pub(crate) fn new(distance: HnswDistance) -> Self {
         Self {
             cache: FxHashMap::default(),
+            raw_cache: FxHashMap::default(),
             distance,
             base_tx: None,
             shadow: None,
@@ -225,6 +329,7 @@ impl VectorCache<'static, 'static> {
     ) -> Self {
         Self {
             cache: FxHashMap::default(),
+            raw_cache: FxHashMap::default(),
             distance,
             base_tx: None,
             shadow: Some((shared, token)),
@@ -237,6 +342,7 @@ impl<'r, 's> VectorCache<'r, 's> {
     pub(crate) fn with_base_tx(distance: HnswDistance, base_tx: &'r SessionTx<'s>) -> Self {
         Self {
             cache: FxHashMap::default(),
+            raw_cache: FxHashMap::default(),
             distance,
             base_tx: Some(base_tx),
             shadow: None,
@@ -245,6 +351,7 @@ impl<'r, 's> VectorCache<'r, 's> {
     }
     pub(crate) fn clear(&mut self) {
         self.cache.clear();
+        self.raw_cache.clear();
         self.has_list_vectors = false;
     }
     pub(crate) fn seed_row(
@@ -254,15 +361,28 @@ impl<'r, 's> VectorCache<'r, 's> {
         row: &Tuple,
     ) {
         let key = row[..orig.index_key_len()].to_vec();
+        let is_v2 = manifest.layout_version == HNSW_LAYOUT_V2;
         for &field in &manifest.vec_fields {
             match &row[field] {
                 DataValue::Vec(v) => {
-                    self.insert((key.clone(), field, -1), v.clone());
+                    let ck = (key.clone(), field, -1);
+                    if is_v2 {
+                        if let Ok((raw, _)) = layout_v2::encode_compound_key(&ck) {
+                            self.raw_cache.insert(raw, v.clone());
+                        }
+                    }
+                    self.insert(ck, v.clone());
                 }
                 DataValue::List(values) => {
                     for (sub, value) in values.iter().enumerate() {
                         if let DataValue::Vec(v) = value {
-                            self.insert((key.clone(), field, sub as i32), v.clone());
+                            let ck = (key.clone(), field, sub as i32);
+                            if is_v2 {
+                                if let Ok((raw, _)) = layout_v2::encode_compound_key(&ck) {
+                                    self.raw_cache.insert(raw, v.clone());
+                                }
+                            }
+                            self.insert(ck, v.clone());
                         }
                     }
                 }
@@ -277,14 +397,27 @@ impl<'r, 's> VectorCache<'r, 's> {
         row: &Tuple,
     ) {
         let key = row[..orig.index_key_len()].to_vec();
+        let evict_raw = !self.raw_cache.is_empty();
         for &field in &manifest.vec_fields {
             match &row[field] {
                 DataValue::Vec(_) => {
-                    self.cache.remove(&(key.clone(), field, -1));
+                    let ck = (key.clone(), field, -1);
+                    if evict_raw {
+                        if let Ok((raw, _)) = layout_v2::encode_compound_key(&ck) {
+                            self.raw_cache.remove(&raw);
+                        }
+                    }
+                    self.cache.remove(&ck);
                 }
                 DataValue::List(values) => {
                     for sub in 0..values.len() {
-                        self.cache.remove(&(key.clone(), field, sub as i32));
+                        let ck = (key.clone(), field, sub as i32);
+                        if evict_raw {
+                            if let Ok((raw, _)) = layout_v2::encode_compound_key(&ck) {
+                                self.raw_cache.remove(&raw);
+                            }
+                        }
+                        self.cache.remove(&ck);
                     }
                 }
                 _ => {}
@@ -296,17 +429,39 @@ impl<'r, 's> VectorCache<'r, 's> {
         manifest: &HnswIndexManifest,
         keys: &FxHashSet<Tuple>,
     ) {
-        if keys.is_empty() || self.cache.is_empty() {
+        if keys.is_empty() || (self.cache.is_empty() && self.raw_cache.is_empty()) {
             return;
         }
         if !self.has_list_vectors {
+            let evict_raw = !self.raw_cache.is_empty();
             for logical_key in keys {
                 for &field in &manifest.vec_fields {
-                    self.cache.remove(&(logical_key.clone(), field, -1));
+                    let ck = (logical_key.clone(), field, -1);
+                    if evict_raw {
+                        if let Ok((raw, _)) = layout_v2::encode_compound_key(&ck) {
+                            self.raw_cache.remove(&raw);
+                        }
+                    }
+                    self.cache.remove(&ck);
                 }
             }
         } else {
             self.cache.retain(|(k, _, _), _| !keys.contains(k));
+            if !self.raw_cache.is_empty() {
+                use crate::data::memcmp::MemCmpEncoder;
+                let prefixes: Vec<Vec<u8>> = keys
+                    .iter()
+                    .map(|k| {
+                        let mut buf = Vec::with_capacity(k.len() * 12);
+                        for v in k {
+                            buf.encode_datavalue(v);
+                        }
+                        buf
+                    })
+                    .collect();
+                self.raw_cache
+                    .retain(|raw_k, _| !prefixes.iter().any(|p| raw_k.starts_with(p)));
+            }
         }
     }
     fn insert(&mut self, k: CompoundKey, v: Vector) -> Option<Vector> {
@@ -572,6 +727,120 @@ impl<'r, 's> VectorCache<'r, 's> {
         }
         Ok(())
     }
+
+    #[inline]
+    pub(super) fn get_raw_key(&self, raw_key: &[u8]) -> &Vector {
+        self.raw_cache.get(raw_key).unwrap()
+    }
+
+    #[inline]
+    pub(super) fn v_dist_raw_with_norm(&self, v: &Vector, v_norm_sq: f64, raw_key: &[u8]) -> f64 {
+        let v2 = self.raw_cache.get(raw_key).unwrap();
+        self.dist_with_norm(v, v_norm_sq, v2)
+    }
+
+    pub(super) fn insert_raw_from_tuple(
+        &mut self,
+        raw_key: Vec<u8>,
+        tuple_key_len: u16,
+        tuple: &[DataValue],
+    ) -> Result<()> {
+        let (field_idx, sub_idx) =
+            layout_v2::decode_field_and_sub(&raw_key[tuple_key_len as usize..])?;
+        if sub_idx >= 0 {
+            self.has_list_vectors = true;
+        }
+        let mut field = tuple
+            .get(field_idx)
+            .ok_or_else(|| miette!("corrupt HNSW vector field"))?;
+        if sub_idx >= 0 {
+            match field {
+                DataValue::List(l) => {
+                    field = l
+                        .get(sub_idx as usize)
+                        .ok_or_else(|| miette!("corrupt HNSW vector subindex"))?;
+                }
+                _ => bail!("Cannot interpret {} as list", field),
+            }
+        }
+        match field {
+            DataValue::Vec(v) => {
+                self.raw_cache.insert(raw_key, v.clone());
+            }
+            _ => bail!("Cannot interpret {} as vector", field),
+        }
+        Ok(())
+    }
+
+    /// Batch-fetch vectors for raw v2 compound keys `(key_bytes, tuple_key_len)`
+    /// without decoding `DataValue` keys on the search hot path.
+    pub(super) fn ensure_raw_keys(
+        &mut self,
+        keys: &[(Vec<u8>, u16)],
+        handle: &RelationHandle,
+        tx: &SessionTx<'_>,
+    ) -> Result<()> {
+        let missing: Vec<&(Vec<u8>, u16)> = keys
+            .iter()
+            .filter(|(k, _)| !self.raw_cache.contains_key(k.as_slice()))
+            .collect();
+        if missing.is_empty() {
+            return Ok(());
+        }
+        if let Some((ref shared, token)) = self.shadow {
+            let encoded_keys: Vec<Vec<u8>> = missing
+                .iter()
+                .map(|(k, tlen)| layout_v2::encode_base_key_from_slice(handle.id, &k[..*tlen as usize]))
+                .collect();
+            let overrides = crate::runtime::txtime_index::lookup_shadow_pending_batch(
+                shared,
+                token,
+                &encoded_keys,
+            )?;
+            let mut from_db: Vec<&(Vec<u8>, u16)> = Vec::new();
+            for (entry, ov) in missing.into_iter().zip(overrides) {
+                match ov {
+                    Some(Some(tuple)) => {
+                        self.insert_raw_from_tuple(entry.0.clone(), entry.1, &tuple)?
+                    }
+                    Some(None) => bail!("Cannot find compound key for HNSW v2"),
+                    None => from_db.push(entry),
+                }
+            }
+            if from_db.is_empty() {
+                return Ok(());
+            }
+            let raw_tuple_slices: Vec<&[u8]> = from_db
+                .iter()
+                .map(|(k, tlen)| &k[..*tlen as usize])
+                .collect();
+            let tuples = handle.get_current_batch_raw(tx, &raw_tuple_slices)?;
+            for (entry, tuple) in from_db.into_iter().zip(tuples) {
+                match tuple {
+                    Some(tuple) => self.insert_raw_from_tuple(entry.0.clone(), entry.1, &tuple)?,
+                    None => bail!("Cannot find compound key for HNSW v2"),
+                }
+            }
+            return Ok(());
+        }
+        let _fetch = timer(Counter::HnswVecFetch, Counter::HnswVecFetchNs);
+        count(Counter::HnswVecFetchKeys, missing.len() as u64);
+        let raw_tuple_slices: Vec<&[u8]> = missing
+            .iter()
+            .map(|(k, tlen)| &k[..*tlen as usize])
+            .collect();
+        let tuples = match self.base_tx {
+            Some(base_tx) => handle.get_current_batch_raw(base_tx, &raw_tuple_slices)?,
+            None => handle.get_current_batch_raw(tx, &raw_tuple_slices)?,
+        };
+        for (entry, tuple) in missing.into_iter().zip(tuples) {
+            match tuple {
+                Some(tuple) => self.insert_raw_from_tuple(entry.0.clone(), entry.1, &tuple)?,
+                None => bail!("Cannot find compound key for HNSW v2"),
+            }
+        }
+        Ok(())
+    }
 }
 
 #[cfg(feature = "test-hooks")]
@@ -624,6 +893,32 @@ impl<'a> SessionTx<'a> {
             self.temp_store_tx.exists(key, false)
         } else {
             self.store_tx.exists(key, false)
+        }
+    }
+    #[inline]
+    fn idx_multi_get(
+        &self,
+        idx_table: &RelationHandle,
+        keys: &[Vec<u8>],
+    ) -> Result<Vec<Option<Vec<u8>>>> {
+        if idx_table.is_temp {
+            self.temp_store_tx.multi_get(keys, false)
+        } else {
+            self.store_tx.multi_get(keys, false)
+        }
+    }
+    #[inline]
+    fn idx_range_visit(
+        &self,
+        idx_table: &RelationHandle,
+        lower: &[u8],
+        upper: &[u8],
+        visit: &mut dyn FnMut(&[u8], &[u8]) -> Result<bool>,
+    ) -> Result<()> {
+        if idx_table.is_temp {
+            self.temp_store_tx.range_visit(lower, upper, visit)
+        } else {
+            self.store_tx.range_visit(lower, upper, visit)
         }
     }
 }
@@ -725,6 +1020,11 @@ impl SessionTx<'_> {
         idx_table: &RelationHandle,
         vec_cache: &mut VectorCache<'_, '_>,
     ) -> Result<HnswPrewarmResult> {
+        if manifest.is_layout_v2()? {
+            return self.hnsw_presearch_and_warm_v2(
+                old_row, new_row, manifest, orig_table, idx_table, vec_cache,
+            );
+        }
         let mut res = HnswPrewarmResult::default();
         // 1. Warm incident neighbour vectors and pre-compute removal repair
         //    plans across all layers where `old_row` is indexed.
@@ -974,6 +1274,7 @@ impl SessionTx<'_> {
                                     &shrink_cands,
                                     &heuristic_pq,
                                     Some(&inserted_key),
+                                    false,
                                 )
                                 .ok()
                                 .flatten()
@@ -1037,6 +1338,11 @@ impl SessionTx<'_> {
         no_concurrent_mutations: bool,
         touched_by_remove: Option<&FxHashSet<CompoundKey>>,
     ) -> Result<()> {
+        if manifest.is_layout_v2()? {
+            return self.hnsw_put_vector_v2(
+                tuple, q, idx, subidx, manifest, orig_table, idx_table, vec_cache, presearch,
+            );
+        }
         let tuple_key = &tuple[..orig_table.index_key_len()];
         let inserted_key = (tuple_key.to_vec(), idx, subidx);
         vec_cache.insert(inserted_key.clone(), q.clone());
@@ -1334,6 +1640,7 @@ impl SessionTx<'_> {
                         current_level,
                         m_max,
                         idx_table,
+                        false,
                     )?;
                 }
             }
@@ -1526,6 +1833,7 @@ impl SessionTx<'_> {
                     &heuristic,
                     m,
                     Some(inserted),
+                    false,
                 )
             };
             match preserved {
@@ -1556,6 +1864,7 @@ impl SessionTx<'_> {
                                 idx_table,
                                 &candidates,
                                 heuristic,
+                                false,
                             )?
                         }
                     }
@@ -1767,6 +2076,101 @@ impl SessionTx<'_> {
                     }
                 }
                 visited.insert(neighbour_key);
+            }
+        }
+
+        Ok(())
+    }
+
+    /// Discover the topmost entry point in a layout v2 HNSW index using a single
+    /// raw range scan over `[RelId, i64::MIN]..[RelId, 1)`.
+    pub(super) fn hnsw_find_entry_point_v2(
+        &self,
+        orig_table: &RelationHandle,
+        idx_table: &RelationHandle,
+    ) -> Result<Option<(i64, Vec<u8>, u16, CompoundKey)>> {
+        let (lower, upper) = layout_v2::encode_out_range_bounds(idx_table.id);
+        let key_len = orig_table.index_key_len();
+        let mut found: Option<(i64, Vec<u8>, u16, CompoundKey)> = None;
+        self.idx_range_visit(idx_table, &lower, &upper, &mut |k, v| {
+            let (layer, raw_ck) = layout_v2::split_out_key(k)?;
+            let _ = layout_v2::V2VertexRecord::decode(v)?;
+            let ck = layout_v2::decode_compound_key(raw_ck, key_len)?;
+            let (reencoded, tuple_key_len) = layout_v2::encode_compound_key(&ck)?;
+            found = Some((layer, reencoded, tuple_key_len, ck));
+            Ok(false)
+        })?;
+        Ok(found)
+    }
+
+    /// Layout v2 beam search on `cur_level`: operates directly on raw encoded
+    /// `CompoundKey` bytes (`visited: FxHashSet<Vec<u8>>`), reads each expanded
+    /// vertex's packed `OUT` record in 1 point `idx_get`, and batch-fetches
+    /// unvisited neighbour vectors via `VectorCache::ensure_raw_keys` without
+    /// decoding `DataValue` keys on the hot path.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn hnsw_search_level_v2(
+        &self,
+        q: &Vector,
+        ef: usize,
+        cur_level: i64,
+        orig_table: &RelationHandle,
+        idx_table: &RelationHandle,
+        found_nn: &mut PriorityQueue<Vec<u8>, OrderedFloat<f64>>,
+        vec_cache: &mut VectorCache<'_, '_>,
+    ) -> Result<()> {
+        let _search = timer(Counter::HnswSearch, Counter::HnswSearchNs);
+        let q_norm_sq = vec_cache.vec_norm_sq(q);
+        let mut visited: FxHashSet<Vec<u8>> = FxHashSet::default();
+        let mut candidates: PriorityQueue<Vec<u8>, Reverse<OrderedFloat<f64>>> =
+            PriorityQueue::new();
+
+        for (item, dist) in found_nn.iter() {
+            visited.insert(item.clone());
+            candidates.push(item.clone(), Reverse(*dist));
+        }
+
+        let mut unvisited: Vec<(Vec<u8>, u16)> = Vec::new();
+        while let Some((candidate, Reverse(OrderedFloat(candidate_dist)))) = candidates.pop() {
+            let (_, OrderedFloat(furthest_dist)) = found_nn.peek().unwrap();
+            if distance_is_farther(candidate_dist, *furthest_dist) {
+                break;
+            }
+            count(Counter::HnswAdjScan, 1);
+            let out_key = layout_v2::encode_out_key_raw(idx_table.id, cur_level, &candidate);
+            let Some(val_bytes) = self.idx_get(idx_table, &out_key)? else {
+                bail!(
+                    "corrupt HNSW v2 index: missing OUT record on layer {}",
+                    cur_level
+                );
+            };
+            let record = layout_v2::V2VertexRecord::decode(&val_bytes)?;
+            unvisited.clear();
+            for entry in record.entries {
+                if !visited.contains(entry.key_bytes.as_slice()) {
+                    unvisited.push((entry.key_bytes, entry.tuple_key_len));
+                }
+            }
+            if unvisited.is_empty() {
+                continue;
+            }
+            vec_cache.ensure_raw_keys(&unvisited, orig_table, self)?;
+            for (nb_bytes, _) in unvisited.drain(..) {
+                if visited.contains(nb_bytes.as_slice()) {
+                    continue;
+                }
+                let neighbour_dist = vec_cache.v_dist_raw_with_norm(q, q_norm_sq, &nb_bytes);
+                let (_, OrderedFloat(candidate_furthest_dist)) = found_nn.peek().unwrap();
+                if found_nn.len() < ef
+                    || distance_is_closer(neighbour_dist, *candidate_furthest_dist)
+                {
+                    candidates.push(nb_bytes.clone(), Reverse(OrderedFloat(neighbour_dist)));
+                    found_nn.push(nb_bytes.clone(), OrderedFloat(neighbour_dist));
+                    if found_nn.len() > ef {
+                        found_nn.pop();
+                    }
+                }
+                visited.insert(nb_bytes);
             }
         }
 
@@ -2104,6 +2508,64 @@ impl SessionTx<'_> {
         let graph = builder.build(manifest, build_threads());
         let insert_elapsed = build_start.elapsed();
 
+        if manifest.is_layout_v2()? {
+            let encoded: Vec<(Vec<u8>, u16)> = graph
+                .metas
+                .iter()
+                .map(|m| layout_v2::encode_compound_key(&(m.key.clone(), m.field_idx, m.sub_idx)))
+                .collect::<Result<Vec<_>>>()?;
+
+            for (i, meta) in graph.metas.iter().enumerate() {
+                let vec_hash: [u8; 32] = meta.hash.as_slice().try_into().map_err(|_| {
+                    miette!("corrupt HNSW vector hash length {}", meta.hash.len())
+                })?;
+                let (ref src_bytes, _) = encoded[i];
+                for (d, list) in graph.towers[i].iter().enumerate() {
+                    let level = -(d as i64);
+                    let mut entries = Vec::with_capacity(list.len());
+                    for &(nb, dist) in list {
+                        let (ref nb_bytes, nb_tlen) = encoded[nb as usize];
+                        entries.push(layout_v2::V2NeighbourEntry {
+                            dist,
+                            tuple_key_len: nb_tlen,
+                            key_bytes: nb_bytes.clone(),
+                        });
+                        let rev_key =
+                            layout_v2::encode_rev_key_raw(idx_table.id, level, nb_bytes, src_bytes);
+                        self.idx_put(idx_table, &rev_key, &[])?;
+                    }
+                    let mut rec = layout_v2::V2VertexRecord {
+                        flags: 0,
+                        diverse_prefix: 0,
+                        vec_hash,
+                        entries,
+                    };
+                    rec.sort_entries();
+                    let out_key = layout_v2::encode_out_key_raw(idx_table.id, level, src_bytes);
+                    let out_val = rec.encode()?;
+                    self.idx_put(idx_table, &out_key, &out_val)?;
+                }
+            }
+            if let Some((ep, ep_top)) = graph.entry {
+                let canary = layout_v2::V2CanaryRecord {
+                    top_level: ep_top,
+                    ep_key_bytes: encoded[ep as usize].0.clone(),
+                };
+                let canary_key = layout_v2::encode_canary_key(idx_table.id);
+                let canary_val = canary.encode()?;
+                self.idx_put(idx_table, &canary_key, &canary_val)?;
+            }
+            if std::env::var_os("MNESTIC_BUILD_PROFILE").is_some() {
+                eprintln!(
+                    "hnsw v2 bulk build: {} nodes, graph {:?}, serialise {:?}",
+                    graph.metas.len(),
+                    insert_elapsed,
+                    build_start.elapsed() - insert_elapsed
+                );
+            }
+            return Ok(());
+        }
+
         // Serialise: per node × level, one self row + one row per out-edge.
         let mut key_buf: Vec<DataValue> = Vec::with_capacity(2 * key_len + 5);
         for (i, meta) in graph.metas.iter().enumerate() {
@@ -2194,10 +2656,72 @@ impl SessionTx<'_> {
     /// buffers total, avoiding millions of tiny `BTreeMap` node allocations and
     /// allocator consolidation pauses during SST ingest).
     pub(crate) fn hnsw_serialise_graph_sorted(
+        manifest: &HnswIndexManifest,
         orig_table: &RelationHandle,
         idx_table: &RelationHandle,
         graph: crate::runtime::hnsw_build::FlatHnswGraph,
     ) -> Result<SortedKvArena> {
+        if manifest.is_layout_v2()? {
+            let encoded: Vec<(Vec<u8>, u16)> = graph
+                .metas
+                .iter()
+                .map(|m| layout_v2::encode_compound_key(&(m.key.clone(), m.field_idx, m.sub_idx)))
+                .collect::<Result<Vec<_>>>()?;
+            let est_rows: usize = graph
+                .towers
+                .iter()
+                .map(|t| t.iter().map(|live| 1 + live.len()).sum::<usize>())
+                .sum::<usize>()
+                + 1;
+            let mut arena = SortedKvArena {
+                keys: Vec::with_capacity(est_rows * 40),
+                vals: Vec::with_capacity(est_rows * 64),
+                entries: Vec::with_capacity(est_rows),
+            };
+            for (i, meta) in graph.metas.iter().enumerate() {
+                let vec_hash: [u8; 32] = meta.hash.as_slice().try_into().map_err(|_| {
+                    miette!("corrupt HNSW vector hash length {}", meta.hash.len())
+                })?;
+                let (ref src_bytes, _) = encoded[i];
+                for (d, list) in graph.towers[i].iter().enumerate() {
+                    let level = -(d as i64);
+                    let mut entries = Vec::with_capacity(list.len());
+                    for &(nb, dist) in list {
+                        let (ref nb_bytes, nb_tlen) = encoded[nb as usize];
+                        entries.push(layout_v2::V2NeighbourEntry {
+                            dist,
+                            tuple_key_len: nb_tlen,
+                            key_bytes: nb_bytes.clone(),
+                        });
+                        let rev_key =
+                            layout_v2::encode_rev_key_raw(idx_table.id, level, nb_bytes, src_bytes);
+                        arena.push(&rev_key, &[]);
+                    }
+                    let mut rec = layout_v2::V2VertexRecord {
+                        flags: 0,
+                        diverse_prefix: 0,
+                        vec_hash,
+                        entries,
+                    };
+                    rec.sort_entries();
+                    let out_key = layout_v2::encode_out_key_raw(idx_table.id, level, src_bytes);
+                    let out_val = rec.encode()?;
+                    arena.push(&out_key, &out_val);
+                }
+            }
+            if let Some((ep, ep_top)) = graph.entry {
+                let canary = layout_v2::V2CanaryRecord {
+                    top_level: ep_top,
+                    ep_key_bytes: encoded[ep as usize].0.clone(),
+                };
+                let canary_key = layout_v2::encode_canary_key(idx_table.id);
+                let canary_val = canary.encode()?;
+                arena.push(&canary_key, &canary_val);
+            }
+            arena.sort();
+            return Ok(arena);
+        }
+
         let key_len = orig_table.index_key_len();
         let est_rows: usize = graph
             .towers
@@ -2405,6 +2929,19 @@ impl SessionTx<'_> {
         no_concurrent_mutations: bool,
         mut touched_neighbours: Option<&mut FxHashSet<CompoundKey>>,
     ) -> Result<()> {
+        if manifest.is_layout_v2()? {
+            return self.hnsw_remove_except_v2(
+                manifest,
+                orig_table,
+                idx_table,
+                tuple,
+                keep,
+                vec_cache,
+                pre_removals,
+                no_concurrent_mutations,
+                touched_neighbours,
+            );
+        }
         let mut prefix = vec![DataValue::from(0)];
         prefix.extend_from_slice(&tuple[0..orig_table.index_key_len()]);
         let candidates: FxHashSet<_> = idx_table
@@ -2463,6 +3000,20 @@ impl SessionTx<'_> {
         no_concurrent_mutations: bool,
         mut touched_neighbours: Option<&mut FxHashSet<CompoundKey>>,
     ) -> Result<()> {
+        if manifest.is_layout_v2()? {
+            return self.hnsw_remove_vec_v2(
+                tuple_key,
+                idx,
+                subidx,
+                manifest,
+                orig_table,
+                idx_table,
+                vec_cache,
+                pre_removals,
+                no_concurrent_mutations,
+                touched_neighbours,
+            );
+        }
         let compound_key = (tuple_key.to_vec(), idx, subidx);
         // Go down the layers and remove all the links
         let mut encountered_singletons = false;
@@ -2640,6 +3191,7 @@ impl SessionTx<'_> {
         if q.len() != config.manifest.vec_dim {
             bail!("query vector dimension mismatch");
         }
+        let is_v2 = config.manifest.is_layout_v2()?;
         let q = match (q, config.manifest.dtype) {
             (v @ Vector::F32(_), VecElementType::F32) => v,
             (v @ Vector::F64(_), VecElementType::F64) => v,
@@ -2668,16 +3220,69 @@ impl SessionTx<'_> {
                 .expect("as-of exact scan either succeeds or returns an error"));
         }
 
-        let ep_res = config
-            .idx_handle
-            .scan_bounded_prefix(
+        let mut found_nn: PriorityQueue<CompoundKey, OrderedFloat<f64>> = if is_v2 {
+            let Some((bottom_level, ep_bytes, ep_tlen, _ep_key)) =
+                self.hnsw_find_entry_point_v2(&config.base_handle, &config.idx_handle)?
+            else {
+                return Ok(vec![]);
+            };
+            vec_cache.ensure_raw_keys(
+                &[(ep_bytes.clone(), ep_tlen)],
+                &config.base_handle,
                 self,
-                &[],
-                &[DataValue::from(i64::MIN)],
-                &[DataValue::from(1)],
-            )
-            .next();
-        if let Some(ep) = ep_res {
+            )?;
+            let q_norm_sq = vec_cache.vec_norm_sq(&q);
+            let ep_distance = vec_cache.v_dist_raw_with_norm(&q, q_norm_sq, &ep_bytes);
+            let mut raw_nn = PriorityQueue::new();
+            raw_nn.push(ep_bytes, OrderedFloat(ep_distance));
+            for current_level in bottom_level..0 {
+                self.hnsw_search_level_v2(
+                    &q,
+                    1,
+                    current_level,
+                    &config.base_handle,
+                    &config.idx_handle,
+                    &mut raw_nn,
+                    &mut vec_cache,
+                )?;
+            }
+            self.hnsw_search_level_v2(
+                &q,
+                config.ef,
+                0,
+                &config.base_handle,
+                &config.idx_handle,
+                &mut raw_nn,
+                &mut vec_cache,
+            )?;
+            if raw_nn.is_empty() {
+                return Ok(vec![]);
+            }
+            if config.filter.is_none() {
+                while raw_nn.len() > config.k {
+                    raw_nn.pop();
+                }
+            }
+            let key_len = config.base_handle.index_key_len();
+            let mut decoded_nn = PriorityQueue::with_capacity(raw_nn.len());
+            for (raw_ck, dist) in raw_nn.into_iter() {
+                let ck = layout_v2::decode_compound_key(&raw_ck, key_len)?;
+                decoded_nn.push(ck, dist);
+            }
+            decoded_nn
+        } else {
+            let ep_res = config
+                .idx_handle
+                .scan_bounded_prefix(
+                    self,
+                    &[],
+                    &[DataValue::from(i64::MIN)],
+                    &[DataValue::from(1)],
+                )
+                .next();
+            let Some(ep) = ep_res else {
+                return Ok(vec![]);
+            };
             let ep = ep?;
             let bottom_level = ep[0].get_int().unwrap();
             let ep_idx = match ep[config.base_handle.index_key_len() + 1].get_int() {
@@ -2694,8 +3299,8 @@ impl SessionTx<'_> {
             let ep_key = (ep_t_key, ep_idx, ep_subidx);
             vec_cache.ensure_key(&ep_key, &config.base_handle, self)?;
             let ep_distance = vec_cache.v_dist(&q, &ep_key);
-            let mut found_nn = PriorityQueue::new();
-            found_nn.push(ep_key, OrderedFloat(ep_distance));
+            let mut v1_nn = PriorityQueue::new();
+            v1_nn.push(ep_key, OrderedFloat(ep_distance));
             for current_level in bottom_level..0 {
                 self.hnsw_search_level(
                     &q,
@@ -2703,7 +3308,7 @@ impl SessionTx<'_> {
                     current_level,
                     &config.base_handle,
                     &config.idx_handle,
-                    &mut found_nn,
+                    &mut v1_nn,
                     &mut vec_cache,
                 )?;
             }
@@ -2713,76 +3318,76 @@ impl SessionTx<'_> {
                 0,
                 &config.base_handle,
                 &config.idx_handle,
-                &mut found_nn,
+                &mut v1_nn,
                 &mut vec_cache,
             )?;
-            if found_nn.is_empty() {
-                return Ok(vec![]);
-            }
+            v1_nn
+        };
 
-            if config.filter.is_none() {
-                while found_nn.len() > config.k {
-                    found_nn.pop();
-                }
-            }
-
-            let mut selected: Vec<(CompoundKey, f64)> = Vec::with_capacity(found_nn.len());
-            while let Some((cand_key, OrderedFloat(distance))) = found_nn.pop() {
-                if let Some(r) = config.radius {
-                    if distance > r {
-                        continue;
-                    }
-                }
-                selected.push((cand_key, distance));
-            }
-            // Ascending distance order before batch fetching base rows.
-            selected.reverse();
-
-            let key_slices: Vec<&[DataValue]> =
-                selected.iter().map(|(k, _)| k.0.as_slice()).collect();
-            let base_rows = config.base_handle.get_current_batch(self, &key_slices)?;
-
-            let mut ret = Vec::with_capacity(config.k.min(selected.len()));
-            for ((cand_key, distance), base_row) in selected.into_iter().zip(base_rows) {
-                let base_row = base_row.ok_or_else(|| miette!("corrupted index"))?;
-                let cand_tuple = Self::hnsw_result_tuple(config, base_row, &cand_key, distance)?;
-
-                if let Some((code, span)) = filter_bytecode {
-                    if !eval_bytecode_pred(code, &cand_tuple, stack, *span)? {
-                        continue;
-                    }
-                }
-
-                ret.push(cand_tuple);
-                if ret.len() >= config.k {
-                    break;
-                }
-            }
-
-            // Filtered completeness (0.19.2). The graph search visits about `ef`
-            // vertices nearest the query regardless of the filter. If at least k
-            // of them pass, any eligible row nearer than the k-th would have been
-            // among them too, so the result is as good as unfiltered ANN. Fewer
-            // than k passing means the window held too few eligible rows, so
-            // score every eligible row exactly instead (bounded; see
-            // `hnsw_filtered_exact`).
-            if filter_bytecode.is_some() && ret.len() < config.k {
-                if let Some(exact) = self.hnsw_filtered_exact(
-                    &q,
-                    config,
-                    filter_bytecode,
-                    stack,
-                    &vec_cache,
-                    poison,
-                )? {
-                    return Ok(exact);
-                }
-            }
-
-            Ok(ret)
-        } else {
-            Ok(vec![])
+        if found_nn.is_empty() {
+            return Ok(vec![]);
         }
+
+        if config.filter.is_none() {
+            while found_nn.len() > config.k {
+                found_nn.pop();
+            }
+        }
+
+        let mut selected: Vec<(CompoundKey, f64)> = Vec::with_capacity(found_nn.len());
+        while let Some((cand_key, OrderedFloat(distance))) = found_nn.pop() {
+            if let Some(r) = config.radius {
+                if distance > r {
+                    continue;
+                }
+            }
+            selected.push((cand_key, distance));
+        }
+        // Ascending distance order before batch fetching base rows.
+        selected.reverse();
+
+        let key_slices: Vec<&[DataValue]> =
+            selected.iter().map(|(k, _)| k.0.as_slice()).collect();
+        let base_rows = config.base_handle.get_current_batch(self, &key_slices)?;
+
+        let mut ret = Vec::with_capacity(config.k.min(selected.len()));
+        for ((cand_key, distance), base_row) in selected.into_iter().zip(base_rows) {
+            let base_row = base_row.ok_or_else(|| miette!("corrupted index"))?;
+            let cand_tuple = Self::hnsw_result_tuple(config, base_row, &cand_key, distance)?;
+
+            if let Some((code, span)) = filter_bytecode {
+                if !eval_bytecode_pred(code, &cand_tuple, stack, *span)? {
+                    continue;
+                }
+            }
+
+            ret.push(cand_tuple);
+            if ret.len() >= config.k {
+                break;
+            }
+        }
+
+        // Filtered completeness (0.19.2). The graph search visits about `ef`
+        // vertices nearest the query regardless of the filter. If at least k
+        // of them pass, any eligible row nearer than the k-th would have been
+        // among them too, so the result is as good as unfiltered ANN. Fewer
+        // than k passing means the window held too few eligible rows, so
+        // score every eligible row exactly instead (bounded; see
+        // `hnsw_filtered_exact`).
+        if filter_bytecode.is_some() && ret.len() < config.k {
+            if let Some(exact) = self.hnsw_filtered_exact(
+                &q,
+                config,
+                filter_bytecode,
+                stack,
+                &vec_cache,
+                poison,
+            )? {
+                return Ok(exact);
+            }
+        }
+
+        Ok(ret)
     }
 
     /// Exact top-k over every row that the index covers and the query filter

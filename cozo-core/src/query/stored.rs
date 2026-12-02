@@ -320,6 +320,7 @@ impl<'a> SessionTx<'a> {
         key_extractors.extend(val_extractors);
         let mut stack = vec![];
         let hnsw_filters = Self::make_hnsw_filters(relation_store)?;
+        let mut hnsw_caches = Self::make_hnsw_caches(relation_store);
         let fts_lsh_processors = self.make_fts_lsh_processors(relation_store)?;
         let lsh_perms = self.make_lsh_hash_perms(relation_store);
 
@@ -401,10 +402,11 @@ impl<'a> SessionTx<'a> {
                 // longer rewrites postings; editing text no longer re-inserts the
                 // vector into the HNSW graph.
                 if old_tup.as_ref() != Some(&extracted) {
-                    self.update_in_hnsw_changed(
+                    self.update_in_hnsw_changed_with_cache(
                         relation_store,
                         &mut stack,
                         &hnsw_filters,
+                        &mut hnsw_caches,
                         old_tup.as_deref(),
                         &extracted,
                     )?;
@@ -533,6 +535,80 @@ impl<'a> SessionTx<'a> {
                 self.del_fts_index_item(old, extractor, stack, tokenizer, rel_handle, idx_handle)?;
             }
             self.put_fts_index_item(new_kv, extractor, stack, tokenizer, rel_handle, idx_handle)?;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn make_hnsw_caches(
+        relation_store: &RelationHandle,
+    ) -> BTreeMap<SmartString<LazyCompact>, crate::runtime::hnsw::VectorCache<'static, 'static>> {
+        let mut caches = BTreeMap::new();
+        for (name, (_, manifest)) in relation_store.hnsw_indices.iter() {
+            caches.insert(
+                name.clone(),
+                crate::runtime::hnsw::VectorCache::new(manifest.distance),
+            );
+        }
+        caches
+    }
+
+    /// `update_in_hnsw` for a row that may already be indexed (0.19.2), sharing
+    /// a statement-scoped `VectorCache` across rows of one plain `:put`/`:update`
+    /// statement while evicting replaced rows to prevent stale-vector reads.
+    pub(crate) fn update_in_hnsw_changed_with_cache(
+        &mut self,
+        relation_store: &RelationHandle,
+        stack: &mut Vec<DataValue>,
+        hnsw_filters: &BTreeMap<SmartString<LazyCompact>, Vec<Bytecode>>,
+        hnsw_caches: &mut BTreeMap<
+            SmartString<LazyCompact>,
+            crate::runtime::hnsw::VectorCache<'static, 'static>,
+        >,
+        old: Option<&[DataValue]>,
+        new_kv: &[DataValue],
+    ) -> Result<()> {
+        for (name, (idx_handle, idx_manifest)) in relation_store.hnsw_indices.iter() {
+            let filter = hnsw_filters.get(name);
+            if let Some(old) = old {
+                let vectors_same = idx_manifest
+                    .vec_fields
+                    .iter()
+                    .all(|&i| old.get(i) == new_kv.get(i));
+                let filter_same = match filter {
+                    None => true,
+                    Some(code) => {
+                        eval_bytecode_pred(code, old, stack, Default::default())?
+                            == eval_bytecode_pred(code, new_kv, stack, Default::default())?
+                    }
+                };
+                if vectors_same && filter_same {
+                    continue;
+                }
+            }
+            if let Some(vec_cache) = hnsw_caches.get_mut(name) {
+                if let Some(old) = old {
+                    let old_vec = old.to_vec();
+                    vec_cache.evict_row(idx_manifest, relation_store, &old_vec);
+                }
+                self.hnsw_put_with_cache(
+                    idx_manifest,
+                    relation_store,
+                    idx_handle,
+                    filter,
+                    stack,
+                    new_kv,
+                    vec_cache,
+                )?;
+            } else {
+                self.hnsw_put(
+                    idx_manifest,
+                    relation_store,
+                    idx_handle,
+                    filter,
+                    stack,
+                    new_kv,
+                )?;
+            }
         }
         Ok(())
     }
@@ -742,6 +818,7 @@ impl<'a> SessionTx<'a> {
 
         let mut stack = vec![];
         let hnsw_filters = Self::make_hnsw_filters(relation_store)?;
+        let mut hnsw_caches = Self::make_hnsw_caches(relation_store);
         let fts_lsh_processors = self.make_fts_lsh_processors(relation_store)?;
         let lsh_perms = self.make_lsh_hash_perms(relation_store);
 
@@ -795,10 +872,11 @@ impl<'a> SessionTx<'a> {
                 if new_kv != old_kv {
                     self.del_in_lsh(relation_store, &old_kv)?;
                     self.update_in_index(relation_store, &new_kv, &old_kv)?;
-                    self.update_in_hnsw_changed(
+                    self.update_in_hnsw_changed_with_cache(
                         relation_store,
                         &mut stack,
                         &hnsw_filters,
+                        &mut hnsw_caches,
                         Some(&old_kv),
                         &new_kv,
                     )?;

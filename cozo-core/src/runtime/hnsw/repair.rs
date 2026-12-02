@@ -21,7 +21,7 @@ struct PruningWitnesses {
 
 struct WitnessNeighbours {
     raw_keys: Vec<CompoundKey>,
-    outgoing: Vec<CompoundKey>,
+    outgoing: Option<Vec<CompoundKey>>,
     incoming: Option<Vec<CompoundKey>>,
 }
 
@@ -193,6 +193,7 @@ impl SessionTx<'_> {
         preferred: &PriorityQueue<CompoundKey, Reverse<OrderedFloat<f64>>>,
         cap: usize,
         inserted: Option<&CompoundKey>,
+        is_v2: bool,
     ) -> Result<PriorityQueue<CompoundKey, Reverse<OrderedFloat<f64>>>> {
         if candidates.len() > MAX_NEIGHBOURS {
             return Err(limit("pruning vertices"));
@@ -222,13 +223,7 @@ impl SessionTx<'_> {
         let mut kept = vec![true; n];
         // Fast path for the common case (e.g. single-edge shrink `degree == cap + 1`):
         // check whether old candidate edges (`inserted != Some(&keys[i])`) already
-        // have a live 2-hop bypass `target -> keys[j] -> keys[i]` by scanning only
-        // `keys[i]`'s incident rows (1 prefix scan instead of `n` prefix scans).
-        // Because every active edge `u -> v` has a symmetric physical row under `v`'s
-        // prefix, scanning `keys[i]` finds all candidate predecessors `u` among
-        // `target`'s kept neighbours. Restricting the early return to old edges
-        // preserves the rule that both local and external proofs are tried for old
-        // edges before considering the newly inserted edge.
+        // have a live 2-hop bypass `target -> keys[j] -> keys[i]`.
         for &(_, i, _) in &removable {
             if degree <= cap {
                 break;
@@ -236,13 +231,29 @@ impl SessionTx<'_> {
             if inserted == Some(&keys[i]) || !kept[i] {
                 continue;
             }
-            let incident = self.repair_neighbours(table, layer, &keys[i])?;
             let mut has_two_hop = false;
-            for (cand_u, _) in incident {
-                if let Some(&j) = positions.get(&cand_u) {
-                    if j != i && kept[j] && self.repair_edge_is_live_fast(table, layer, &cand_u, &keys[i])? {
-                        has_two_hop = true;
-                        break;
+            if is_v2 {
+                let mut rows_left = usize::MAX;
+                let preds = self.v2_incoming_with_budget(table, layer, &keys[i], &mut rows_left)?;
+                for cand_u in preds {
+                    if let Some(&j) = positions.get(&cand_u) {
+                        if j != i && kept[j] {
+                            has_two_hop = true;
+                            break;
+                        }
+                    }
+                }
+            } else {
+                let incident = self.repair_neighbours(table, layer, &keys[i])?;
+                for (cand_u, _) in incident {
+                    if let Some(&j) = positions.get(&cand_u) {
+                        if j != i
+                            && kept[j]
+                            && self.repair_edge_is_live_fast(table, layer, &cand_u, &keys[i])?
+                        {
+                            has_two_hop = true;
+                            break;
+                        }
                     }
                 }
             }
@@ -262,14 +273,37 @@ impl SessionTx<'_> {
         }
         // Slow path: need >= 3-hop local paths or external witnesses to reach `cap`.
         let mut edges = vec![vec![false; n + 1]; n + 1];
-        for (i, key) in keys.iter().enumerate() {
-            edges[n][i] = kept[i];
-            for (dest, live) in self.repair_neighbours(table, layer, key)? {
-                if live {
-                    if &dest == target {
-                        edges[i][n] = true;
-                    } else if let Some(&j) = positions.get(&dest) {
-                        edges[i][j] = true;
+        if is_v2 {
+            let out_keys: Vec<Vec<u8>> = keys
+                .iter()
+                .map(|k| layout_v2::encode_out_key(table.id, layer, k))
+                .collect::<Result<Vec<_>>>()?;
+            let raw_outs = self.idx_multi_get(table, &out_keys)?;
+            let key_len = target.0.len();
+            for (i, opt_val) in raw_outs.into_iter().enumerate() {
+                edges[n][i] = kept[i];
+                if let Some(val_bytes) = opt_val {
+                    let rec = layout_v2::V2VertexRecord::decode(&val_bytes)?;
+                    for entry in rec.entries {
+                        let dest = layout_v2::decode_compound_key(&entry.key_bytes, key_len)?;
+                        if &dest == target {
+                            edges[i][n] = true;
+                        } else if let Some(&j) = positions.get(&dest) {
+                            edges[i][j] = true;
+                        }
+                    }
+                }
+            }
+        } else {
+            for (i, key) in keys.iter().enumerate() {
+                edges[n][i] = kept[i];
+                for (dest, live) in self.repair_neighbours(table, layer, key)? {
+                    if live {
+                        if &dest == target {
+                            edges[i][n] = true;
+                        } else if let Some(&j) = positions.get(&dest) {
+                            edges[i][j] = true;
+                        }
                     }
                 }
             }
@@ -277,11 +311,6 @@ impl SessionTx<'_> {
         let mut local_work = MAX_REACH_STEPS;
         let mut scratch = ReachabilityScratch::default();
         let mut witnesses = PruningWitnesses::default();
-        // Earlier neighbours must not casually discard the new vertex's links:
-        // that can leave a later neighbour with too many indispensable branches.
-        // Try both local and external proofs for old edges before considering the
-        // newly inserted edge. This is a preference, never an unremovable edge.
-        // Budgets are shared across both phases, not renewed for the fallback.
         for new_edge in [false, true] {
             let phase: Vec<_> = removable
                 .iter()
@@ -301,9 +330,6 @@ impl SessionTx<'_> {
                     edges[n][i] = true;
                 }
             }
-            // An induced neighbourhood can hide an existing alternate path.
-            // Witnesses exclude target, so its outgoing-edge removals cannot
-            // invalidate the stored-adjacency cache shared by these phases.
             for &&(_, i, _) in &phase {
                 if degree <= cap {
                     break;
@@ -326,6 +352,7 @@ impl SessionTx<'_> {
                     &mut witnesses,
                     None,
                     None,
+                    is_v2,
                 )? {
                     edges[n][i] = false;
                     degree -= 1;
@@ -355,6 +382,7 @@ impl SessionTx<'_> {
         witnesses: &mut PruningWitnesses,
         overlay: Option<&WitnessOverlay<'_>>,
         mut out_proof_edges: Option<&mut Vec<(CompoundKey, CompoundKey)>>,
+        is_v2: bool,
     ) -> Result<bool> {
         let mut forward_seen: FxHashSet<_> = sources.iter().cloned().collect();
         if forward_seen.contains(destination) {
@@ -369,9 +397,6 @@ impl SessionTx<'_> {
         let track_path = out_proof_edges.is_some();
         let mut forward = sources;
         let mut backward = vec![destination.clone()];
-        // Expand the smaller frontier. A necessary edge into a leaf can be
-        // disproved from its destination without exploring the whole component.
-        // A meeting vertex proves an actual directed source -> destination path.
         while !forward.is_empty() && !backward.is_empty() {
             let reverse = backward.len() < forward.len();
             let mut next_frontier = Vec::new();
@@ -381,82 +406,122 @@ impl SessionTx<'_> {
                 std::mem::take(&mut forward)
             };
             for node in frontier_nodes {
-                if !witnesses.adjacency.contains_key(&node) {
-                    if witnesses.adjacency.len() >= MAX_WITNESS_VERTICES {
-                        return Err(limit("pruning witness vertices"));
-                    }
-                    let mut raw_keys = Vec::new();
-                    let mut outgoing = Vec::new();
-                    for (key, live) in self.repair_neighbours_with_budget(
-                        table,
-                        layer,
-                        &node,
-                        &mut witnesses.rows_left,
-                    )? {
-                        if &key == target {
-                            continue;
+                if is_v2 {
+                    if !witnesses.adjacency.contains_key(&node) {
+                        if witnesses.adjacency.len() >= MAX_WITNESS_VERTICES {
+                            return Err(limit("pruning witness vertices"));
                         }
-                        if live {
-                            outgoing.push(key.clone());
-                        }
-                        raw_keys.push(key);
+                        witnesses.adjacency.insert(
+                            node.clone(),
+                            WitnessNeighbours {
+                                raw_keys: Vec::new(),
+                                outgoing: None,
+                                incoming: None,
+                            },
+                        );
                     }
-                    witnesses.adjacency.insert(
-                        node.clone(),
-                        WitnessNeighbours {
-                            raw_keys,
-                            outgoing,
-                            incoming: None,
-                        },
-                    );
-                }
-                if reverse {
-                    let needs_incoming = witnesses
-                        .adjacency
-                        .get(&node)
-                        .is_some_and(|w| w.incoming.is_none());
-                    if needs_incoming {
-                        let raw_keys = witnesses.adjacency[&node].raw_keys.clone();
-                        let mut incoming = Vec::new();
-                        for key in raw_keys {
-                            // Physical reverse rows identify possible predecessors,
-                            // but only the opposite row's active flag proves one.
-                            // Charge point reads to the same physical-row budget.
-                            witnesses.rows_left = witnesses
-                                .rows_left
-                                .checked_sub(1)
-                                .ok_or_else(|| limit("pruning witness adjacency rows"))?;
-                            let rev_key = table.encode_key_for_store(
-                                &edge_key(layer, &key, &node),
-                                Default::default(),
-                            )?;
-                            let rev_bytes = self.idx_get(table, &rev_key)?.ok_or_else(|| {
-                                miette!(
-                                    "corrupt HNSW index: missing reverse edge during witness search"
-                                )
-                            })?;
-                            let ignored = match hnsw_edge_is_deleted_fast(&rev_bytes) {
-                                Some(b) => b,
-                                None => {
-                                    let value = try_decode_val_only(&rev_key, &rev_bytes)?;
-                                    value
-                                        .get(2)
-                                        .and_then(DataValue::get_bool)
-                                        .ok_or_else(|| miette!("corrupt HNSW reverse flag"))?
-                                }
-                            };
-                            if !ignored {
-                                incoming.push(key);
+                    if reverse {
+                        if witnesses.adjacency[&node].incoming.is_none() {
+                            let preds = self
+                                .v2_incoming_with_budget(
+                                    table,
+                                    layer,
+                                    &node,
+                                    &mut witnesses.rows_left,
+                                )?
+                                .into_iter()
+                                .filter(|k| k != target)
+                                .collect();
+                            witnesses.adjacency.get_mut(&node).unwrap().incoming = Some(preds);
+                        }
+                    } else if witnesses.adjacency[&node].outgoing.is_none() {
+                        let outs = self
+                            .v2_outgoing_with_budget(
+                                table,
+                                layer,
+                                &node,
+                                &mut witnesses.rows_left,
+                            )?
+                            .into_iter()
+                            .filter(|k| k != target)
+                            .collect();
+                        witnesses.adjacency.get_mut(&node).unwrap().outgoing = Some(outs);
+                    }
+                } else {
+                    if !witnesses.adjacency.contains_key(&node) {
+                        if witnesses.adjacency.len() >= MAX_WITNESS_VERTICES {
+                            return Err(limit("pruning witness vertices"));
+                        }
+                        let mut raw_keys = Vec::new();
+                        let mut outgoing = Vec::new();
+                        for (key, live) in self.repair_neighbours_with_budget(
+                            table,
+                            layer,
+                            &node,
+                            &mut witnesses.rows_left,
+                        )? {
+                            if &key == target {
+                                continue;
                             }
+                            if live {
+                                outgoing.push(key.clone());
+                            }
+                            raw_keys.push(key);
                         }
-                        witnesses.adjacency.get_mut(&node).unwrap().incoming = Some(incoming);
+                        witnesses.adjacency.insert(
+                            node.clone(),
+                            WitnessNeighbours {
+                                raw_keys,
+                                outgoing: Some(outgoing),
+                                incoming: None,
+                            },
+                        );
+                    }
+                    if reverse {
+                        let needs_incoming = witnesses
+                            .adjacency
+                            .get(&node)
+                            .is_some_and(|w| w.incoming.is_none());
+                        if needs_incoming {
+                            let raw_keys = witnesses.adjacency[&node].raw_keys.clone();
+                            let mut incoming = Vec::new();
+                            for key in raw_keys {
+                                witnesses.rows_left = witnesses
+                                    .rows_left
+                                    .checked_sub(1)
+                                    .ok_or_else(|| limit("pruning witness adjacency rows"))?;
+                                let rev_key = table.encode_key_for_store(
+                                    &edge_key(layer, &key, &node),
+                                    Default::default(),
+                                )?;
+                                let rev_bytes = self.idx_get(table, &rev_key)?.ok_or_else(|| {
+                                    miette!(
+                                        "corrupt HNSW index: missing reverse edge during witness search"
+                                    )
+                                })?;
+                                let ignored = match hnsw_edge_is_deleted_fast(&rev_bytes) {
+                                    Some(b) => b,
+                                    None => {
+                                        let value = try_decode_val_only(&rev_key, &rev_bytes)?;
+                                        value
+                                            .get(2)
+                                            .and_then(DataValue::get_bool)
+                                            .ok_or_else(|| miette!("corrupt HNSW reverse flag"))?
+                                    }
+                                };
+                                if !ignored {
+                                    incoming.push(key);
+                                }
+                            }
+                            witnesses.adjacency.get_mut(&node).unwrap().incoming = Some(incoming);
+                        }
                     }
                 }
                 let stored_entry = &witnesses.adjacency[&node];
                 let stored: &[CompoundKey] = if reverse {
                     stored_entry.incoming.as_deref().unwrap()
                 } else {
-                    &stored_entry.outgoing
+                    stored_entry.outgoing.as_deref().unwrap()
                 };
                 let neighbours: Vec<CompoundKey> = if let Some((plan, from)) =
                     overlay.and_then(|plan| plan.positions.get(&node).map(|&i| (plan, i)))
@@ -609,6 +674,7 @@ impl SessionTx<'_> {
         candidates: &PriorityQueue<CompoundKey, OrderedFloat<f64>>,
         preferred: &PriorityQueue<CompoundKey, Reverse<OrderedFloat<f64>>>,
         inserted: Option<&CompoundKey>,
+        is_v2: bool,
     ) -> Result<Option<(CompoundKey, CompoundKey)>> {
         if candidates.len() > MAX_NEIGHBOURS {
             return Ok(None);
@@ -638,16 +704,110 @@ impl SessionTx<'_> {
             if inserted == Some(&keys[i]) {
                 continue;
             }
-            let incident = self.repair_neighbours(table, layer, &keys[i])?;
-            for (cand_u, _) in incident {
-                if let Some(&j) = positions.get(&cand_u) {
-                    if j != i && self.repair_edge_is_live_fast(table, layer, &cand_u, &keys[i])? {
-                        return Ok(Some((keys[i].clone(), cand_u)));
+            if is_v2 {
+                let mut rows_left = usize::MAX;
+                let preds = self.v2_incoming_with_budget(table, layer, &keys[i], &mut rows_left)?;
+                for cand_u in preds {
+                    if let Some(&j) = positions.get(&cand_u) {
+                        if j != i {
+                            return Ok(Some((keys[i].clone(), cand_u)));
+                        }
+                    }
+                }
+            } else {
+                let incident = self.repair_neighbours(table, layer, &keys[i])?;
+                for (cand_u, _) in incident {
+                    if let Some(&j) = positions.get(&cand_u) {
+                        if j != i
+                            && self.repair_edge_is_live_fast(table, layer, &cand_u, &keys[i])?
+                        {
+                            return Ok(Some((keys[i].clone(), cand_u)));
+                        }
                     }
                 }
             }
         }
         Ok(None)
+    }
+
+    pub(super) fn v2_edge_is_live(
+        &self,
+        table: &RelationHandle,
+        layer: i64,
+        from: &CompoundKey,
+        to: &CompoundKey,
+    ) -> Result<bool> {
+        let (from_bytes, _) = layout_v2::encode_compound_key(from)?;
+        let (to_bytes, _) = layout_v2::encode_compound_key(to)?;
+        let rev_key = layout_v2::encode_rev_key_raw(table.id, layer, &to_bytes, &from_bytes);
+        self.idx_exists(table, &rev_key)
+    }
+
+    pub(super) fn v2_outgoing_with_budget(
+        &self,
+        table: &RelationHandle,
+        layer: i64,
+        node: &CompoundKey,
+        rows_left: &mut usize,
+    ) -> Result<Vec<CompoundKey>> {
+        *rows_left = rows_left
+            .checked_sub(1)
+            .ok_or_else(|| limit("pruning witness adjacency rows"))?;
+        let out_key = layout_v2::encode_out_key(table.id, layer, node)?;
+        let Some(val_bytes) = self.idx_get(table, &out_key)? else {
+            return Ok(Vec::new());
+        };
+        let rec = layout_v2::V2VertexRecord::decode(&val_bytes)?;
+        let key_len = node.0.len();
+        let mut out = Vec::with_capacity(rec.entries.len());
+        for entry in rec.entries {
+            out.push(layout_v2::decode_compound_key(&entry.key_bytes, key_len)?);
+        }
+        Ok(out)
+    }
+
+    pub(super) fn v2_incoming_raw_with_budget(
+        &self,
+        table: &RelationHandle,
+        layer: i64,
+        dst_bytes: &[u8],
+        rows_left: &mut usize,
+    ) -> Result<Vec<Vec<u8>>> {
+        let (lower, upper) = layout_v2::encode_rev_prefix_bounds(table.id, layer, dst_bytes);
+        let prefix_len = lower.len();
+        let mut out = Vec::new();
+        let mut count = 0usize;
+        self.idx_range_visit(table, &lower, &upper, &mut |k, _v| {
+            if count >= MAX_ADJACENCY_ROWS {
+                return Err(limit("adjacency rows"));
+            }
+            count += 1;
+            *rows_left = rows_left
+                .checked_sub(1)
+                .ok_or_else(|| limit("pruning witness adjacency rows"))?;
+            if k.len() <= prefix_len {
+                bail!("corrupt HNSW v2 REV key: missing src suffix");
+            }
+            out.push(k[prefix_len..].to_vec());
+            Ok(true)
+        })?;
+        Ok(out)
+    }
+
+    pub(super) fn v2_incoming_with_budget(
+        &self,
+        table: &RelationHandle,
+        layer: i64,
+        node: &CompoundKey,
+        rows_left: &mut usize,
+    ) -> Result<Vec<CompoundKey>> {
+        let (dst_bytes, _) = layout_v2::encode_compound_key(node)?;
+        let raw_preds = self.v2_incoming_raw_with_budget(table, layer, &dst_bytes, rows_left)?;
+        let key_len = node.0.len();
+        raw_preds
+            .into_iter()
+            .map(|src| layout_v2::decode_compound_key(&src, key_len))
+            .collect()
     }
 
     /// Fast point-get check returning whether edge `(from, to)` exists and has
@@ -767,7 +927,30 @@ impl SessionTx<'_> {
         layer: i64,
         node: &CompoundKey,
         exclude: &[&CompoundKey],
+        is_v2: bool,
     ) -> Result<bool> {
+        if is_v2 {
+            let (dst_bytes, _) = layout_v2::encode_compound_key(node)?;
+            let exclude_bytes: Vec<Vec<u8>> = exclude
+                .iter()
+                .map(|k| layout_v2::encode_compound_key(k).map(|(b, _)| b))
+                .collect::<Result<Vec<_>>>()?;
+            let (lower, upper) = layout_v2::encode_rev_prefix_bounds(table.id, layer, &dst_bytes);
+            let prefix_len = lower.len();
+            let mut found = false;
+            self.idx_range_visit(table, &lower, &upper, &mut |k, _v| {
+                if k.len() <= prefix_len {
+                    bail!("corrupt HNSW v2 REV key: missing src suffix");
+                }
+                let src = &k[prefix_len..];
+                if !exclude_bytes.iter().any(|ex| ex.as_slice() == src) {
+                    found = true;
+                    return Ok(false);
+                }
+                Ok(true)
+            })?;
+            return Ok(found);
+        }
         let mut rows = usize::MAX;
         let rows = match self.repair_neighbours_with_budget(table, layer, node, &mut rows) {
             Ok(rows) => rows,
@@ -796,6 +979,7 @@ impl SessionTx<'_> {
         table: &RelationHandle,
         candidates: &PriorityQueue<CompoundKey, OrderedFloat<f64>>,
         mut selected: PriorityQueue<CompoundKey, Reverse<OrderedFloat<f64>>>,
+        is_v2: bool,
     ) -> Result<PriorityQueue<CompoundKey, Reverse<OrderedFloat<f64>>>> {
         let mut dropped: Vec<(CompoundKey, f64)> = candidates
             .iter()
@@ -808,7 +992,7 @@ impl SessionTx<'_> {
                 .then_with(|| a.0.cmp(&b.0))
         });
         for (y, d) in dropped {
-            if self.has_other_live_in(table, layer, &y, &[n])? {
+            if self.has_other_live_in(table, layer, &y, &[n], is_v2)? {
                 continue;
             }
             let mut kept: Vec<(CompoundKey, f64)> = selected
@@ -821,7 +1005,7 @@ impl SessionTx<'_> {
                     .then_with(|| a.0.cmp(&b.0))
             });
             for (z, _) in kept {
-                if self.has_other_live_in(table, layer, &z, &[n])? {
+                if self.has_other_live_in(table, layer, &z, &[n], is_v2)? {
                     selected.remove(&z);
                     selected.push(y.clone(), Reverse(OrderedFloat(d)));
                     break;
@@ -844,7 +1028,69 @@ impl SessionTx<'_> {
         layer: i64,
         cap: usize,
         table: &RelationHandle,
+        is_v2: bool,
     ) -> Result<bool> {
+        if is_v2 {
+            let (inserted_bytes, inserted_tlen) = layout_v2::encode_compound_key(inserted)?;
+            let key_len = inserted.0.len();
+            for (n, dist) in neighbours {
+                let (n_bytes, _) = layout_v2::encode_compound_key(n)?;
+                let out_key = layout_v2::encode_out_key_raw(table.id, layer, &n_bytes);
+                let Some(val_bytes) = self.idx_get(table, &out_key)? else {
+                    bail!("corrupt HNSW v2 index: missing neighbour OUT record");
+                };
+                let mut rec = layout_v2::V2VertexRecord::decode(&val_bytes)?;
+                if rec.find_entry(&inserted_bytes).is_some() {
+                    return Ok(true);
+                }
+                if rec.entries.len() < cap {
+                    rec.insert_non_shrinking(*dist, inserted_tlen, inserted_bytes.clone());
+                    rec.clear_diverse_prefix();
+                    let encoded = rec.encode()?;
+                    self.idx_put(table, &out_key, &encoded)?;
+                    let rev_key = layout_v2::encode_rev_key_raw(
+                        table.id,
+                        layer,
+                        &inserted_bytes,
+                        &n_bytes,
+                    );
+                    self.idx_put(table, &rev_key, &[])?;
+                    return Ok(true);
+                }
+                // `rec.entries` is sorted ascending by `(dist, key_bytes)`, so
+                // iterating in reverse checks farthest neighbours first.
+                let mut swap_target: Option<Vec<u8>> = None;
+                for entry in rec.entries.iter().rev() {
+                    if entry.key_bytes == inserted_bytes {
+                        continue;
+                    }
+                    let y = layout_v2::decode_compound_key(&entry.key_bytes, key_len)?;
+                    if self.has_other_live_in(table, layer, &y, &[n], true)? {
+                        swap_target = Some(entry.key_bytes.clone());
+                        break;
+                    }
+                }
+                if let Some(y_bytes) = swap_target {
+                    rec.remove_entry(&y_bytes);
+                    rec.insert_non_shrinking(*dist, inserted_tlen, inserted_bytes.clone());
+                    rec.clear_diverse_prefix();
+                    let encoded = rec.encode()?;
+                    self.idx_put(table, &out_key, &encoded)?;
+                    let old_rev =
+                        layout_v2::encode_rev_key_raw(table.id, layer, &y_bytes, &n_bytes);
+                    self.idx_del(table, &old_rev)?;
+                    let new_rev = layout_v2::encode_rev_key_raw(
+                        table.id,
+                        layer,
+                        &inserted_bytes,
+                        &n_bytes,
+                    );
+                    self.idx_put(table, &new_rev, &[])?;
+                    return Ok(true);
+                }
+            }
+            return Ok(false);
+        }
         for (n, dist) in neighbours {
             let mut rows = usize::MAX;
             let outgoing = match self.repair_neighbours_with_budget(table, layer, n, &mut rows) {
@@ -887,7 +1133,7 @@ impl SessionTx<'_> {
                     .then_with(|| a.1.cmp(&b.1))
             });
             for (_, y) in by_distance {
-                if !self.has_other_live_in(table, layer, &y, &[n])? {
+                if !self.has_other_live_in(table, layer, &y, &[n], false)? {
                     continue;
                 }
                 // Same demotion `hnsw_shrink_neighbour` applies to a pruned
@@ -983,7 +1229,7 @@ impl SessionTx<'_> {
         // target as before. Still one new edge per in-neighbour.
         let mut assigned: Vec<Option<(f64, CompoundKey)>> = vec![None; ins.len()];
         for v in &outs {
-            if self.has_other_live_in(table, layer, v, &[node])? {
+            if self.has_other_live_in(table, layer, v, &[node], false)? {
                 continue;
             }
             let mut best: Option<(f64, usize)> = None;
@@ -1084,52 +1330,125 @@ impl SessionTx<'_> {
         table: &RelationHandle,
         cache: &mut VectorCache<'_, '_>,
     ) -> Result<PrecomputedLayerRemoval> {
-        let mut incident = self.repair_neighbours(table, layer, node)?;
-        if incident.len() > MAX_NEIGHBOURS {
-            return Err(limit("incident vertices"));
-        }
-        incident.sort_by(|a, b| a.0.cmp(&b.0));
-        let keys: Vec<_> = incident.iter().map(|(key, _)| key.clone()).collect();
-        let n = keys.len();
-        let positions: FxHashMap<_, _> = keys
-            .iter()
-            .cloned()
-            .enumerate()
-            .map(|(i, k)| (k, i))
-            .collect();
-        let mut incoming = Vec::with_capacity(n);
-        let mut edges = vec![vec![false; n]; n];
-        let mut degrees = Vec::with_capacity(n);
-        for (i, key) in keys.iter().enumerate() {
-            let rev_key = table.encode_key_for_store(&edge_key(layer, key, node), Default::default())?;
-            let rev_bytes = self
-                .idx_get(table, &rev_key)?
-                .ok_or_else(|| miette!("corrupt HNSW index: missing reverse edge during repair"))?;
-            let active = match hnsw_edge_is_deleted_fast(&rev_bytes) {
-                Some(del) => !del,
-                None => {
-                    let reverse = try_decode_val_only(&rev_key, &rev_bytes)?;
-                    !reverse[2]
-                        .get_bool()
-                        .ok_or_else(|| miette!("corrupt HNSW reverse flag"))?
+        let is_v2 = manifest.is_layout_v2()?;
+        let (incident, keys, positions, incoming, mut edges, mut degrees) = if is_v2 {
+            let key_len = node.0.len();
+            let (node_bytes, _) = layout_v2::encode_compound_key(node)?;
+            let out_key = layout_v2::encode_out_key_raw(table.id, layer, &node_bytes);
+            let out_set: FxHashSet<CompoundKey> = match self.idx_get(table, &out_key)? {
+                Some(bytes) => {
+                    let rec = layout_v2::V2VertexRecord::decode(&bytes)?;
+                    rec.entries
+                        .into_iter()
+                        .map(|e| layout_v2::decode_compound_key(&e.key_bytes, key_len))
+                        .collect::<Result<FxHashSet<_>>>()?
                 }
+                None => FxHashSet::default(),
             };
-            incoming.push(active);
-            let outgoing = self.repair_neighbours(table, layer, key)?;
-            degrees.push(
-                outgoing
-                    .iter()
-                    .filter(|(dest, live)| *live && dest != node)
-                    .count(),
-            );
-            for (dest, live) in outgoing {
-                if live {
-                    if let Some(&j) = positions.get(&dest) {
-                        edges[i][j] = true;
+            let mut rows_left = usize::MAX;
+            let in_set: FxHashSet<CompoundKey> = self
+                .v2_incoming_raw_with_budget(table, layer, &node_bytes, &mut rows_left)?
+                .into_iter()
+                .map(|src| layout_v2::decode_compound_key(&src, key_len))
+                .collect::<Result<FxHashSet<_>>>()?;
+            let mut all_keys: Vec<CompoundKey> = out_set
+                .iter()
+                .chain(in_set.iter())
+                .filter(|k| *k != node)
+                .cloned()
+                .collect();
+            all_keys.sort();
+            all_keys.dedup();
+            if all_keys.len() > MAX_NEIGHBOURS {
+                return Err(limit("incident vertices"));
+            }
+            let n = all_keys.len();
+            let incident: Vec<(CompoundKey, bool)> = all_keys
+                .iter()
+                .map(|k| (k.clone(), out_set.contains(k)))
+                .collect();
+            let incoming: Vec<bool> = all_keys.iter().map(|k| in_set.contains(k)).collect();
+            let positions: FxHashMap<_, _> = all_keys
+                .iter()
+                .cloned()
+                .enumerate()
+                .map(|(i, k)| (k, i))
+                .collect();
+            let mut edges = vec![vec![false; n]; n];
+            let mut degrees = Vec::with_capacity(n);
+            let out_keys: Vec<Vec<u8>> = all_keys
+                .iter()
+                .map(|k| layout_v2::encode_out_key(table.id, layer, k))
+                .collect::<Result<Vec<_>>>()?;
+            let raw_outs = self.idx_multi_get(table, &out_keys)?;
+            for (i, opt_val) in raw_outs.into_iter().enumerate() {
+                let mut deg = 0usize;
+                if let Some(val_bytes) = opt_val {
+                    let rec = layout_v2::V2VertexRecord::decode(&val_bytes)?;
+                    for entry in rec.entries {
+                        let dest = layout_v2::decode_compound_key(&entry.key_bytes, key_len)?;
+                        if &dest != node {
+                            deg += 1;
+                            if let Some(&j) = positions.get(&dest) {
+                                edges[i][j] = true;
+                            }
+                        }
+                    }
+                }
+                degrees.push(deg);
+            }
+            (incident, all_keys, positions, incoming, edges, degrees)
+        } else {
+            let mut incident = self.repair_neighbours(table, layer, node)?;
+            if incident.len() > MAX_NEIGHBOURS {
+                return Err(limit("incident vertices"));
+            }
+            incident.sort_by(|a, b| a.0.cmp(&b.0));
+            let keys: Vec<_> = incident.iter().map(|(key, _)| key.clone()).collect();
+            let n = keys.len();
+            let positions: FxHashMap<_, _> = keys
+                .iter()
+                .cloned()
+                .enumerate()
+                .map(|(i, k)| (k, i))
+                .collect();
+            let mut incoming = Vec::with_capacity(n);
+            let mut edges = vec![vec![false; n]; n];
+            let mut degrees = Vec::with_capacity(n);
+            for (i, key) in keys.iter().enumerate() {
+                let rev_key =
+                    table.encode_key_for_store(&edge_key(layer, key, node), Default::default())?;
+                let rev_bytes = self.idx_get(table, &rev_key)?.ok_or_else(|| {
+                    miette!("corrupt HNSW index: missing reverse edge during repair")
+                })?;
+                let active = match hnsw_edge_is_deleted_fast(&rev_bytes) {
+                    Some(del) => !del,
+                    None => {
+                        let reverse = try_decode_val_only(&rev_key, &rev_bytes)?;
+                        !reverse[2]
+                            .get_bool()
+                            .ok_or_else(|| miette!("corrupt HNSW reverse flag"))?
+                    }
+                };
+                incoming.push(active);
+                let outgoing = self.repair_neighbours(table, layer, key)?;
+                degrees.push(
+                    outgoing
+                        .iter()
+                        .filter(|(dest, live)| *live && dest != node)
+                        .count(),
+                );
+                for (dest, live) in outgoing {
+                    if live {
+                        if let Some(&j) = positions.get(&dest) {
+                            edges[i][j] = true;
+                        }
                     }
                 }
             }
-        }
+            (incident, keys, positions, incoming, edges, degrees)
+        };
+        let n = keys.len();
         let initial_degrees = degrees.clone();
         let mut added = Vec::new();
         let mut g0_seen = vec![false; n];
@@ -1214,6 +1533,7 @@ impl SessionTx<'_> {
                     &mut witnesses,
                     Some(&plan),
                     Some(&mut path_edges),
+                    is_v2,
                 )? {
                     degrees[from] -= 1;
                     ext_proof_edges.extend(path_edges);
@@ -1430,6 +1750,355 @@ impl SessionTx<'_> {
         self.hnsw_repair_before_remove(node, layer, manifest, orig, table, cache)
     }
 
+    /// Validate a `PrecomputedLayerRemoval` against live layout v2 `OUT`/`REV`
+    /// state inside `tt_commit_lock` (§5.2 item 3).
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn hnsw_validate_precomputed_remove_v2(
+        &self,
+        node: &CompoundKey,
+        layer: i64,
+        out_rec: &layout_v2::V2VertexRecord,
+        rev_raw: &[Vec<u8>],
+        manifest: &HnswIndexManifest,
+        table: &RelationHandle,
+        p: &PrecomputedLayerRemoval,
+        no_concurrent_mutations: bool,
+    ) -> Result<bool> {
+        if p.layer != layer {
+            return Ok(false);
+        }
+        let cap = if layer == 0 {
+            manifest.m_max0
+        } else {
+            manifest.m_max
+        };
+        if !no_concurrent_mutations {
+            let key_len = node.0.len();
+            let out_set: FxHashSet<CompoundKey> = out_rec
+                .entries
+                .iter()
+                .map(|e| layout_v2::decode_compound_key(&e.key_bytes, key_len))
+                .collect::<Result<FxHashSet<_>>>()?;
+            let in_set: FxHashSet<CompoundKey> = rev_raw
+                .iter()
+                .map(|src| layout_v2::decode_compound_key(src, key_len))
+                .collect::<Result<FxHashSet<_>>>()?;
+            let mut all_keys: Vec<CompoundKey> = out_set
+                .iter()
+                .chain(in_set.iter())
+                .filter(|k| *k != node)
+                .cloned()
+                .collect();
+            all_keys.sort();
+            all_keys.dedup();
+            let cur_inc: Vec<(CompoundKey, bool)> = all_keys
+                .iter()
+                .map(|k| (k.clone(), out_set.contains(k)))
+                .collect();
+            let cur_in: Vec<bool> = all_keys.iter().map(|k| in_set.contains(k)).collect();
+            if cur_inc != p.expected_incident || cur_in != p.expected_incoming {
+                return Ok(false);
+            }
+            for (u, v) in &p.proof_edges {
+                if !self.v2_edge_is_live(table, layer, u, v)? {
+                    return Ok(false);
+                }
+            }
+            for (from, to, _) in &p.added_edges {
+                if self.v2_edge_is_live(table, layer, from, to)? {
+                    return Ok(false);
+                }
+            }
+        }
+        for (from, delta, inc) in &p.modified_sources {
+            let out_key = layout_v2::encode_out_key(table.id, layer, from)?;
+            let Some(val_bytes) = self.idx_get(table, &out_key)? else {
+                return Ok(false);
+            };
+            let rec = layout_v2::V2VertexRecord::decode(&val_bytes)?;
+            let after_unlink = rec.entries.len().saturating_sub(usize::from(*inc)) + *delta;
+            if after_unlink > cap {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+
+    /// Read-only path-preserving bypass planner for layout v2 removal (§3.5).
+    /// Checks every work limit before returning `added_edges`, so the caller
+    /// can fuse bypasses and unlink in one atomic `OUT` write per predecessor.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn hnsw_plan_remove_layer_v2(
+        &self,
+        node: &CompoundKey,
+        layer: i64,
+        out_rec: &layout_v2::V2VertexRecord,
+        rev_raw: &[Vec<u8>],
+        manifest: &HnswIndexManifest,
+        orig: &RelationHandle,
+        table: &RelationHandle,
+        cache: &mut VectorCache<'_, '_>,
+    ) -> Result<Vec<(CompoundKey, CompoundKey, f64)>> {
+        let key_len = node.0.len();
+        let out_set: FxHashSet<CompoundKey> = out_rec
+            .entries
+            .iter()
+            .map(|e| layout_v2::decode_compound_key(&e.key_bytes, key_len))
+            .collect::<Result<FxHashSet<_>>>()?;
+        let in_set: FxHashSet<CompoundKey> = rev_raw
+            .iter()
+            .map(|src| layout_v2::decode_compound_key(src, key_len))
+            .collect::<Result<FxHashSet<_>>>()?;
+        let mut keys: Vec<CompoundKey> = out_set
+            .iter()
+            .chain(in_set.iter())
+            .filter(|k| *k != node)
+            .cloned()
+            .collect();
+        keys.sort();
+        keys.dedup();
+        if keys.len() > MAX_NEIGHBOURS {
+            return Err(limit("incident vertices"));
+        }
+        let n = keys.len();
+        if n == 0 || in_set.is_empty() || out_set.is_empty() {
+            return Ok(Vec::new());
+        }
+        let incident_is_out: Vec<bool> = keys.iter().map(|k| out_set.contains(k)).collect();
+        let incoming: Vec<bool> = keys.iter().map(|k| in_set.contains(k)).collect();
+        let positions: FxHashMap<_, _> = keys
+            .iter()
+            .cloned()
+            .enumerate()
+            .map(|(i, k)| (k, i))
+            .collect();
+        let mut edges = vec![vec![false; n]; n];
+        let mut degrees = Vec::with_capacity(n);
+        let out_keys: Vec<Vec<u8>> = keys
+            .iter()
+            .map(|k| layout_v2::encode_out_key(table.id, layer, k))
+            .collect::<Result<Vec<_>>>()?;
+        let raw_outs = self.idx_multi_get(table, &out_keys)?;
+        for (i, opt_val) in raw_outs.into_iter().enumerate() {
+            let mut deg = 0usize;
+            if let Some(val_bytes) = opt_val {
+                let rec = layout_v2::V2VertexRecord::decode(&val_bytes)?;
+                for entry in rec.entries {
+                    let dest = layout_v2::decode_compound_key(&entry.key_bytes, key_len)?;
+                    if &dest != node {
+                        deg += 1;
+                        if let Some(&j) = positions.get(&dest) {
+                            edges[i][j] = true;
+                        }
+                    }
+                }
+            }
+            degrees.push(deg);
+        }
+        let mut added = Vec::new();
+        let mut g0_seen = vec![false; n];
+        let mut g0_stack = Vec::with_capacity(n);
+        for i in 0..n {
+            if !incoming[i] {
+                continue;
+            }
+            g0_seen.fill(false);
+            g0_stack.clear();
+            g0_seen[i] = true;
+            g0_stack.push(i);
+            while let Some(u) = g0_stack.pop() {
+                for (v, &connected) in edges[u].iter().enumerate() {
+                    if connected && !g0_seen[v] {
+                        g0_seen[v] = true;
+                        g0_stack.push(v);
+                    }
+                }
+            }
+            for j in 0..n {
+                if incident_is_out[j] && i != j && !g0_seen[j] {
+                    added.push((i, j, 0.0));
+                }
+            }
+        }
+        if added.is_empty() {
+            return Ok(Vec::new());
+        }
+        for &(i, j, _) in &added {
+            edges[i][j] = true;
+            degrees[i] += 1;
+        }
+        if n.saturating_mul(manifest.vec_dim) > MAX_VECTOR_COMPONENTS
+            || added.len().saturating_mul(manifest.vec_dim) > MAX_DISTANCE_COMPONENTS
+        {
+            return Err(limit("vector/distance components"));
+        }
+        cache.ensure_keys(&keys, orig, self)?;
+        let vecs_and_norms: Vec<(&Vector, f64)> = keys
+            .iter()
+            .map(|k| {
+                let v = cache.get_key(k);
+                (v, cache.vec_norm_sq(v))
+            })
+            .collect();
+        for (from, to, distance) in &mut added {
+            let (v1, n1) = vecs_and_norms[*from];
+            let (v2, n2) = vecs_and_norms[*to];
+            *distance = cache.dist_with_both_norms(v1, n1, v2, n2);
+        }
+        added.sort_by(|a, b| {
+            OrderedFloat(b.2)
+                .cmp(&OrderedFloat(a.2))
+                .then_with(|| (a.0, a.1).cmp(&(b.0, b.1)))
+        });
+        let cap = if layer == 0 {
+            manifest.m_max0
+        } else {
+            manifest.m_max
+        };
+        prune_redundant_edges(&mut edges, &added, &mut degrees)?;
+        if degrees.iter().any(|&degree| degree > cap) {
+            let mut witnesses = PruningWitnesses::default();
+            for &(from, to, _) in &added {
+                if degrees[from] <= cap || !edges[from][to] {
+                    continue;
+                }
+                edges[from][to] = false;
+                let plan = WitnessOverlay {
+                    keys: &keys,
+                    positions: &positions,
+                    edges: &edges,
+                };
+                if self.hnsw_pruning_witness(
+                    table,
+                    layer,
+                    node,
+                    &keys[to],
+                    vec![keys[from].clone()],
+                    &mut witnesses,
+                    Some(&plan),
+                    None,
+                    true,
+                )? {
+                    degrees[from] -= 1;
+                } else {
+                    edges[from][to] = true;
+                }
+            }
+            if degrees.iter().any(|&degree| degree > cap) {
+                return Err(limit("removal degree cap cannot preserve bypass paths"));
+            }
+        }
+        let mut added_edges = Vec::new();
+        for (from, to, distance) in added {
+            if edges[from][to] {
+                added_edges.push((keys[from].clone(), keys[to].clone(), distance));
+            }
+        }
+        Ok(added_edges)
+    }
+
+    /// Read-only bounded-fallback reconnection planner for layout v2 (§3.5):
+    /// assigns at most 1 replacement edge `u -> v` per `u ∈ I` (covering sole-in
+    /// out-neighbours first), so every `u` preserves `deg(u) <= cap` after unlink.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn hnsw_plan_reconnect_fallback_v2(
+        &self,
+        node: &CompoundKey,
+        layer: i64,
+        out_rec: &layout_v2::V2VertexRecord,
+        rev_raw: &[Vec<u8>],
+        orig: &RelationHandle,
+        table: &RelationHandle,
+        cache: &mut VectorCache<'_, '_>,
+    ) -> Result<Vec<(CompoundKey, CompoundKey, f64)>> {
+        let key_len = node.0.len();
+        let outs: Vec<CompoundKey> = out_rec
+            .entries
+            .iter()
+            .map(|e| layout_v2::decode_compound_key(&e.key_bytes, key_len))
+            .collect::<Result<Vec<_>>>()?;
+        if outs.is_empty() || rev_raw.is_empty() {
+            return Ok(Vec::new());
+        }
+        let in_keys: Vec<CompoundKey> = rev_raw
+            .iter()
+            .map(|src| layout_v2::decode_compound_key(src, key_len))
+            .collect::<Result<Vec<_>>>()?;
+        let out_keys: Vec<Vec<u8>> = rev_raw
+            .iter()
+            .map(|src| layout_v2::encode_out_key_raw(table.id, layer, src))
+            .collect();
+        let raw_outs = self.idx_multi_get(table, &out_keys)?;
+        let mut ins: Vec<(CompoundKey, FxHashSet<CompoundKey>)> = Vec::with_capacity(in_keys.len());
+        for (u, opt_val) in in_keys.into_iter().zip(raw_outs) {
+            let mut u_out = FxHashSet::default();
+            if let Some(val_bytes) = opt_val {
+                let rec = layout_v2::V2VertexRecord::decode(&val_bytes)?;
+                for entry in rec.entries {
+                    u_out.insert(layout_v2::decode_compound_key(&entry.key_bytes, key_len)?);
+                }
+            }
+            ins.push((u, u_out));
+        }
+        let mut warm_keys: Vec<CompoundKey> = ins.iter().map(|(u, _)| u.clone()).collect();
+        warm_keys.extend(outs.iter().cloned());
+        if !warm_keys.is_empty() {
+            cache.ensure_keys(&warm_keys, orig, self)?;
+        }
+        let mut assigned: Vec<Option<(f64, CompoundKey)>> = vec![None; ins.len()];
+        for v in &outs {
+            if self.has_other_live_in(table, layer, v, &[node], true)? {
+                continue;
+            }
+            let mut best: Option<(f64, usize)> = None;
+            for (i, (u, u_out)) in ins.iter().enumerate() {
+                if assigned[i].is_some() || u == v || u_out.contains(v) {
+                    continue;
+                }
+                let d = cache.k_dist(u, v);
+                if best.is_none_or(|(bd, bi)| {
+                    OrderedFloat(d)
+                        .cmp(&OrderedFloat(bd))
+                        .then_with(|| u.cmp(&ins[bi].0))
+                        .is_lt()
+                }) {
+                    best = Some((d, i));
+                }
+            }
+            if let Some((d, i)) = best {
+                assigned[i] = Some((d, v.clone()));
+            }
+        }
+        for (i, (u, u_out)) in ins.iter().enumerate() {
+            if assigned[i].is_some() {
+                continue;
+            }
+            let mut best: Option<(f64, &CompoundKey)> = None;
+            for v in &outs {
+                if v == u || u_out.contains(v) {
+                    continue;
+                }
+                let d = cache.k_dist(u, v);
+                if best.is_none_or(|(bd, bv)| {
+                    OrderedFloat(d)
+                        .cmp(&OrderedFloat(bd))
+                        .then_with(|| v.cmp(bv))
+                        .is_lt()
+                }) {
+                    best = Some((d, v));
+                }
+            }
+            assigned[i] = best.map(|(d, v)| (d, v.clone()));
+        }
+        let mut plan = Vec::new();
+        for ((u, _), target) in ins.into_iter().zip(assigned) {
+            if let Some((dist, v)) = target {
+                plan.push((u, v, dist));
+            }
+        }
+        Ok(plan)
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub(super) fn hnsw_repair_before_remove(
         &mut self,
@@ -1572,6 +2241,7 @@ impl SessionTx<'_> {
                     &mut witnesses,
                     Some(&plan),
                     None,
+                    false,
                 )? {
                     degrees[from] -= 1;
                 } else {
@@ -2005,6 +2675,7 @@ mod tests {
                         &mut witnesses,
                         Some(&plan),
                         None,
+                        false,
                     )
                     .unwrap(),
                     expected,
@@ -2132,6 +2803,7 @@ mod tests {
                     &mut budget,
                     None,
                     None,
+                    false,
                 )
                 .unwrap_err();
             assert!(error.to_string().contains(reason), "{error:?}");
@@ -2200,7 +2872,7 @@ mod tests {
             .map(|id| (node(id), OrderedFloat(1.)))
             .collect();
         let greedy = tx
-            .hnsw_preserve_pruned_paths(&node(1), 0, table, &a, &PriorityQueue::new(), 2, None)
+            .hnsw_preserve_pruned_paths(&node(1), 0, table, &a, &PriorityQueue::new(), 2, None, false)
             .unwrap();
         assert!(greedy.get_priority(&node(0)).is_none());
         // A->N was validly removed via A->B->N. That decision leaves B
@@ -2214,7 +2886,7 @@ mod tests {
         )
         .unwrap();
         let error = tx
-            .hnsw_preserve_pruned_paths(&node(2), 0, table, &b, &PriorityQueue::new(), 2, None)
+            .hnsw_preserve_pruned_paths(&node(2), 0, table, &b, &PriorityQueue::new(), 2, None, false)
             .unwrap_err();
         assert!(format!("{error}").contains("insertion degree cap cannot preserve bypass paths"));
         // Undo A's choice. Keeping its new link instead allows A->B to
@@ -2236,6 +2908,7 @@ mod tests {
                 &PriorityQueue::new(),
                 2,
                 Some(&node(0)),
+                false,
             )
             .unwrap();
         assert!(alternative.get_priority(&node(2)).is_none());
@@ -2256,6 +2929,7 @@ mod tests {
                 &PriorityQueue::new(),
                 2,
                 Some(&node(0)),
+                false,
             )
             .unwrap();
         assert_eq!(last.len(), 2);
@@ -2348,6 +3022,7 @@ mod tests {
                 &PriorityQueue::new(),
                 2,
                 Some(&node(0)),
+                false,
             )
             .unwrap();
         assert_eq!(kept.len(), 2);
@@ -2412,6 +3087,7 @@ mod tests {
                 &mut witnesses,
                 None,
                 None,
+                false,
             )
             .unwrap());
         // 9999 is reachable only through excluded target 0. Retain that edge,
@@ -2429,6 +3105,7 @@ mod tests {
                 &PriorityQueue::new(),
                 2,
                 None,
+                false,
             )
             .unwrap();
         assert_eq!(kept.len(), 2);
@@ -2505,7 +3182,7 @@ mod tests {
             .collect();
         let before = table.scan_all(&tx).collect::<Result<Vec<_>>>().unwrap();
         let kept = tx
-            .hnsw_preserve_pruned_paths(&node(0), 0, table, &candidates, &preferred, 2, None)
+            .hnsw_preserve_pruned_paths(&node(0), 0, table, &candidates, &preferred, 2, None, false)
             .unwrap();
         assert_eq!(kept.len(), 2);
         assert!(kept.get_priority(&node(1)).is_some());
@@ -2528,6 +3205,7 @@ mod tests {
                 &mut budget,
                 None,
                 None,
+                false,
             )
             .unwrap_err();
         assert!(error.to_string().contains("witness adjacency rows"));
@@ -2541,7 +3219,7 @@ mod tests {
         )
         .unwrap();
         let error = tx
-            .hnsw_preserve_pruned_paths(&node(0), 0, table, &candidates, &preferred, 2, None)
+            .hnsw_preserve_pruned_paths(&node(0), 0, table, &candidates, &preferred, 2, None, false)
             .unwrap_err();
         assert!(error.to_string().contains("degree cap"));
     }
@@ -2599,7 +3277,7 @@ mod tests {
         .into_iter()
         .collect();
         let error = tx
-            .hnsw_preserve_pruned_paths(&node(0), 0, table, &candidates, &preferred, 2, None)
+            .hnsw_preserve_pruned_paths(&node(0), 0, table, &candidates, &preferred, 2, None, false)
             .unwrap_err();
         assert!(error.to_string().contains("degree cap"));
         // A surviving path through 1 now permits removal of the direct 0->2.
@@ -2616,7 +3294,7 @@ mod tests {
         )
         .unwrap();
         let kept = tx
-            .hnsw_preserve_pruned_paths(&node(0), 0, table, &candidates, &preferred, 2, None)
+            .hnsw_preserve_pruned_paths(&node(0), 0, table, &candidates, &preferred, 2, None, false)
             .unwrap();
         assert!(kept.get_priority(&node(1)).is_some() && kept.get_priority(&node(3)).is_some());
     }
@@ -2771,7 +3449,7 @@ mod tests {
                 .count();
             assert!(deg <= 2, "node {id} exceeded cap: {deg}");
             let has_in = rtx
-                .has_other_live_in(&table, 0, &node(id), &[])
+                .has_other_live_in(&table, 0, &node(id), &[], false)
                 .unwrap();
             assert!(has_in, "node {id} was orphaned on layer 0");
         }

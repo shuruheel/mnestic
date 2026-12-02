@@ -109,7 +109,7 @@ impl SessionTx<'_> {
     /// manifest. See the module docs for why this is in place rather than
     /// drop + recreate.
     pub(crate) fn reindex_relation(&mut self, rel_name: &str) -> Result<Vec<ReindexReport>> {
-        let rel_handle = self.get_relation(rel_name, true)?;
+        let mut rel_handle = self.get_relation(rel_name, true)?;
 
         let mut reports = vec![];
         if rel_handle.hnsw_indices.is_empty()
@@ -119,6 +119,11 @@ impl SessionTx<'_> {
             return Ok(reports);
         }
 
+        // Validate every HNSW manifest version before mutating anything.
+        for (_, manifest) in rel_handle.hnsw_indices.values() {
+            manifest.validate_layout_version()?;
+        }
+
         // The base rows, read once and shared by every index below.
         let mut base = TempCollector::default();
         for tuple in rel_handle.scan_all(self) {
@@ -126,10 +131,6 @@ impl SessionTx<'_> {
         }
         let tuples: Vec<Tuple> = base.into_iter().collect();
 
-        // Rebuild through the *same* per-row maintenance path `:put` uses, so a
-        // rebuilt index is byte-identical to an incrementally-maintained one.
-        // These builders resolve extractors/tokenizers/filters/permutations from
-        // the relation's stored manifests — no config is reconstructed anywhere.
         let hnsw_filters = Self::make_hnsw_filters(&rel_handle)?;
         let fts_lsh_processors = self.make_fts_lsh_processors(&rel_handle)?;
         let lsh_perms = self.make_lsh_hash_perms(&rel_handle);
@@ -154,25 +155,61 @@ impl SessionTx<'_> {
                 rows: tuples.len(),
             });
         }
-        for (name, (idx_handle, _)) in rel_handle.hnsw_indices.iter() {
+
+        // Upgrade HNSW indexes to layout v2 atomically inside this single write
+        // transaction: clear old rows, persist updated catalog metadata with
+        // `with_struct_map()`, and bulk-build directly into `self.store_tx`
+        // (`idx_handle.is_temp = false`) so any error or crash rolls back all
+        // three together (W3 / D5 §4.2, Owner Decision 3).
+        let mut upgraded_any_hnsw = false;
+        for (name, (idx_handle, manifest)) in rel_handle.hnsw_indices.iter_mut() {
             self.clear_index_relation(idx_handle)?;
+            if manifest.layout_version != crate::runtime::hnsw::HNSW_LAYOUT_V2 {
+                manifest.layout_version = crate::runtime::hnsw::HNSW_LAYOUT_V2;
+                upgraded_any_hnsw = true;
+            }
             reports.push(ReindexReport {
                 index: name.clone(),
                 kind: "hnsw",
                 rows: tuples.len(),
             });
         }
+        if upgraded_any_hnsw {
+            use crate::runtime::relation::RelationId;
+            use rmp_serde::Serializer;
+            use serde::Serialize;
 
-        for tuple in &tuples {
-            self.update_in_hnsw(&rel_handle, &mut stack, &hnsw_filters, tuple)?;
-            self.put_in_fts(&rel_handle, &mut stack, &fts_lsh_processors, tuple)?;
-            self.put_in_lsh(
+            let meta_key =
+                vec![DataValue::from(&rel_handle.name as &str)].encode_as_key(RelationId::SYSTEM);
+            let mut meta_val = vec![];
+            rel_handle
+                .serialize(&mut Serializer::new(&mut meta_val).with_struct_map())
+                .unwrap();
+            self.store_tx.put(&meta_key, &meta_val)?;
+        }
+        for (name, (idx_handle, manifest)) in rel_handle.hnsw_indices.iter() {
+            let mut live_idx = idx_handle.clone();
+            live_idx.is_temp = false;
+            self.hnsw_build_index(
+                manifest,
                 &rel_handle,
-                &mut stack,
-                &fts_lsh_processors,
-                tuple,
-                &lsh_perms,
+                &live_idx,
+                hnsw_filters.get(name),
+                &tuples,
             )?;
+        }
+
+        if !rel_handle.fts_indices.is_empty() || !rel_handle.lsh_indices.is_empty() {
+            for tuple in &tuples {
+                self.put_in_fts(&rel_handle, &mut stack, &fts_lsh_processors, tuple)?;
+                self.put_in_lsh(
+                    &rel_handle,
+                    &mut stack,
+                    &fts_lsh_processors,
+                    tuple,
+                    &lsh_perms,
+                )?;
+            }
         }
 
         // Re-derive the BM25 corpus counter from the index we just built.

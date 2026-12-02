@@ -640,6 +640,100 @@ impl RelationHandle {
         }
     }
 
+    /// Raw-key variant of `get_current_batch` for HNSW layout v2: accepts
+    /// pre-encoded memcmp base tuple keys (without `RelationId`), avoiding
+    /// `DataValue` decode/re-encode on the search hot path.
+    #[inline]
+    pub(crate) fn get_current_batch_raw(
+        &self,
+        tx: &SessionTx<'_>,
+        raw_tuple_keys: &[&[u8]],
+    ) -> Result<Vec<Option<Tuple>>> {
+        if raw_tuple_keys.is_empty() {
+            return Ok(Vec::new());
+        }
+        if !self.is_tt_only() {
+            if raw_tuple_keys.len() == 1 {
+                let mut key_data =
+                    Vec::with_capacity(ENCODED_KEY_MIN_LEN + raw_tuple_keys[0].len());
+                key_data.extend_from_slice(&self.id.0.to_be_bytes());
+                key_data.extend_from_slice(raw_tuple_keys[0]);
+                let v = if self.is_temp {
+                    tx.temp_store_tx.get(&key_data, false)?
+                } else {
+                    tx.store_tx.get(&key_data, false)?
+                };
+                let t = v
+                    .map(|val| try_decode_tuple_from_kv(&key_data, &val, Some(self.arity())))
+                    .transpose()?;
+                return Ok(vec![t]);
+            }
+            let encoded: Vec<Vec<u8>> = raw_tuple_keys
+                .iter()
+                .map(|raw| {
+                    let mut buf = Vec::with_capacity(ENCODED_KEY_MIN_LEN + raw.len());
+                    buf.extend_from_slice(&self.id.0.to_be_bytes());
+                    buf.extend_from_slice(raw);
+                    buf
+                })
+                .collect();
+            let raw = if self.is_temp {
+                tx.temp_store_tx.multi_get(&encoded, false)?
+            } else {
+                tx.store_tx.multi_get(&encoded, false)?
+            };
+            return raw
+                .into_iter()
+                .zip(encoded.iter())
+                .map(|(v, k)| {
+                    v.map(|val| try_decode_tuple_from_kv(k, &val, Some(self.arity())))
+                        .transpose()
+                })
+                .collect();
+        }
+        use crate::data::memcmp::MemCmpEncoder;
+        let valid_at = crate::data::functions::MAX_VALIDITY_TS;
+        if raw_tuple_keys.len() == 1 {
+            let mut lower = Vec::with_capacity(ENCODED_KEY_MIN_LEN + raw_tuple_keys[0].len());
+            lower.extend_from_slice(&self.id.0.to_be_bytes());
+            lower.extend_from_slice(raw_tuple_keys[0]);
+            let mut upper = Vec::with_capacity(lower.len() + 1);
+            upper.extend_from_slice(&lower);
+            upper.encode_datavalue(&DataValue::Bot);
+            let t = if self.is_temp {
+                tx.temp_store_tx
+                    .range_skip_scan_tuple(&lower, &upper, valid_at)
+                    .next()
+                    .transpose()?
+            } else {
+                tx.store_tx
+                    .range_skip_scan_tuple(&lower, &upper, valid_at)
+                    .next()
+                    .transpose()?
+            };
+            return Ok(vec![t]);
+        }
+        let bounds: Vec<(Vec<u8>, Vec<u8>)> = raw_tuple_keys
+            .iter()
+            .map(|raw| {
+                let mut lower = Vec::with_capacity(ENCODED_KEY_MIN_LEN + raw.len());
+                lower.extend_from_slice(&self.id.0.to_be_bytes());
+                lower.extend_from_slice(raw);
+                let mut upper = Vec::with_capacity(lower.len() + 1);
+                upper.extend_from_slice(&lower);
+                upper.encode_datavalue(&DataValue::Bot);
+                (lower, upper)
+            })
+            .collect();
+        let rel_upper = Tuple::default().encode_as_key(self.id.next());
+        if self.is_temp {
+            tx.temp_store_tx
+                .multi_skip_first(&rel_upper, &bounds, valid_at)
+        } else {
+            tx.store_tx.multi_skip_first(&rel_upper, &bounds, valid_at)
+        }
+    }
+
     /// Current-belief corpus for search builds and exact-search fallback.
     pub(crate) fn scan_current<'a>(&self, tx: &'a SessionTx<'_>) -> Box<dyn Iterator<Item = Result<Tuple>> + 'a> {
         if self.is_tt_only() {
@@ -1901,6 +1995,7 @@ impl<'a> SessionTx<'a> {
             index_filter: config.index_filter.clone(),
             extend_candidates: config.extend_candidates,
             keep_pruned_connections: config.keep_pruned_connections,
+            layout_version: crate::runtime::hnsw::default_new_hnsw_layout_version(),
         };
 
         let filter = if let Some(f_code) = &manifest.index_filter {

@@ -159,8 +159,10 @@ impl SessionTx<'_> {
                 for (index, _) in rebuilt.fts_indices.values_mut() {
                     *index = self.reserve_detached_index(index)?;
                 }
-                for (index, _) in rebuilt.hnsw_indices.values_mut() {
+                for (index, manifest) in rebuilt.hnsw_indices.values_mut() {
+                    manifest.validate_layout_version()?;
                     *index = self.reserve_detached_index(index)?;
+                    manifest.layout_version = crate::runtime::hnsw::HNSW_LAYOUT_V2;
                 }
                 for (index, inverse, _) in rebuilt.lsh_indices.values_mut() {
                     *index = self.reserve_detached_index(index)?;
@@ -576,7 +578,7 @@ impl<'s, S: Storage<'s>> Db<S> {
                     }
                     let graph = builder.build(manifest, build_threads());
                     poison.check()?;
-                    let arena = SessionTx::hnsw_serialise_graph_sorted(&build, index, graph)?;
+                    let arena = SessionTx::hnsw_serialise_graph_sorted(manifest, &build, index, graph)?;
                     poison.check()?;
                     self.db.ingest_sorted(Box::new(arena.iter_owned()))?;
                 }
