@@ -1,6 +1,9 @@
 # Filtered ranked full-text retrieval
 
-Status: **DRAFT v6, 2026-12-02. Two external review rounds folded.**
+Status: **APPROVED v6, 2026-12-02.** The owner delegated approval that day on the
+condition that the accepted recommendations of the Codex and Gemini reviews were in the
+text; after three rounds they are. Batches 0–2 may start; Batch 4 needs its own reviewed
+design addendum first (D5).
 Covers mnestic and its adoption in mindgraph-rs. Roadmap row: MNESTIC-ROADMAP E7.
 
 Provenance:
@@ -20,7 +23,10 @@ Provenance:
   All folded in v5.
 - Confirmation round on v5 (2026-12-02, same reviewers): Gemini "approve with changes"
   (5 changes); Codex "do not approve" (1 blocker, 8 major, all on v5's new text). All
-  folded in v6; the record is at the end.
+  folded in v6.
+- Final round on v6 (2026-12-02): Gemini "approve", no blockers; Codex "approve with
+  changes", one blocker with three text changes, made as written. The record is at the
+  end.
 
 ## Problem
 
@@ -219,8 +225,12 @@ Seam: `query_fts_search` in rs `cozo.rs`; it serves every caller in S3.
   `max(score)` is among the `limit` best of the atom that gives its maximum, so it is
   returned with its true score; every other node is returned with a score no higher than
   its true one. The result is therefore the top `limit` of the full eligible ranking on
-  that snapshot. It equals today's result except where today's cut at 1,000 hits removed
-  eligible nodes (I4); there the new result is the correct one.
+  that snapshot. For a scope resolved by this call, `include_chunks` is derived from the
+  atoms' effective type condition: a present `node_types` takes precedence over
+  `node_type`, an empty list admits every type, and `exclude_node_types` still applies
+  (today's helper combines the two fields, `src/query.rs:341`, and can leave chunks out of
+  a scope whose search admits them). I4 states the permitted differences from today's
+  query.
 - **Residual 1, scopes this path cannot make exact.** Two cases keep today's query
   unchanged (`k = max(limit, 1000)`, candidates as today, post-join scope rules): any
   `ScopedUids::Broad` (project documents, spaces, or their intersection above the
@@ -392,8 +402,10 @@ bound, and when it is rebuilt, and must store (tf, length) summaries, never scor
 - I4. Outside Residual 1 (unscoped, or an exact scope resolved on the search's snapshot),
   `query_fts_search` returns the top `limit` of the full eligible ranking on that snapshot
   (`max(score)` over the enabled indexes; `score DESC, uid ASC`), before S22's
-  post-storage filters. It differs from the result at k = 1000 only where that cut removed
-  eligible nodes. Inside Residual 1 the query and its results are today's.
+  post-storage filters. A difference from today's query must trace to an eligible hit that
+  its per-atom cut at 1,000 removed, or to a chunk its scope resolver left out although
+  the effective type condition admits it. Inside Residual 1 the query and its results are
+  today's.
 - I5. A search that runs the fused path (a query vector is given and embeddings are
   configured) is unchanged by Batches 1–2 with `MINDGRAPH_HYBRID_TYPE_CANDIDATES` off and
   the depth at 1000. A search that falls back to `query_fts_search`, and whatever a context
@@ -446,8 +458,11 @@ is timed in its own pass, at the storage level and through the endpoint separate
   reported per case.
 - A6 (rs, on the owner's-graph copy): every test-set query through `query_fts_search`
   returns the top `limit` of the full eligible ranking (I4), computed by the exhaustive
-  path at unbounded depth over an independently computed eligible set; differences from
-  today's k = 1000 are listed and each traced to a hit the cut removed. Covered:
+  path at unbounded depth over an independently computed eligible set; each difference
+  from today's query is traced to one of I4's two causes. In a separate fixture, a search
+  of a space holding one live matching chunk, with no exclusions and no scope passed in,
+  returns that chunk both for `node_types: Some([])` and for `node_type: Person` with
+  `node_types: Some([Chunk])`. Covered:
   `node_type`, `node_types` (within and above `N`, and empty), `layer`, `min_score`,
   limit 0, and an exact scope resolved by the call. Under Residual 1 (Broad scope, or an
   exact scope passed in) results equal today's query, and their gap to the full ranking is
@@ -554,6 +569,29 @@ Still the owner's to rule, when the evidence exists: turning D4a on by default i
 is reached; a depth cap or an exact vector leg for the source-text search (gate 1's
 reported arms); moving the depth to 300 (D4b).
 
+## Notes for implementation review
+
+From the final round; none changes a decision.
+
+- D1: the key-type property test also covers tuple-typed and nullable key columns.
+- D2: `apply_as_of_default` runs before `normalize`, so the evaluated lookup target is
+  carried from the first to the second (for example by rewriting the option to a
+  constant).
+- D3: Residual 1 is keyed on a passed-in `Exact` or `Broad` scope, not on
+  `resolved_scope.is_some()` (unscoped `/retrieve text` requests pass `Some(Unscoped)`,
+  `mindgraph-server/src/lib.rs:2386-2389`); a type set and an exact scope resolved on the
+  snapshot are intersected before `candidates:`; the snapshot closes before rows are
+  hydrated.
+- D4a: the `explain` branch hydrates rows itself and must also close the snapshot first;
+  the identifier lookup clones the source-text options (`ingestion.rs:14456-14458`), so
+  decide whether it inherits `type_candidates`; under a time filter a deeper chunk
+  ranking can replace an in-window chunk by a higher-scoring one outside the window,
+  which gate 1's chunk count would show.
+- A4: assert the returned rows in the large-`k` case (the `i64` to `usize` cast truncates
+  on 32-bit targets). A8: capture the in-flight ranked uids before hydration in the
+  tombstone case; check revocation of the best member of a passed-in exact scope under
+  Residual 1.
+
 ## Review record
 
 **v1–v3 panels (2026-12-01).** Folded in v2: memory-budget plumbing (`Poison` threaded
@@ -645,3 +683,10 @@ in v6:
 - A8's snapshot tests placed the write between requests (Codex, finding 2 status): A8.
 
 Rejected: none.
+
+**Final round on v6 (2026-12-02).** Gemini: all resolved, no new blocker, "approve".
+Codex: its nine round-2 findings resolved; one new blocker, an existing scope-resolver
+case that D3's exactness claim exposed (`include_chunks` ignores the precedence of
+`node_types`, so an exact scope can omit chunks the search admits); "approve with
+changes". Its three text changes are in D3, I4 and A6 as written. Both reviewers'
+remaining remarks are under "Notes for implementation review".
