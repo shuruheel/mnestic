@@ -638,6 +638,62 @@ impl<'r, 's> VectorCache<'r, 's> {
             },
         }
     }
+
+    /// Distance from query `f32` slice `q_slice` (with precomputed `q_norm_sq`)
+    /// to an aligned `f32` slice `b_slice`, using W1's fused kernels with the
+    /// same widened-`f64` overflow fallback as [`Self::dist_with_norm`].
+    #[inline]
+    fn dist_f32_slice_with_norm(&self, q_slice: &[f32], q_norm_sq: f64, b_slice: &[f32]) -> f64 {
+        count(Counter::HnswDist, 1);
+        match self.distance {
+            HnswDistance::L2 => kernels::l2_sq_f32(q_slice, b_slice) as f64,
+            HnswDistance::InnerProduct => 1.0 - kernels::dot_f32(q_slice, b_slice) as f64,
+            HnswDistance::Cosine => {
+                let (dot, b_norm) = kernels::dot_and_norm_f32(q_slice, b_slice);
+                let dot_f64 = dot as f64;
+                let b_norm_f64 = b_norm as f64;
+                if q_norm_sq.is_finite() && b_norm_f64.is_finite() && dot_f64.is_finite() {
+                    cosine_distance(q_norm_sq, b_norm_f64, dot_f64)
+                } else {
+                    let (mut dot_w, mut a_w, mut b_w) = (0.0f64, 0.0f64, 0.0f64);
+                    for (&x, &y) in q_slice.iter().zip(b_slice.iter()) {
+                        let xf = x as f64;
+                        let yf = y as f64;
+                        dot_w += xf * yf;
+                        a_w += xf * xf;
+                        b_w += yf * yf;
+                    }
+                    cosine_distance(a_w, b_w, dot_w)
+                }
+            }
+        }
+    }
+
+    /// Distance from query `f64` slice `q_slice` (with precomputed `q_norm_sq`)
+    /// to an aligned `f64` slice `b_slice`, using W1's fused kernels.
+    #[inline]
+    fn dist_f64_slice_with_norm(&self, q_slice: &[f64], q_norm_sq: f64, b_slice: &[f64]) -> f64 {
+        count(Counter::HnswDist, 1);
+        match self.distance {
+            HnswDistance::L2 => kernels::l2_sq_f64(q_slice, b_slice),
+            HnswDistance::InnerProduct => 1.0 - kernels::dot_f64(q_slice, b_slice),
+            HnswDistance::Cosine => {
+                let (dot, b_norm) = kernels::dot_and_norm_f64(q_slice, b_slice);
+                if q_norm_sq.is_finite() && b_norm.is_finite() && dot.is_finite() {
+                    cosine_distance(q_norm_sq, b_norm, dot)
+                } else {
+                    let (mut dot_w, mut a_w, mut b_w) = (0.0f64, 0.0f64, 0.0f64);
+                    for (&x, &y) in q_slice.iter().zip(b_slice.iter()) {
+                        dot_w += x * y;
+                        a_w += x * x;
+                        b_w += y * y;
+                    }
+                    cosine_distance(a_w, b_w, dot_w)
+                }
+            }
+        }
+    }
+
     fn v_dist(&self, v: &Vector, key: &CompoundKey) -> f64 {
         let v2 = self.cache.get(key).unwrap();
         self.dist(v, v2)
@@ -3300,60 +3356,173 @@ impl SessionTx<'_> {
                 .expect("as-of exact scan either succeeds or returns an error"));
         }
 
+        let mut pending_selected: Vec<(CompoundKey, f64)> = Vec::new();
         let mut found_nn: PriorityQueue<CompoundKey, OrderedFloat<f64>> = if is_v2 {
-            let Some((bottom_level, ep_bytes, ep_tlen, _ep_key)) =
-                self.hnsw_find_entry_point_v2(&config.base_handle, &config.idx_handle)?
-            else {
-                return Ok(vec![]);
+            // Step 1 (W4): When deferred_maintenance is enabled, scan PENDING in
+            // one sequential range visit, scoring inline vectors with W1's fused
+            // kernels and collecting suppressed base keys.
+            let mut suppressed_base_keys: FxHashSet<Vec<u8>> = FxHashSet::default();
+            if config.manifest.deferred_maintenance {
+                let (pend_lo, pend_hi) = layout_v2::encode_all_pending_bounds(config.idx_handle.id);
+                let q_norm_sq = vec_cache.vec_norm_sq(&q);
+                let q_f32 = match &q {
+                    Vector::F32(a) => Some(a.as_slice().map(|s| s.to_vec()).unwrap_or_else(|| a.to_vec())),
+                    Vector::F64(_) => None,
+                };
+                let q_f64 = match &q {
+                    Vector::F64(a) => Some(a.as_slice().map(|s| s.to_vec()).unwrap_or_else(|| a.to_vec())),
+                    Vector::F32(_) => None,
+                };
+                let mut scratch_f32: Vec<f32> = if q_f32.is_some() {
+                    vec![0.0f32; config.manifest.vec_dim]
+                } else {
+                    Vec::new()
+                };
+                let mut scratch_f64: Vec<f64> = if q_f64.is_some() {
+                    vec![0.0f64; config.manifest.vec_dim]
+                } else {
+                    Vec::new()
+                };
+                let unfiltered = filter_bytecode.is_none();
+                let mut pending_heap: PriorityQueue<(Vec<u8>, usize, i32), OrderedFloat<f64>> =
+                    PriorityQueue::new();
+                let mut pending_all: Vec<(Vec<u8>, usize, i32, f64)> = Vec::new();
+
+                self.idx_range_visit(&config.idx_handle, &pend_lo, &pend_hi, &mut |k, v| {
+                    let raw_tk = layout_v2::split_pending_key(k)?;
+                    suppressed_base_keys.insert(raw_tk.to_vec());
+                    let borrowed = layout_v2::V2PendingBorrowed::decode(
+                        v,
+                        config.manifest.dtype,
+                        config.manifest.vec_dim,
+                    )?;
+                    if matches!(borrowed, layout_v2::V2PendingBorrowed::Upsert { .. }) {
+                        for (field, sub_idx, raw_vec) in borrowed.iter_upsert_entries() {
+                            let dist = if let Some(ref qs) = q_f32 {
+                                layout_v2::copy_le_bytes_to_f32(raw_vec, &mut scratch_f32);
+                                vec_cache.dist_f32_slice_with_norm(qs, q_norm_sq, &scratch_f32)
+                            } else {
+                                let qs = q_f64.as_ref().unwrap();
+                                layout_v2::copy_le_bytes_to_f64(raw_vec, &mut scratch_f64);
+                                vec_cache.dist_f64_slice_with_norm(qs, q_norm_sq, &scratch_f64)
+                            };
+                            if let Some(r) = config.radius {
+                                if dist > r {
+                                    continue;
+                                }
+                            }
+                            if unfiltered {
+                                if pending_heap.len() < config.k
+                                    || pending_heap.peek().is_none_or(|(_, OrderedFloat(f))| {
+                                        distance_is_closer(dist, *f)
+                                    })
+                                {
+                                    pending_heap.push(
+                                        (raw_tk.to_vec(), field, sub_idx),
+                                        OrderedFloat(dist),
+                                    );
+                                    if pending_heap.len() > config.k {
+                                        pending_heap.pop();
+                                    }
+                                }
+                            } else {
+                                pending_all.push((raw_tk.to_vec(), field, sub_idx, dist));
+                            }
+                        }
+                    }
+                    Ok(true)
+                })?;
+
+                let key_len = config.base_handle.index_key_len();
+                if unfiltered {
+                    pending_selected.reserve(pending_heap.len());
+                    for ((raw_tk, field, sub_idx), OrderedFloat(dist)) in pending_heap.into_iter() {
+                        let tk = layout_v2::decode_tuple_key(&raw_tk, key_len)?;
+                        pending_selected.push(((tk, field, sub_idx), dist));
+                    }
+                } else {
+                    pending_selected.reserve(pending_all.len());
+                    for (raw_tk, field, sub_idx, dist) in pending_all {
+                        let tk = layout_v2::decode_tuple_key(&raw_tk, key_len)?;
+                        pending_selected.push(((tk, field, sub_idx), dist));
+                    }
+                }
+            }
+
+            let suppressed_opt = if suppressed_base_keys.is_empty() {
+                None
+            } else {
+                Some(&suppressed_base_keys)
             };
-            vec_cache.ensure_raw_keys(
-                &[(ep_bytes.clone(), ep_tlen)],
-                &config.base_handle,
-                self,
-            )?;
-            let q_norm_sq = vec_cache.vec_norm_sq(&q);
-            let ep_distance = vec_cache.v_dist_raw_with_norm(&q, q_norm_sq, &ep_bytes);
-            let mut raw_nn = PriorityQueue::new();
-            raw_nn.push((ep_bytes, ep_tlen), OrderedFloat(ep_distance));
-            for current_level in bottom_level..0 {
+
+            // Step 2: Suppressed-aware HNSW v2 graph search.
+            // Bypass all early-return sites whenever `!pending_selected.is_empty()`.
+            if let Some((bottom_level, ep_bytes, ep_tlen, _ep_key)) =
+                self.hnsw_find_entry_point_v2(&config.base_handle, &config.idx_handle)?
+            {
+                let ep_is_suppressed = suppressed_opt
+                    .is_some_and(|s| s.contains(&ep_bytes[..ep_tlen as usize]));
+                let mut raw_nn = PriorityQueue::new();
+                let mut carry_seed_suppressed = if ep_is_suppressed {
+                    Some(ep_bytes)
+                } else {
+                    vec_cache.ensure_raw_keys(
+                        &[(ep_bytes.clone(), ep_tlen)],
+                        &config.base_handle,
+                        self,
+                    )?;
+                    let q_norm_sq = vec_cache.vec_norm_sq(&q);
+                    let ep_distance = vec_cache.v_dist_raw_with_norm(&q, q_norm_sq, &ep_bytes);
+                    raw_nn.push((ep_bytes, ep_tlen), OrderedFloat(ep_distance));
+                    None
+                };
+                for current_level in bottom_level..0 {
+                    self.hnsw_search_level_v2(
+                        &q,
+                        1,
+                        current_level,
+                        &config.base_handle,
+                        &config.idx_handle,
+                        &mut raw_nn,
+                        &mut vec_cache,
+                        suppressed_opt,
+                        carry_seed_suppressed.clone(),
+                    )?;
+                    if !raw_nn.is_empty() {
+                        carry_seed_suppressed = None;
+                    }
+                }
                 self.hnsw_search_level_v2(
                     &q,
-                    1,
-                    current_level,
+                    config.ef,
+                    0,
                     &config.base_handle,
                     &config.idx_handle,
                     &mut raw_nn,
                     &mut vec_cache,
-                    None,
-                    None,
+                    suppressed_opt,
+                    carry_seed_suppressed,
                 )?;
-            }
-            self.hnsw_search_level_v2(
-                &q,
-                config.ef,
-                0,
-                &config.base_handle,
-                &config.idx_handle,
-                &mut raw_nn,
-                &mut vec_cache,
-                None,
-                None,
-            )?;
-            if raw_nn.is_empty() {
-                return Ok(vec![]);
-            }
-            if config.filter.is_none() {
-                while raw_nn.len() > config.k {
-                    raw_nn.pop();
+                if raw_nn.is_empty() && pending_selected.is_empty() {
+                    return Ok(vec![]);
                 }
+                if config.filter.is_none() {
+                    while raw_nn.len() > config.k {
+                        raw_nn.pop();
+                    }
+                }
+                let key_len = config.base_handle.index_key_len();
+                let mut decoded_nn = PriorityQueue::with_capacity(raw_nn.len());
+                for ((raw_ck, _), dist) in raw_nn.into_iter() {
+                    let ck = layout_v2::decode_compound_key(&raw_ck, key_len)?;
+                    decoded_nn.push(ck, dist);
+                }
+                decoded_nn
+            } else if pending_selected.is_empty() {
+                return Ok(vec![]);
+            } else {
+                PriorityQueue::new()
             }
-            let key_len = config.base_handle.index_key_len();
-            let mut decoded_nn = PriorityQueue::with_capacity(raw_nn.len());
-            for ((raw_ck, _), dist) in raw_nn.into_iter() {
-                let ck = layout_v2::decode_compound_key(&raw_ck, key_len)?;
-                decoded_nn.push(ck, dist);
-            }
-            decoded_nn
         } else {
             let ep_res = config
                 .idx_handle
@@ -3408,7 +3577,7 @@ impl SessionTx<'_> {
             v1_nn
         };
 
-        if found_nn.is_empty() {
+        if found_nn.is_empty() && pending_selected.is_empty() {
             return Ok(vec![]);
         }
 
@@ -3418,7 +3587,8 @@ impl SessionTx<'_> {
             }
         }
 
-        let mut selected: Vec<(CompoundKey, f64)> = Vec::with_capacity(found_nn.len());
+        let mut selected: Vec<(CompoundKey, f64)> =
+            Vec::with_capacity(found_nn.len() + pending_selected.len());
         while let Some((cand_key, OrderedFloat(distance))) = found_nn.pop() {
             if let Some(r) = config.radius {
                 if distance > r {
@@ -3427,8 +3597,20 @@ impl SessionTx<'_> {
             }
             selected.push((cand_key, distance));
         }
-        // Ascending distance order before batch fetching base rows.
-        selected.reverse();
+        if pending_selected.is_empty() {
+            // Ascending distance order before batch fetching base rows.
+            selected.reverse();
+        } else {
+            selected.extend(pending_selected);
+            selected.sort_by(|a, b| {
+                OrderedFloat(a.1)
+                    .cmp(&OrderedFloat(b.1))
+                    .then_with(|| a.0.cmp(&b.0))
+            });
+            if filter_bytecode.is_none() {
+                selected.truncate(config.k);
+            }
+        }
 
         let key_slices: Vec<&[DataValue]> =
             selected.iter().map(|(k, _)| k.0.as_slice()).collect();
