@@ -159,6 +159,8 @@ pub struct HnswIndexConfig {
     /// On-disk graph layout: `Some(1)` per-edge rows, `Some(2)` packed
     /// adjacency, `None` the engine default (2 since 0.21.0).
     pub layout_version: Option<u8>,
+    pub deferred_maintenance: bool,
+    pub pending_cap: u32,
 }
 
 #[derive(
@@ -776,6 +778,8 @@ pub(crate) fn parse_sys(
                     let mut extend_candidates = false;
                     let mut keep_pruned_connections = false;
                     let mut layout_version = None;
+                    let mut deferred_maintenance = false;
+                    let mut pending_cap_opt: Option<u32> = None;
 
                     for opt_pair in inner {
                         let mut opt_inner = opt_pair.into_inner();
@@ -858,6 +862,34 @@ pub(crate) fn parse_sys(
                                 );
                                 layout_version = Some(v as u8);
                             }
+                            "deferred_maintenance" => {
+                                deferred_maintenance = match opt_val.as_str().trim() {
+                                    "true" => true,
+                                    "false" => false,
+                                    _ => {
+                                        return Err(miette!(
+                                            "Invalid deferred_maintenance: {} (expected true or false)",
+                                            opt_val_str
+                                        ));
+                                    }
+                                };
+                            }
+                            "pending_cap" => {
+                                let v = build_expr(opt_val, param_pool)?
+                                    .eval_to_const()?
+                                    .get_int()
+                                    .ok_or_else(|| {
+                                        miette!("Invalid pending_cap: {}", opt_val_str)
+                                    })?;
+                                ensure!(
+                                    v > 0
+                                        && v <= crate::runtime::hnsw::HNSW_MAX_PENDING_CAP as i64,
+                                    "Invalid pending_cap: {} (must be between 1 and {})",
+                                    v,
+                                    crate::runtime::hnsw::HNSW_MAX_PENDING_CAP
+                                );
+                                pending_cap_opt = Some(v as u32);
+                            }
                             _ => return Err(miette!("Invalid option: {}", opt_name.as_str())),
                         }
                     }
@@ -867,6 +899,14 @@ pub(crate) fn parse_sys(
                     if m_neighbours == 0 {
                         bail!("m_neighbours must be set");
                     }
+                    if !deferred_maintenance && pending_cap_opt.is_some() {
+                        bail!("pending_cap cannot be set unless deferred_maintenance is true");
+                    }
+                    let pending_cap = if deferred_maintenance {
+                        pending_cap_opt.unwrap_or(crate::runtime::hnsw::HNSW_DEFAULT_PENDING_CAP)
+                    } else {
+                        0
+                    };
                     SysOp::CreateVectorIndex(HnswIndexConfig {
                         base_relation: SmartString::from(rel.as_str()),
                         index_name: SmartString::from(name.as_str()),
@@ -880,6 +920,8 @@ pub(crate) fn parse_sys(
                         extend_candidates,
                         keep_pruned_connections,
                         layout_version,
+                        deferred_maintenance,
+                        pending_cap,
                     })
                 }
                 Rule::index_drop => {

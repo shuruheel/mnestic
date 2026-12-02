@@ -65,6 +65,38 @@ impl Drop for TestHnswLayoutGuard {
     }
 }
 
+pub(crate) const HNSW_DEFAULT_PENDING_CAP: u32 = 512;
+pub(crate) const HNSW_MAX_PENDING_CAP: u32 = 4096;
+
+/// Returns `Some(version)` when an explicit layout version override is active
+/// (test thread-local override or `MNESTIC_HNSW_LAYOUT_V2` / `MNESTIC_HNSW_LAYOUT_VERSION`),
+/// or `None` when no explicit override is set.
+pub(crate) fn explicit_new_hnsw_layout_version() -> Option<u8> {
+    #[cfg(test)]
+    if let Some(v) = TEST_NEW_HNSW_LAYOUT_OVERRIDE.with(|c| c.get()) {
+        return Some(v);
+    }
+    if let Ok(val) = std::env::var("MNESTIC_HNSW_LAYOUT_V2") {
+        let v = val.trim().to_ascii_lowercase();
+        if matches!(v.as_str(), "1" | "true" | "yes" | "on" | "v2") {
+            return Some(HNSW_LAYOUT_V2);
+        }
+        if matches!(v.as_str(), "0" | "false" | "no" | "off" | "v1") {
+            return Some(HNSW_LAYOUT_V1);
+        }
+    }
+    if let Ok(val) = std::env::var("MNESTIC_HNSW_LAYOUT_VERSION") {
+        let v = val.trim().to_ascii_lowercase();
+        if matches!(v.as_str(), "2" | "v2") {
+            return Some(HNSW_LAYOUT_V2);
+        }
+        if matches!(v.as_str(), "1" | "v1") {
+            return Some(HNSW_LAYOUT_V1);
+        }
+    }
+    None
+}
+
 /// Default on-disk layout version for newly created HNSW indexes.
 ///
 /// v2 (packed adjacency) since 0.21.0, when the W3 benchmark gate passed.
@@ -73,29 +105,7 @@ impl Drop for TestHnswLayoutGuard {
 /// testing and comparison (spec `hnsw-layout-v2.md` §7 ruling); existing
 /// indexes keep the layout they were built with until `::reindex`.
 pub(crate) fn default_new_hnsw_layout_version() -> u8 {
-    #[cfg(test)]
-    if let Some(v) = TEST_NEW_HNSW_LAYOUT_OVERRIDE.with(|c| c.get()) {
-        return v;
-    }
-    if let Ok(val) = std::env::var("MNESTIC_HNSW_LAYOUT_V2") {
-        let v = val.trim().to_ascii_lowercase();
-        if matches!(v.as_str(), "1" | "true" | "yes" | "on" | "v2") {
-            return HNSW_LAYOUT_V2;
-        }
-        if matches!(v.as_str(), "0" | "false" | "no" | "off" | "v1") {
-            return HNSW_LAYOUT_V1;
-        }
-    }
-    if let Ok(val) = std::env::var("MNESTIC_HNSW_LAYOUT_VERSION") {
-        let v = val.trim().to_ascii_lowercase();
-        if matches!(v.as_str(), "2" | "v2") {
-            return HNSW_LAYOUT_V2;
-        }
-        if matches!(v.as_str(), "1" | "v1") {
-            return HNSW_LAYOUT_V1;
-        }
-    }
-    HNSW_LAYOUT_V2
+    explicit_new_hnsw_layout_version().unwrap_or(HNSW_LAYOUT_V2)
 }
 
 #[derive(Debug, Clone, PartialEq, serde_derive::Serialize, serde_derive::Deserialize)]
@@ -121,6 +131,15 @@ pub(crate) struct HnswIndexManifest {
     /// rescues a missing trailing element (see `RelationHandle::tt_gc_floor`).
     #[serde(default = "default_hnsw_layout_v1")]
     pub(crate) layout_version: u8,
+    /// Opt-in deferred HNSW maintenance (W4 / D6). Off by default.
+    /// MUST stay trailing after `layout_version` (persisted-struct rule).
+    #[serde(default)]
+    pub(crate) deferred_maintenance: bool,
+    /// Maximum pending base-row records before writers fall back synchronously.
+    /// Ignored (treated as 0) when `deferred_maintenance == false`.
+    /// MUST stay trailing after `deferred_maintenance` (persisted-struct rule).
+    #[serde(default)]
+    pub(crate) pending_cap: u32,
 }
 
 impl HnswIndexManifest {
@@ -145,8 +164,32 @@ impl HnswIndexManifest {
     }
 
     #[inline]
-    pub(crate) fn is_layout_v2(&self) -> Result<bool> {
+    pub(crate) fn validate_deferred_config(&self) -> Result<()> {
         self.validate_layout_version()?;
+        if !self.deferred_maintenance {
+            return Ok(());
+        }
+        if self.layout_version != HNSW_LAYOUT_V2 {
+            bail!("deferred_maintenance requires HNSW layout v2");
+        }
+        if self.pending_cap == 0 || self.pending_cap > HNSW_MAX_PENDING_CAP {
+            bail!(
+                "invalid HNSW pending_cap {} (must be between 1 and {})",
+                self.pending_cap,
+                HNSW_MAX_PENDING_CAP
+            );
+        }
+        Ok(())
+    }
+
+    #[inline]
+    pub(crate) fn drain_trigger(&self) -> u32 {
+        (self.pending_cap / 2).max(1)
+    }
+
+    #[inline]
+    pub(crate) fn is_layout_v2(&self) -> Result<bool> {
+        self.validate_deferred_config()?;
         Ok(self.layout_version == HNSW_LAYOUT_V2)
     }
 
