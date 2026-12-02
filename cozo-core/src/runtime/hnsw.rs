@@ -172,6 +172,7 @@ pub(crate) mod kernels;
 pub(crate) mod layout_v2;
 mod repair;
 mod v2_ops;
+pub(crate) mod verify;
 pub(crate) use repair::PrecomputedLayerRemoval;
 
 pub(crate) type CompoundKey = (Tuple, usize, i32);

@@ -159,8 +159,10 @@ impl SessionTx<'_> {
                 for (index, _) in rebuilt.fts_indices.values_mut() {
                     *index = self.reserve_detached_index(index)?;
                 }
-                for (index, _) in rebuilt.hnsw_indices.values_mut() {
+                for (index, manifest) in rebuilt.hnsw_indices.values_mut() {
+                    manifest.validate_layout_version()?;
                     *index = self.reserve_detached_index(index)?;
+                    manifest.layout_version = crate::runtime::hnsw::HNSW_LAYOUT_V2;
                 }
                 for (index, inverse, _) in rebuilt.lsh_indices.values_mut() {
                     *index = self.reserve_detached_index(index)?;
