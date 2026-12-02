@@ -55,7 +55,11 @@ provenance and licensing.
   `stored_bt_point_join` and lists the checked pairs, and the missing-index
   warning no longer fires for it. A partial key with a value column, a join
   pair on a temporal column, an untyped key and a fallible right-side filter
-  keep the materialized join. This is batch 3 of
+  keep the materialized join. Under `:as_of`, the 200,000-row history scan
+  limit now counts the rows these joins find rather than the relation's size:
+  a query over a larger relation that needs few keys now succeeds, and one
+  whose left side matches more than 200,000 rows now fails with
+  `query::as_of_scan_limit`, as a join on the key alone already did. This is batch 3 of
   `docs/specs/planner-keyed-access.md`. `cozo-core/src/query/keyed_access.rs`,
   `query/ra.rs`, `runtime/db.rs`; guarded by `cozo-core/tests/keyed_access.rs`,
   which compares the rule switched on and off on every backend.

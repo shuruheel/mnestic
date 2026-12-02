@@ -109,9 +109,9 @@ pub(crate) fn stored_access(
 ///   key. This is the gate temporal joins have always had.
 /// - `Point`: the positions cover the whole plain key and at least one value
 ///   column. The join seeks on the plain key only and checks every other pair
-///   on the resolved row. A temporal relation holds at most one resolved row
-///   per plain key, so the seek is never worse than the materialization it
-///   replaces.
+///   on the resolved row. The seek reads the resolved rows of one plain key
+///   (one, or one per valid-time record on a bitemporal read with no valid
+///   time selected), a subset of what the materialization read.
 /// - `Materialized`: everything else, including any join pair on a temporal
 ///   column. No seek prefix ever reaches into the temporal columns: the
 ///   skip-scan resolves versions from them (invariant 4).

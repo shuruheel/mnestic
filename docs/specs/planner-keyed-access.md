@@ -489,10 +489,22 @@ The gate is `stored_access`'s: the switch, exact key types, total filters.
 Invariant 4 holds by construction: the seek prefix is cut at `plain_len`.
 The checked pairs compare with the same equality the plain point join uses.
 
-**One widening.** Under `:as_of` with a history scan limit, the materialized
-join scanned the whole relation and could fail with the scan-limit error. The
-seek reads one key's versions, so such a query can now succeed. No query that
-succeeded before fails or returns different rows.
+**The history scan limit under `:as_of` counts differently.** No query
+returns different rows. Which queries reach the limit changes, both ways:
+
+- The materialized join counted the relation's resolved rows, once. A
+  relation above the limit failed with `query::as_of_scan_limit` however few
+  keys the query needed. The seek reads one key's versions, so such a query
+  can now succeed.
+- The point join counts each row it finds, across every left tuple, as the
+  temporal prefix join always has. A join whose left side matches more rows
+  than the limit now fails where a relation under the limit used to be
+  materialized once. Example: one stored row, and a left side of 200,001
+  tuples that all carry its key and value. This is the accounting a join on
+  the plain key alone already had; the batch extends it to the full-key
+  shapes rather than leaving the two to differ. Found by independent review
+  on December 2, 2026, after the first version of this section claimed that
+  no query that succeeded before could fail.
 
 **Not in this batch.** D1 and D3 (local bindings from a trailing `=` or `==`)
 stay excluded for temporal reads, as D1 condition 4 says. Temporal negation
