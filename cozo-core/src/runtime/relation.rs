@@ -1901,6 +1901,7 @@ impl<'a> SessionTx<'a> {
             index_filter: config.index_filter.clone(),
             extend_candidates: config.extend_candidates,
             keep_pruned_connections: config.keep_pruned_connections,
+            layout_version: crate::runtime::hnsw::default_new_hnsw_layout_version(),
         };
 
         let filter = if let Some(f_code) = &manifest.index_filter {

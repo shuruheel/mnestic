@@ -5062,6 +5062,7 @@ impl<'s, S: Storage<'s>> Db<S> {
                     "level_multiplier": manifest.level_multiplier,
                     "extend_candidates": manifest.extend_candidates,
                     "keep_pruned_connections": manifest.keep_pruned_connections,
+                    "layout_version": manifest.normalized_layout_version(),
                 }),
             ]);
         }

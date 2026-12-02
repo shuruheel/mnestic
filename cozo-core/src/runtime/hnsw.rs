@@ -30,6 +30,72 @@ use smartstring::{LazyCompact, SmartString};
 use std::cmp::{max, Reverse};
 use std::collections::BTreeMap;
 
+pub(crate) const HNSW_LAYOUT_V1: u8 = 1;
+pub(crate) const HNSW_LAYOUT_V2: u8 = 2;
+
+fn default_hnsw_layout_v1() -> u8 {
+    HNSW_LAYOUT_V1
+}
+
+#[cfg(test)]
+std::thread_local! {
+    static TEST_NEW_HNSW_LAYOUT_OVERRIDE: std::cell::Cell<Option<u8>> =
+        const { std::cell::Cell::new(None) };
+}
+
+/// Test-only thread-local guard that overrides the layout version chosen by
+/// `prepare_hnsw_index` without racing on process-wide environment variables.
+#[cfg(test)]
+pub(crate) struct TestHnswLayoutGuard {
+    prev: Option<u8>,
+}
+
+#[cfg(test)]
+impl TestHnswLayoutGuard {
+    pub(crate) fn set(version: u8) -> Self {
+        let prev = TEST_NEW_HNSW_LAYOUT_OVERRIDE.with(|c| c.replace(Some(version)));
+        Self { prev }
+    }
+}
+
+#[cfg(test)]
+impl Drop for TestHnswLayoutGuard {
+    fn drop(&mut self) {
+        TEST_NEW_HNSW_LAYOUT_OVERRIDE.with(|c| c.set(self.prev));
+    }
+}
+
+/// Default on-disk layout version for newly created HNSW indexes.
+///
+/// Controlled by `MNESTIC_HNSW_LAYOUT_V2` (`1`/`true`/`v2` => v2; `0`/`false`/`v1` => v1)
+/// or `MNESTIC_HNSW_LAYOUT_VERSION` (`2`/`v2` => v2; `1`/`v1` => v1).
+/// Defaults to v1 during rollout until the W3 benchmark gate passes.
+pub(crate) fn default_new_hnsw_layout_version() -> u8 {
+    #[cfg(test)]
+    if let Some(v) = TEST_NEW_HNSW_LAYOUT_OVERRIDE.with(|c| c.get()) {
+        return v;
+    }
+    if let Ok(val) = std::env::var("MNESTIC_HNSW_LAYOUT_V2") {
+        let v = val.trim().to_ascii_lowercase();
+        if matches!(v.as_str(), "1" | "true" | "yes" | "on" | "v2") {
+            return HNSW_LAYOUT_V2;
+        }
+        if matches!(v.as_str(), "0" | "false" | "no" | "off" | "v1") {
+            return HNSW_LAYOUT_V1;
+        }
+    }
+    if let Ok(val) = std::env::var("MNESTIC_HNSW_LAYOUT_VERSION") {
+        let v = val.trim().to_ascii_lowercase();
+        if matches!(v.as_str(), "2" | "v2") {
+            return HNSW_LAYOUT_V2;
+        }
+        if matches!(v.as_str(), "1" | "v1") {
+            return HNSW_LAYOUT_V1;
+        }
+    }
+    HNSW_LAYOUT_V1
+}
+
 #[derive(Debug, Clone, PartialEq, serde_derive::Serialize, serde_derive::Deserialize)]
 pub(crate) struct HnswIndexManifest {
     pub(crate) base_relation: SmartString<LazyCompact>,
@@ -46,9 +112,42 @@ pub(crate) struct HnswIndexManifest {
     pub(crate) index_filter: Option<String>,
     pub(crate) extend_candidates: bool,
     pub(crate) keep_pruned_connections: bool,
+    /// On-disk graph layout version (1 = per-edge rows, 2 = packed vertex + exact REV rows).
+    ///
+    /// MUST stay the LAST field: legacy pre-`with_struct_map` catalogs serialize
+    /// structs as positional MessagePack arrays, where `#[serde(default)]` only
+    /// rescues a missing trailing element (see `RelationHandle::tt_gc_floor`).
+    #[serde(default = "default_hnsw_layout_v1")]
+    pub(crate) layout_version: u8,
 }
 
 impl HnswIndexManifest {
+    #[inline]
+    pub(crate) fn normalized_layout_version(&self) -> u8 {
+        if self.layout_version == 0 {
+            HNSW_LAYOUT_V1
+        } else {
+            self.layout_version
+        }
+    }
+
+    #[inline]
+    pub(crate) fn validate_layout_version(&self) -> Result<()> {
+        if self.layout_version > HNSW_LAYOUT_V2 {
+            bail!(
+                "unsupported HNSW layout version {}; upgrade mnestic",
+                self.layout_version
+            );
+        }
+        Ok(())
+    }
+
+    #[inline]
+    pub(crate) fn is_layout_v2(&self) -> Result<bool> {
+        self.validate_layout_version()?;
+        Ok(self.layout_version == HNSW_LAYOUT_V2)
+    }
+
     pub(crate) fn get_random_level(&self) -> i64 {
         let mut rng = rand::thread_rng();
         let uniform_num: f64 = rng.gen_range(0.0..1.0);
@@ -70,6 +169,7 @@ impl HnswIndexManifest {
 }
 
 pub(crate) mod kernels;
+pub(crate) mod layout_v2;
 mod repair;
 pub(crate) use repair::PrecomputedLayerRemoval;
 
