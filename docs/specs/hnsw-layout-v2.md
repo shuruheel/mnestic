@@ -1,6 +1,6 @@
 # HNSW Graph Layout v2 (Packed Vertex Adjacency)
 
-**Status:** DRAFT v2, 2026-12-01 (Pass 1 grounding, Pass 2 draft, Pass 3 adversarial review: 2 blockers, 4 majors, 4 minors — all folded; pending Pass 3 re-verification). Not approved — specs never self-approve.
+**Status:** APPROVED, 2026-12-02 (Owner approved DRAFT v2 with all 4 §7 decisions; see §7 & Status Log).
 **Tracks:** Mnestic W3 / D5 (`docs/plans/mnestic-write-path.md` §Decisions D5, §Targets, §Invariants, §Acceptance tests).
 **Grounding commit:** `mnestic` `main` `cf26dce09854c374709ccd2b205ae605b9d27c6c` (`cf26dce0`). All `file:line` citations below are verified against this SHA.
 
@@ -360,16 +360,16 @@ Baseline counters from W0 (`w0_attribution_2026-12-01.log`, 20k rows, `m=16`, `e
 
 ---
 
-## 7. Open Decisions for the Owner
+## 7. Owner Decisions (Resolved 2026-12-02)
 
 1. **Include a minimal statement-scoped `VectorCache` on plain relations?**
-   Because W2 is parked, plain 100-row statements still fetch ~517 vector keys/row (W0: `995 µs` at 384d, `1,552 µs` at 1,536d; post-W1 estimate: `~925 µs` / `~1,300 µs`). Sharing `VectorCache` across rows of one plain `:put` statement (evicting any key replaced within the statement, reusing `VectorCache::evict_row` from `txtime_index.rs:805-807`, ~30 LOC) recovers ~0.64 ms/row at 384d and ~0.85 ms/row at 1,536d with zero working-set complexity. *Recommendation: include in Batch W3.3 as a separate commit, gated by the same oracle-parity tests.*
+   **Ruling: YES.** Include statement-scoped `VectorCache` on plain relations (~30 LOC in Batch W3.3, evicting any key replaced within the statement via `VectorCache::evict_row` to respect the vector-replacement hazard, gated by the same oracle-parity tests).
 2. **Re-base the W3 harness gate without W2?**
-   The write-path plan's "After W3" harness targets (`≤ 0.8 ms` 384d, `≤ 1.2 ms` 1,536d) assumed W2 had landed first. Without W2, W3's W0-grounded projection is `~1.95 ms` / `~3.48 ms` standalone (`~1.31 ms` / `~2.64 ms` with Decision 1's statement-scoped `VectorCache`), and `~1.25 ms` / `~2.35 ms` on txtime (with `tt_commit_lock` hold cut ~2.5–3×). *Recommendation: re-base the harness gate to ≤ 1.5 ms (384d) / ≤ 2.8 ms (1,536d) with Decision 1, and keep the ≤ 5 ms single-row 400k reference target (paired with a 1 GiB block-cache check if 128 MiB cache misses dominate vector fetches).*
+   **Ruling: YES.** Re-base the W3 harness gate to `≤ 1.5 ms` (384d) / `≤ 2.8 ms` (1,536d) with Decision 1, and keep the `≤ 5 ms` single-row 400k reference target (paired with a 1 GiB block-cache check if 128 MiB cache misses dominate vector fetches).
 3. **Should `::reindex <relation>` automatically upgrade v1 HNSW indexes to v2?**
-   *Recommendation: yes* — explicit `::reindex` is the documented migration path per D5, and leaves non-reindexed v1 indexes untouched. New `::hnsw create` indexes default to v2 once the W3 gate passes, with an engine option to force v1 for regression testing.
+   **Ruling: YES.** Explicit `::reindex <relation>` auto-upgrades v1 HNSW indexes to v2 while leaving non-reindexed v1 indexes untouched. New `::hnsw create` indexes default to v2 once the W3 gate passes, with an engine option to force v1 for regression testing.
 4. **v1 deprecation policy:**
-   This spec maintains indefinite v1 read/write coexistence (write-path plan Invariant 4). Confirm whether indefinite coexistence stays permanent or adopts a future deprecation window.
+   **Ruling: Deprecation window** (not indefinite v1 coexistence). Because the user base is small with one sizable graph, all graphs can be reindexed to v2 once it proves out; v1 remains readable and writable during the deprecation window with zero auto-rebuild on open.
 
 ---
 
@@ -380,3 +380,4 @@ Baseline counters from W0 (`w0_attribution_2026-12-01.log`, 20k rows, `m=16`, `e
   - Blockers: (1) unconditional `OUT(layer, n_i)` write on plain relations even when `n_i` declines `x` to prevent concurrent-delete dangling edges; (2) explicit fused v2 removal & repair protocol (§3.5) handling asymmetric `REV` edges and eliminating transient `cap + 1` degree writes.
   - Majors: (3) `diverse_prefix` gated on `!manifest.extend_candidates`, exact maintenance on non-shrinking appends/removals/bypasses, bulk build emits `flags = 0x00, diverse_prefix = 0`; (4) plain `::reindex` uses `is_temp = false` + `with_struct_map()` metadata update inside one transaction (no non-transactional `ingest_sorted`); (5) direct `RelationId` + `MemCmpEncoder` for all v2 keys (never `encode_key_for_store`), plus `manifest` parameter on `hnsw_serialise_graph_sorted`; (6) `PrecomputedLayerRemoval` validation under `tt_commit_lock` specified.
   - Minors: (7) Canary refreshed on `encountered_singletons` or `removed_key == canary.ep_key_bytes`; (8) `384d txtime W0` `hnsw.vec_fetch_ns` corrected to `312 µs` (residual `1,543 µs`) and Decision 1 post-W1 estimates distinguished from W0; (9) checked `u16::try_from` encode bounds; (10) deterministic `key_bytes` tie-breaking and canonical back-link visibility note.
+- **2026-12-02, APPROVED:** Owner approved DRAFT v2 with all 4 §7 decisions (Decision 1: YES statement-scoped plain `VectorCache`; Decision 2: YES re-based harness gate `≤ 1.5 ms` 384d / `≤ 2.8 ms` 1,536d + `≤ 5 ms` 400k with 1 GiB block-cache check; Decision 3: YES `::reindex` auto-upgrades v1 → v2; Decision 4: deprecation window for v1 rather than indefinite coexistence, with zero auto-rebuild on open during the window).
