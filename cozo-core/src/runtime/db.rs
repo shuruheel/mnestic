@@ -627,6 +627,9 @@ impl<'s, S: Storage<'s>> Db<S> {
                     if committed && !callback_collector.is_empty() {
                         self.send_callbacks(callback_collector)
                     }
+                    if committed {
+                        self.maintain_hnsw_pending();
+                    }
 
                     break;
                 }
@@ -796,6 +799,7 @@ impl<'s, S: Storage<'s>> Db<S> {
     pub fn hybrid_search(&'s self, q: &crate::runtime::hybrid::HybridSearch) -> Result<NamedRows> {
         let native = crate::runtime::hybrid::execute_hybrid_native(self, q);
         self.maintain_fts_stats();
+        self.maintain_hnsw_pending();
         if let Some(rows) = native? {
             return Ok(rows);
         }
@@ -862,6 +866,7 @@ impl<'s, S: Storage<'s>> Db<S> {
         // The script's transaction has ended; do any persisted-totals upkeep
         // it asked for.
         self.maintain_fts_stats();
+        self.maintain_hnsw_pending();
         res
     }
 
@@ -1031,6 +1036,7 @@ impl<'s, S: Storage<'s>> Db<S> {
                     let reply = worker.reply(NamedRows::default());
                     self.send_callbacks_until(callback_collector, worker.options.deadline);
                     self.flush_warnings();
+                    self.maintain_hnsw_pending();
                     return reply;
                 }
                 TransactionPayload::Query((script, params)) => {
@@ -1421,6 +1427,197 @@ impl<'s, S: Storage<'s>> Db<S> {
         if let Err(error) = result {
             log::warn!("fts.persisted_stats_upkeep: {error}");
         }
+    }
+
+    /// Turn automatic after-script draining of deferred HNSW indexes on (the
+    /// default) or off. Hosts that want to drive draining on their own schedule
+    /// can turn automatic upkeep off and call [`Db::drain_hnsw_pending`].
+    pub fn set_hnsw_deferred_upkeep(&self, on: bool) {
+        self.hnsw_deferred.set_manual(!on);
+    }
+
+    /// Explicitly drain pending rows from all HNSW indexes that have
+    /// `deferred_maintenance: true`, folding up to `max_rows` total rows (or
+    /// all pending rows when `max_rows` is `None`) in short sub-batch
+    /// transactions. Returns the number of pending base rows drained.
+    pub fn drain_hnsw_pending(&'s self, max_rows: Option<usize>) -> Result<usize> {
+        let indexes = {
+            let tx = self.transact()?;
+            tx.list_deferred_hnsw_indexes()?
+        };
+        let mut drained_total = 0usize;
+        for (_, idx_handle, _) in indexes {
+            let remaining = max_rows.map(|m| m.saturating_sub(drained_total));
+            if remaining == Some(0) {
+                break;
+            }
+            drained_total += self.drain_one_hnsw_index(idx_handle.id, remaining)?;
+        }
+        Ok(drained_total)
+    }
+
+    /// Drain pending rows for deferred HNSW indexes marked during recent
+    /// scripts or transactions. Runs outside caller transactions and commit
+    /// locks with a thread-local re-entrancy guard and never fails the caller.
+    pub(crate) fn maintain_hnsw_pending(&'s self) {
+        thread_local! {
+            static RUNNING: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+        }
+        if RUNNING.with(|r| r.get()) {
+            return;
+        }
+        let wanted = self.hnsw_deferred.take_wanted();
+        if wanted.is_empty() {
+            return;
+        }
+        RUNNING.with(|r| r.set(true));
+        let result = (|| -> Result<()> {
+            let indexes = {
+                let tx = self.transact()?;
+                tx.list_deferred_hnsw_indexes()?
+            };
+            for (_, idx_handle, manifest) in indexes {
+                if !wanted.contains(&idx_handle.id) {
+                    continue;
+                }
+                let budget = Some(manifest.drain_trigger() as usize);
+                if let Err(error) = self.drain_one_hnsw_index(idx_handle.id, budget) {
+                    self.hnsw_deferred.upkeep_failed(idx_handle.id);
+                    log::warn!(
+                        "hnsw.deferred_upkeep: index {} not drained: {error}",
+                        idx_handle.name
+                    );
+                }
+            }
+            Ok(())
+        })();
+        RUNNING.with(|r| r.set(false));
+        if let Err(error) = result {
+            log::warn!("hnsw.deferred_upkeep: {error}");
+        }
+    }
+
+    /// Drain pending rows for a single deferred HNSW index in short sub-batch
+    /// transactions.
+    fn drain_one_hnsw_index(
+        &'s self,
+        target_idx_id: crate::runtime::relation::RelationId,
+        budget: Option<usize>,
+    ) -> Result<usize> {
+        use crate::runtime::hnsw::deferred::{DRAIN_BATCH_SIZE, DRAIN_BATCH_SIZE_TT};
+
+        let Some(_drain_guard) = self.hnsw_deferred.try_acquire_drain(target_idx_id) else {
+            return Ok(0);
+        };
+
+        let is_tt = {
+            let tx = self.transact()?;
+            let Some((base_handle, _, manifest)) = tx.resolve_deferred_hnsw_index(target_idx_id)?
+            else {
+                return Ok(0);
+            };
+            if !manifest.deferred_maintenance {
+                return Ok(0);
+            }
+            base_handle.is_tt_only()
+        };
+
+        let mut drained_total = 0usize;
+        let max_total = budget.unwrap_or(usize::MAX);
+
+        while drained_total < max_total {
+            let remaining = max_total - drained_total;
+            if is_tt {
+                let sub_batch_limit = DRAIN_BATCH_SIZE_TT.min(remaining);
+                // Major #6: Exact lock ordering `tt_commit_queue` -> `tt_commit_lock`,
+                // open `transact_write()` AFTER holding `tt_commit_lock`, drop `tx`
+                // BEFORE unlocking, and call `invalidate_all()` only after commit.
+                let _turn = self.tt_commit_queue.write_with_poison(&Poison::default())?;
+                let _lock = self
+                    .tt_commit_lock
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner());
+                let mut tx = self.transact_write()?;
+                let Some((base_handle, idx_handle, manifest)) =
+                    tx.resolve_deferred_hnsw_index(target_idx_id)?
+                else {
+                    drop(tx);
+                    break;
+                };
+                let (batch_drained, has_more) = tx.drain_hnsw_pending_batch_v2(
+                    &base_handle,
+                    &idx_handle,
+                    &manifest,
+                    sub_batch_limit,
+                )?;
+                if batch_drained == 0 {
+                    drop(tx);
+                    break;
+                }
+                self.commit_tx_with_test_hook(&mut tx)?;
+                drop(tx);
+                self.hnsw_deferred
+                    .sub_delta(target_idx_id, batch_drained as u32);
+                self.tt_recent_mutations.invalidate_all();
+                drained_total += batch_drained;
+                if !has_more {
+                    break;
+                }
+            } else {
+                let sub_batch_limit = DRAIN_BATCH_SIZE.min(remaining);
+                let mut tx = self.transact_write()?;
+                let Some((base_handle, idx_handle, manifest)) =
+                    tx.resolve_deferred_hnsw_index(target_idx_id)?
+                else {
+                    drop(tx);
+                    break;
+                };
+                let drain_res = tx.drain_hnsw_pending_batch_v2(
+                    &base_handle,
+                    &idx_handle,
+                    &manifest,
+                    sub_batch_limit,
+                );
+                let (batch_drained, has_more) = match drain_res {
+                    Ok(v) => v,
+                    Err(err) if Self::is_hnsw_drain_conflict(&err) => {
+                        drop(tx);
+                        break;
+                    }
+                    Err(err) => return Err(err),
+                };
+                if batch_drained == 0 {
+                    drop(tx);
+                    break;
+                }
+                match self.commit_tx_with_test_hook(&mut tx) {
+                    Ok(()) => {
+                        drop(tx);
+                        self.hnsw_deferred
+                            .sub_delta(target_idx_id, batch_drained as u32);
+                        drained_total += batch_drained;
+                        if !has_more {
+                            break;
+                        }
+                    }
+                    Err(err) if Self::is_hnsw_drain_conflict(&err) => {
+                        drop(tx);
+                        break;
+                    }
+                    Err(err) => return Err(err),
+                }
+            }
+        }
+
+        Ok(drained_total)
+    }
+
+    fn is_hnsw_drain_conflict(err: &miette::Report) -> bool {
+        let msg = err.to_string().to_ascii_lowercase();
+        msg.contains("resource busy")
+            || msg.contains("tryagain")
+            || msg.contains("conflict")
+            || msg.contains("timed out")
     }
 
     pub fn set_durable_writes(&self, durable: bool) -> bool {

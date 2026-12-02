@@ -1773,4 +1773,180 @@ impl SessionTx<'_> {
         }
         result
     }
+
+    /// List all `(base_handle, idx_handle, manifest)` triples in the catalog
+    /// that have `deferred_maintenance == true`.
+    pub(crate) fn list_deferred_hnsw_indexes(
+        &self,
+    ) -> Result<Vec<(RelationHandle, RelationHandle, HnswIndexManifest)>> {
+        use crate::data::tuple::TupleEncoder;
+        use crate::data::value::LARGEST_UTF_CHAR;
+        use crate::runtime::relation::RelationId;
+
+        let lower = vec![DataValue::from("")].encode_as_key(RelationId::SYSTEM);
+        let upper =
+            vec![DataValue::from(String::from(LARGEST_UTF_CHAR))].encode_as_key(RelationId::SYSTEM);
+        let mut out = Vec::new();
+        for item in self.store_tx.range_scan(&lower, &upper) {
+            let (k, v) = item?;
+            if upper <= k {
+                break;
+            }
+            let handle = RelationHandle::decode(&v)?;
+            for (idx_handle, manifest) in handle.hnsw_indices.values() {
+                if manifest.deferred_maintenance {
+                    out.push((handle.clone(), idx_handle.clone(), manifest.clone()));
+                }
+            }
+        }
+        Ok(out)
+    }
+
+    /// Resolve a specific deferred HNSW index by `RelationId` against the
+    /// current catalog. Returns `None` if the index was dropped or reindexed.
+    pub(crate) fn resolve_deferred_hnsw_index(
+        &self,
+        target_idx_id: crate::runtime::relation::RelationId,
+    ) -> Result<Option<(RelationHandle, RelationHandle, HnswIndexManifest)>> {
+        for triple in self.list_deferred_hnsw_indexes()? {
+            if triple.1.id == target_idx_id {
+                return Ok(Some(triple));
+            }
+        }
+        Ok(None)
+    }
+
+    /// Fold up to `max_rows` pending rows from `PENDING` into the Layout v2
+    /// graph in this transaction (§5.2).
+    ///
+    /// Prioritizes `Delete` records before `Upsert` records across sub-batches
+    /// so subsequent `Upsert` shrinks encounter fewer suppressed edges, uses
+    /// inline vectors directly (no `orig_table` read for `K`), and brackets
+    /// mutations with `hnsw_mutations_incomplete`.
+    ///
+    /// Returns `(batch_drained, has_more_pending)`.
+    pub(crate) fn drain_hnsw_pending_batch_v2(
+        &mut self,
+        orig_table: &RelationHandle,
+        idx_table: &RelationHandle,
+        manifest: &HnswIndexManifest,
+        max_rows: usize,
+    ) -> Result<(usize, bool)> {
+        manifest.validate_deferred_config()?;
+        if max_rows == 0 {
+            return Ok((0, false));
+        }
+
+        let (pend_lo, pend_hi) = layout_v2::encode_all_pending_bounds(idx_table.id);
+        let mut all_pending_base_keys: FxHashSet<Vec<u8>> = FxHashSet::default();
+        let mut delete_batch: Vec<(Vec<u8>, Vec<u8>)> = Vec::new();
+        let mut upsert_candidates: Vec<(Vec<u8>, Vec<u8>, Vec<u8>)> = Vec::new();
+        let mut total_pending = 0usize;
+
+        self.idx_range_visit(idx_table, &pend_lo, &pend_hi, &mut |k, v| {
+            let raw_tk = layout_v2::split_pending_key(k)?;
+            let borrowed =
+                layout_v2::V2PendingBorrowed::decode(v, manifest.dtype, manifest.vec_dim)?;
+            total_pending += 1;
+            all_pending_base_keys.insert(raw_tk.to_vec());
+            match borrowed {
+                layout_v2::V2PendingBorrowed::Delete { .. } => {
+                    if delete_batch.len() < max_rows {
+                        delete_batch.push((k.to_vec(), raw_tk.to_vec()));
+                    }
+                }
+                layout_v2::V2PendingBorrowed::Upsert { .. } => {
+                    if upsert_candidates.len() < max_rows {
+                        upsert_candidates.push((k.to_vec(), raw_tk.to_vec(), v.to_vec()));
+                    }
+                }
+            }
+            Ok(true)
+        })?;
+
+        if total_pending == 0 {
+            return Ok((0, false));
+        }
+
+        let key_len = orig_table.index_key_len();
+        let mut vec_cache = VectorCache::new(manifest.distance);
+        let mut remaining_pending = all_pending_base_keys;
+        let mut batch_drained = 0usize;
+
+        self.hnsw_mutations_incomplete += 1;
+        let result = (|| -> Result<()> {
+            // 1. Drain Delete records first across sub-batches (§5.2).
+            for (pending_key, raw_tk) in delete_batch {
+                let tuple_key = layout_v2::decode_tuple_key(&raw_tk, key_len)?;
+                let supp_opt = (!remaining_pending.is_empty()).then_some(&remaining_pending);
+                self.hnsw_remove_except_v2(
+                    manifest,
+                    orig_table,
+                    idx_table,
+                    &tuple_key,
+                    &FxHashSet::default(),
+                    &mut vec_cache,
+                    None,
+                    false,
+                    None,
+                    supp_opt,
+                )?;
+                self.idx_del(idx_table, &pending_key)?;
+                remaining_pending.remove(&raw_tk);
+                batch_drained += 1;
+            }
+
+            // 2. Drain Upsert records with remaining budget using inline vectors directly.
+            let upsert_budget = max_rows.saturating_sub(batch_drained);
+            for (pending_key, raw_tk, raw_val) in upsert_candidates.into_iter().take(upsert_budget)
+            {
+                let tuple_key = layout_v2::decode_tuple_key(&raw_tk, key_len)?;
+                let rec =
+                    layout_v2::V2PendingRecord::decode(&raw_val, manifest.dtype, manifest.vec_dim)?;
+                let layout_v2::V2PendingOp::Upsert(entries) = rec.op else {
+                    bail!("corrupt HNSW pending record: expected Upsert during drain");
+                };
+                remaining_pending.remove(&raw_tk);
+                let keep: FxHashSet<(usize, i32)> =
+                    entries.iter().map(|e| (e.field, e.sub_idx)).collect();
+                let supp_opt = (!remaining_pending.is_empty()).then_some(&remaining_pending);
+                self.hnsw_remove_except_v2(
+                    manifest,
+                    orig_table,
+                    idx_table,
+                    &tuple_key,
+                    &keep,
+                    &mut vec_cache,
+                    None,
+                    false,
+                    None,
+                    supp_opt,
+                )?;
+                for entry in entries {
+                    self.hnsw_put_vector_v2(
+                        &tuple_key,
+                        &entry.vec,
+                        entry.field,
+                        entry.sub_idx,
+                        manifest,
+                        orig_table,
+                        idx_table,
+                        &mut vec_cache,
+                        None,
+                        supp_opt,
+                    )?;
+                }
+                self.idx_del(idx_table, &pending_key)?;
+                batch_drained += 1;
+            }
+            Ok(())
+        })();
+
+        if result.is_ok() {
+            self.hnsw_mutations_incomplete -= 1;
+        }
+        result?;
+
+        Ok((batch_drained, total_pending > batch_drained))
+    }
 }
