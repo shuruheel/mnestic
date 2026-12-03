@@ -8,6 +8,7 @@
 
 use cozo::{DataValue, DbInstance, NamedRows, ScriptMutability, Vector};
 use std::collections::BTreeMap;
+#[cfg(feature = "storage-rocksdb")]
 use std::sync::{Arc, Barrier};
 
 fn run(db: &DbInstance, script: &str) -> NamedRows {

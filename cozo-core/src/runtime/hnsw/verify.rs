@@ -516,11 +516,7 @@ mod tests {
                         .collect();
                     let mut params = BTreeMap::new();
                     params.insert("rows".to_string(), DataValue::List(rows));
-                    if is_txtime {
-                        run_params(&db, "?[id, v] <- $rows :put pts { id => v }", params);
-                    } else {
-                        run_params(&db, "?[id, v] <- $rows :put pts { id => v }", params);
-                    }
+                    run_params(&db, "?[id, v] <- $rows :put pts { id => v }", params);
                 }
                 let rep = verify_index(&db, "pts", "idx");
                 assert_eq!(rep.layout_version, HNSW_LAYOUT_V2);
