@@ -215,6 +215,7 @@ fn interrupt(db: &DbInstance, queries: &[String]) {
         "cold statistics",
         "term scan",
         "exhaustive term scan",
+        "exhaustive ordering",
         "first merge",
         "list extraction",
         "second merge",
@@ -223,7 +224,7 @@ fn interrupt(db: &DbInstance, queries: &[String]) {
         "read",
     ] {
         for timeout in [false, true] {
-            FTS_FORCE_EXHAUSTIVE.with(|f| f.set(phase == "exhaustive term scan"));
+            FTS_FORCE_EXHAUSTIVE.with(|f| f.set(phase.starts_with("exhaustive")));
             // TF avoids seeding the disabled statistics cache in the later phases.
             let kind = if phase == "cold statistics" {
                 "bm25"

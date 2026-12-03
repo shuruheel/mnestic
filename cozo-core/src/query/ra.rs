@@ -1279,19 +1279,22 @@ impl FtsSearchRA {
     fn fill_binding_indices_and_compile(&mut self) -> Result<()> {
         self.parent.fill_binding_indices_and_compile()?;
         if self.fts_search.filter.is_some() {
-            let bindings: BTreeMap<_, _> = self
-                .own_bindings
-                .iter()
+            // The join compiler freshens output variables already bound by a
+            // parent. Predicates address the atom's local tuple by its original names.
+            let mut bindings = BTreeMap::new();
+            for (i, name) in self
+                .fts_search
+                .all_bindings()
                 .chain(
                     self.fts_search
                         .lookup
                         .iter()
-                        .flat_map(|l| l.columns.iter().map(|(name, _)| name)),
+                        .flat_map(|lookup| lookup.columns.iter().map(|(name, _)| name)),
                 )
-                .cloned()
                 .enumerate()
-                .map(|(a, b)| (b, a))
-                .collect();
+            {
+                bindings.entry(name.clone()).or_insert(i);
+            }
             let filter = self.fts_search.filter.as_mut().unwrap();
             filter.fill_binding_indices(&bindings)?;
             self.filter_bytecode = Some((filter.compile()?, filter.span()));

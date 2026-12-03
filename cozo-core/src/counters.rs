@@ -62,6 +62,7 @@ counters! {
     StoreStep => "store.step",
     StoreStepNs => "store.step_ns",
     StoreReadMaxNs => "store.read_max_ns",
+    FtsLookupResolution => "fts.lookup_resolution",
 
     /// `put_into_relation` (plain) or `buffer_tt_puts` (transaction-time):
     /// one per statement that writes rows.

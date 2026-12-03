@@ -1483,7 +1483,10 @@ impl SearchInput {
         );
         match handles.get(name) {
             Some(handle) => Ok(Some(handle.clone())),
-            None => Ok(Some(tx.get_relation_for_read(name, "FTS lookup")?)),
+            None => {
+                crate::counters::add(crate::counters::Counter::FtsLookupResolution, 1);
+                Ok(Some(tx.get_relation_for_read(name, "FTS lookup")?))
+            }
         }
     }
 

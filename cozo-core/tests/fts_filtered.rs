@@ -394,6 +394,7 @@ fn cancel_and_deadline_reach_each_ranked_stage() {
         "cold statistics",
         "term scan",
         "exhaustive term scan",
+        "exhaustive ordering",
         "first merge",
         "list extraction",
         "second merge",
@@ -408,7 +409,7 @@ fn cancel_and_deadline_reach_each_ranked_stage() {
             } else {
                 "tf"
             };
-            FTS_FORCE_EXHAUSTIVE.with(|f| f.set(phase == "exhaustive term scan"));
+            FTS_FORCE_EXHAUSTIVE.with(|f| f.set(phase.starts_with("exhaustive")));
             let (msg, probe) = cozo::measurement::probe_fts_interruption(phase, timeout, || {
                 error(&db,&format!("?[id] := ~doc:f{{id|query:'a',k:32,score_kind:'{kind}',filter:false}} :timeout 2"))
             });
@@ -427,4 +428,89 @@ fn cancel_and_deadline_reach_each_ranked_stage() {
         }
     }
     FTS_FORCE_EXHAUSTIVE.with(|f| f.set(false));
+}
+
+#[test]
+fn parent_binding_and_local_predicate_share_a_name() {
+    let db = DbInstance::new("mem", "", "").unwrap();
+    query(&db, ":create doc {id:Int => body:String}");
+    query(&db, ":create gate {id:Int => tag:Int}");
+    index(&db);
+    query(&db, "?[id,body] <- [[1,'a'],[2,'a']] :put doc {id=>body}");
+    query(&db, "?[id,tag] <- [[1,1],[2,1]] :put gate {id=>tag}");
+    let rows = query(&db, "?[id,s] := id=1,s=1.0, ~doc:f{id | query:'a',k:5,score_kind:'tf',bind_score:s,lookup:'gate',lookup_bind:['tag'],filter:id == tag && s > 0} :reorder written");
+    assert_eq!(
+        rows.rows,
+        vec![vec![DataValue::from(1), DataValue::from(1.0)]]
+    );
+}
+
+#[cfg(feature = "test-hooks")]
+#[test]
+fn interrupt_inside_the_final_read() {
+    let db = DbInstance::new("mem", "", "").unwrap();
+    query(&db, ":create doc {id:Int => body:String}");
+    index(&db);
+    query(&db, "?[id,body] <- [[1,'a']] :put doc {id=>body}");
+    let (msg, probe) = cozo::measurement::probe_fts_interruption("read", false, || {
+        error(&db, "?[id] := ~doc:f{id | query:'a', k:1}")
+    });
+    assert!(msg.contains("eval::killed"));
+    assert_eq!(probe.detected_in, Some("read complete"));
+}
+
+#[cfg(feature = "test-hooks")]
+#[test]
+fn historical_query_resolves_its_plain_lookup_once() {
+    let db = DbInstance::new("mem", "", "").unwrap();
+    query(&db, ":create clock {id:Int, tt:TxTime => value:Int}");
+    query(&db, ":create doc {id:Int => body:String}");
+    query(&db, ":create gate {id:Int => tag:Int}");
+    query(&db, "?[id,value] <- [[1,9]] :put clock {id=>value}");
+    query(&db, "?[id,body] <- [[1,'a']] :put doc {id=>body}");
+    query(&db, "?[id,tag] <- [[1,1]] :put gate {id=>tag}");
+    index(&db);
+    let (hits, trace) = cozo::measurement::capture(1, true, || {
+        query(&db,
+        "?[id] := *clock{id}, ~doc:f{id | query:'a',k:1,lookup:concat('ga','te'),lookup_bind:['tag'],filter:tag == 1} :as_of 9223372036854775807")
+    });
+    assert_eq!(hits.rows, vec![vec![DataValue::from(1)]]);
+    assert_eq!(trace.counters["fts.lookup_resolution"], 1);
+}
+
+#[test]
+fn missing_lookup_and_dangling_postings_have_distinct_diagnostics() {
+    let db = DbInstance::new("mem", "", "").unwrap();
+    query(&db, ":create doc {id:Int => body:String}");
+    query(&db, ":create gate {id:Int => tag:Int}");
+    index(&db);
+    query(
+        &db,
+        "?[id,body] <- [[0,'a'],[1,'a'],[2,'a']] :put doc {id=>body}",
+    );
+    query(&db, "?[id,tag] <- [[2,1]] :put gate {id=>tag}");
+    db.import_relations_str_with_err(r#"{"-doc":{"headers":["id"],"rows":[[0]]}}"#)
+        .unwrap();
+    let before = cozo::fts_missing_lookup_rows();
+    let dangling = cozo::fts_dangling_postings_skipped();
+    query(&db, "::warnings clear");
+    let hits = query(
+        &db,
+        "?[id] := ~doc:f{id|query:'a',k:2,lookup:'gate',lookup_bind:['tag'],filter:true}",
+    );
+    assert_eq!(hits.rows, vec![vec![DataValue::from(2)]]);
+    assert!(cozo::fts_missing_lookup_rows() > before);
+    assert!(cozo::fts_dangling_postings_skipped() > dangling);
+    let warnings = query(&db, "::warnings").rows;
+    for (code, target) in [
+        ("fts.missing_lookup_row", "gate"),
+        ("fts.dangling_posting", "doc"),
+    ] {
+        assert!(
+            warnings
+                .iter()
+                .any(|r| r[1].get_str() == Some(code) && r[2].get_str().unwrap().contains(target)),
+            "{warnings:?}"
+        );
+    }
 }

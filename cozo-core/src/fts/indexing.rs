@@ -192,44 +192,51 @@ impl Ord for Kept<'_> {
 
 /// In-place bottom-up heap construction permits cancellation and leaves the
 /// least (best) hit at the root. Only hits needed by the reader are popped.
-struct RankedHeap<'a>(Vec<Kept<'a>>);
+struct RankedHeap<T, F> {
+    items: Vec<T>,
+    compare: F,
+}
 
-impl<'a> RankedHeap<'a> {
-    fn new(items: Vec<Kept<'a>>, progress: &SearchProgress<'_>) -> Result<Self> {
-        let mut heap = Self(items);
-        for i in (0..heap.0.len() / 2).rev() {
-            progress.step("heap build")?;
+impl<T, F: Fn(&T, &T) -> std::cmp::Ordering> RankedHeap<T, F> {
+    fn new(
+        items: Vec<T>,
+        compare: F,
+        progress: &SearchProgress<'_>,
+        phase: &'static str,
+    ) -> Result<Self> {
+        let mut heap = Self { items, compare };
+        for i in (0..heap.items.len() / 2).rev() {
+            progress.step(phase)?;
             heap.sift(i);
         }
         Ok(heap)
     }
 
     fn sift(&mut self, mut i: usize) {
-        let len = self.0.len();
-        let item = self.0[i];
+        let len = self.items.len();
         while i < len / 2 {
             let mut child = 2 * i + 1;
-            if child + 1 < len && self.0[child + 1] < self.0[child] {
+            if child + 1 < len && (self.compare)(&self.items[child + 1], &self.items[child]).is_lt()
+            {
                 child += 1;
             }
-            if item <= self.0[child] {
+            if !(self.compare)(&self.items[child], &self.items[i]).is_lt() {
                 break;
             }
-            self.0[i] = self.0[child];
+            self.items.swap(i, child);
             i = child;
         }
-        self.0[i] = item;
     }
 }
 
-impl<'a> Iterator for RankedHeap<'a> {
-    type Item = Kept<'a>;
-    fn next(&mut self) -> Option<Self::Item> {
-        if self.0.is_empty() {
+impl<T, F: Fn(&T, &T) -> std::cmp::Ordering> Iterator for RankedHeap<T, F> {
+    type Item = T;
+    fn next(&mut self) -> Option<T> {
+        if self.items.is_empty() {
             return None;
         }
-        let best = self.0.swap_remove(0);
-        if !self.0.is_empty() {
+        let best = self.items.swap_remove(0);
+        if !self.items.is_empty() {
             self.sift(0);
         }
         Some(best)
@@ -1168,17 +1175,23 @@ impl<'a> SessionTx<'a> {
         n: usize,
         avgdl: f64,
         progress: &SearchProgress<'_>,
-    ) -> Result<Vec<(Tuple, DocHit)>> {
-        let mut result: Vec<_> = self
-            .fts_search_impl(ast, config, n, avgdl, progress)?
-            .into_iter()
-            .collect();
-        result.sort_by(|(ka, a), (kb, b)| {
-            OrderedFloat(b.score)
-                .cmp(&OrderedFloat(a.score))
-                .then_with(|| ka.cmp(kb))
-        });
-        Ok(result)
+    ) -> Result<impl Iterator<Item = (Tuple, DocHit)>> {
+        let matches = self.fts_search_impl(ast, config, n, avgdl, progress)?;
+        let mut ranked = Vec::with_capacity(matches.len());
+        for entry in matches {
+            progress.step("exhaustive ordering")?;
+            ranked.push(entry);
+        }
+        RankedHeap::new(
+            ranked,
+            |(ka, a), (kb, b)| {
+                OrderedFloat(b.score)
+                    .cmp(&OrderedFloat(a.score))
+                    .then_with(|| ka.cmp(kb))
+            },
+            progress,
+            "exhaustive ordering",
+        )
     }
 
     /// One admission loop for both rankings and both sides of the boundary.
@@ -1247,7 +1260,16 @@ impl<'a> SessionTx<'a> {
                         fetched.missing_lookup += 1;
                         continue;
                     };
-                    cand_tuple.extend(lookup.columns.iter().map(|(_, i)| row[*i].clone()));
+                    for (name, i) in &lookup.columns {
+                        let value = row.get(*i).ok_or_else(|| {
+                            miette!(
+                                "FTS lookup row in '{}' is missing column '{}'",
+                                lookup.handle.name,
+                                name
+                            )
+                        })?;
+                        cand_tuple.push(value.clone());
+                    }
                 }
                 if let Some((code, span)) = filter_code {
                     crate::fts::FTS_PREDICATES.with(|c| c.set(c.get() + 1));
@@ -1259,7 +1281,7 @@ impl<'a> SessionTx<'a> {
                 fetched.rows.push(cand_tuple);
             }
         }
-        Ok(())
+        progress.check("read complete")
     }
 
     pub(crate) fn fts_search(
@@ -1370,7 +1392,7 @@ impl<'a> SessionTx<'a> {
                     },
                 )
             };
-            let prefix = RankedHeap::new(kept.into_vec(), &progress)?;
+            let prefix = RankedHeap::new(kept.into_vec(), Ord::cmp, &progress, "heap build")?;
             self.fts_fetch_ranked(
                 prefix.map(decode),
                 config,
@@ -1399,7 +1421,7 @@ impl<'a> SessionTx<'a> {
                     }
                     Ok(())
                 })?;
-                let tail = RankedHeap::new(tail, &progress)?;
+                let tail = RankedHeap::new(tail, Ord::cmp, &progress, "heap build")?;
                 self.fts_fetch_ranked(
                     tail.map(decode),
                     config,
@@ -1413,7 +1435,7 @@ impl<'a> SessionTx<'a> {
         } else {
             let full = self.fts_ranked_exhaustive(&ast, config, n, avgdl, &progress)?;
             self.fts_fetch_ranked(
-                full.into_iter(),
+                full,
                 config,
                 filter_code,
                 stack,
