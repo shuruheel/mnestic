@@ -49,7 +49,6 @@ use crate::data::program::{FtsScoreKind, FtsSearch, HnswSearch};
 use crate::data::relation::ColType;
 use crate::data::symb::Symbol;
 use crate::data::value::{DataValue, Vector};
-use crate::fts::indexing::FtsCache;
 use crate::parse::SourceSpan;
 use crate::runtime::db::{Db, Poison};
 use crate::runtime::diagnostics::{self, QueryWarning};
@@ -1372,6 +1371,7 @@ pub(crate) fn execute_hybrid_native<'s, S: Storage<'s>>(
             &manifest.filters,
         )?;
         let cfg = FtsSearch {
+            lookup: None,
             base_handle: base_handle.clone(),
             idx_handle,
             manifest,
@@ -1454,14 +1454,13 @@ pub(crate) fn execute_hybrid_native<'s, S: Storage<'s>>(
         let res = (|| {
             poison.check()?;
             let mut stack = Vec::new();
-            let mut cache = FtsCache::default();
             let rows = tx.fts_search(
                 &q.query_text,
                 &fts_plan.0,
                 &None,
                 &fts_plan.1,
                 &mut stack,
-                &mut cache,
+                &poison,
             )?;
             let mut out = Vec::with_capacity(rows.len());
             for row in rows {

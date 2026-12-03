@@ -7,6 +7,12 @@ provenance and licensing.
 
 ### Added
 
+- Full-text search accepts `lookup` and `lookup_bind` to filter ranked hits on
+  columns of a second stored relation with the same logical key. Plain-term
+  searches read matching rows best first and can widen once over the retained
+  postings when too few rows pass. Both paths use the query snapshot and
+  preserve decoded-key order for score ties.
+
 - **Internal: write-path operation counters and `hnsw_ab` statement shapes.**
   With `test-hooks`, `measurement::capture` now also returns counters for one
   script's write path: storage calls (reads, batched reads and their keys,

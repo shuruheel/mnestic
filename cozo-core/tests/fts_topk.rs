@@ -239,7 +239,7 @@ fn other_query_shapes_keep_the_exhaustive_path() {
             search(&db, script, &params, false);
             assert_eq!(FTS_TOPK_SEARCHES.with(|c| c.get()), before, "{engine}: {q}");
         }
-        // A filter needs the full ranking.
+        // A plain term remains eligible when filtered.
         let before = FTS_TOPK_SEARCHES.with(|c| c.get());
         search(
             &db,
@@ -247,6 +247,10 @@ fn other_query_shapes_keep_the_exhaustive_path() {
             &BTreeMap::new(),
             false,
         );
-        assert_eq!(FTS_TOPK_SEARCHES.with(|c| c.get()), before, "{engine}: filter");
+        assert_eq!(
+            FTS_TOPK_SEARCHES.with(|c| c.get()),
+            before + 1,
+            "{engine}: filter"
+        );
     }
 }

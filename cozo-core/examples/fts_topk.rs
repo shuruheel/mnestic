@@ -18,6 +18,10 @@
 // benchmark does) and reused by later runs. Output: p50/p90/p99/mean per
 // round, and a checksum of the returned ids and scores so two builds can be
 // compared for identical results (`FTS_TOPK_DUMP=<file>` writes every result).
+// With FTS_FILTERED=build|timing|memory|interrupt this example runs the
+// filtered retrieval acceptance protocol on its own stop-word corpus.
+#[path = "fts_topk/filtered.rs"]
+mod filtered;
 use std::collections::BTreeMap;
 use std::io::Write;
 use std::time::Instant;
@@ -56,6 +60,7 @@ fn main() {
     let rounds: usize = args.get(4).map_or(3, |s| s.parse().unwrap());
 
     let mut rng = StdRng::seed_from_u64(1234);
+    let mode = std::env::var("FTS_FILTERED").ok();
     let vocab = CLUSTERS * TOPIC;
     let topics: Vec<Vec<usize>> = (0..CLUSTERS)
         .map(|_| (0..TOPIC).map(|_| rng.gen_range(0..vocab)).collect())
@@ -63,15 +68,44 @@ fn main() {
     let fillers: Vec<usize> = (0..FILLERS).map(|i| vocab + i).collect();
 
     let fresh = !std::path::Path::new(dir).join("manifest").exists();
-    let db = DbInstance::new("rocksdb", dir, "").unwrap();
+    if let Some(mode) = mode.as_deref() {
+        assert!(matches!(mode, "build" | "timing" | "memory" | "interrupt"));
+        assert!(
+            !fresh || mode == "build",
+            "build the acceptance corpus first"
+        );
+    }
+    let opts = if mode.as_deref() == Some("interrupt") {
+        r#"{"persisted_fts_stats":false}"#
+    } else {
+        ""
+    };
+    let db = DbInstance::new("rocksdb", dir, opts).unwrap();
+    let mut digest = sha2::Sha256::default();
     if fresh {
         let t = Instant::now();
         db.run_script(
-            ":create chunk {cid: String => text: String}",
+            if mode.is_some() {
+                ":create chunk {cid:String => text:String, bucket:Int}"
+            } else {
+                ":create chunk {cid: String => text: String}"
+            },
             BTreeMap::new(),
             ScriptMutability::Mutable,
         )
         .unwrap();
+        let create_index =
+            || {
+                db.run_script(
+            "::fts create chunk:fts {extractor: text, tokenizer: Simple, filters: [Lowercase]}",
+            BTreeMap::new(), ScriptMutability::Mutable,
+        ).unwrap()
+            };
+        // Bound index-construction memory on the 1.5M-document fixture.
+        // Both acceptance corpora maintain postings in 2000-document commits.
+        if mode.is_some() {
+            create_index();
+        }
         let mut doc_rng = StdRng::seed_from_u64(99);
         for start in (0..docs).step_by(2000) {
             let rows: Vec<DataValue> = (start..(start + 2000).min(docs))
@@ -82,29 +116,47 @@ fn main() {
                         .copied()
                         .collect();
                     ws.extend(fillers.choose_multiple(&mut doc_rng, 2).copied());
+                    if mode.is_some() {
+                        filtered::add_stopwords(&mut ws, vocab + FILLERS, &mut doc_rng);
+                    }
                     ws.shuffle(&mut doc_rng);
                     let text = ws.iter().map(|&w| word(w)).collect::<Vec<_>>().join(" ");
-                    DataValue::List(vec![
-                        DataValue::from(format!("c{i}")),
-                        DataValue::from(text),
-                    ])
+                    let id = format!("c{i}");
+                    let bucket = (i % 1000) as i64;
+                    if mode.is_some() {
+                        filtered::hash_document(&mut digest, &id, &text, bucket);
+                    }
+                    let mut row = vec![DataValue::from(id), DataValue::from(text)];
+                    if mode.is_some() {
+                        row.push(DataValue::from(bucket));
+                    }
+                    DataValue::List(row)
                 })
                 .collect();
             let mut p = BTreeMap::new();
             p.insert("rows".to_string(), DataValue::List(rows));
             db.run_script(
-                "?[cid, text] <- $rows :put chunk {cid => text}",
+                if mode.is_some() {
+                    "?[cid,text,bucket] <- $rows :put chunk {cid=>text,bucket}"
+                } else {
+                    "?[cid, text] <- $rows :put chunk {cid => text}"
+                },
                 p,
                 ScriptMutability::Mutable,
             )
             .unwrap();
         }
-        db.run_script(
-            "::fts create chunk:fts {extractor: text, tokenizer: Simple, filters: [Lowercase]}",
-            BTreeMap::new(),
-            ScriptMutability::Mutable,
-        )
-        .unwrap();
+        if mode.is_none() {
+            create_index();
+        }
+        if mode.is_some() {
+            use sha2::Digest;
+            std::fs::write(
+                std::path::Path::new(dir).join("filtered-input"),
+                format!("{docs} {:x}", digest.finalize()),
+            )
+            .unwrap();
+        }
         eprintln!("built {docs} docs in {:.1}s", t.elapsed().as_secs_f64());
     }
 
@@ -112,11 +164,25 @@ fn main() {
     let queries: Vec<String> = (0..nq)
         .map(|_| {
             let c = q_rng.gen_range(0..CLUSTERS);
+            if mode.is_some() {
+                return filtered::sentence_query(&mut q_rng, &topics[c], vocab + FILLERS);
+            }
             let mut ws: Vec<usize> = topics[c].choose_multiple(&mut q_rng, 4).copied().collect();
             ws.extend(fillers.choose_multiple(&mut q_rng, 2).copied());
             ws.iter().map(|&w| word(w)).collect::<Vec<_>>().join(" OR ")
         })
         .collect();
+    if let Some(mode) = mode {
+        filtered::run(
+            &mode,
+            &db,
+            std::path::Path::new(dir),
+            docs,
+            &queries,
+            rounds,
+        );
+        return;
+    }
     let script = "?[cid, score] := ~chunk:fts{cid | query: $q, k: $k, bind_score: score} \
                   :order -score, cid :limit $k";
     let run = |q: &str| {

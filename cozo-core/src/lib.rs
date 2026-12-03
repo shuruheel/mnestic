@@ -153,7 +153,7 @@ pub(crate) mod fts;
 pub use fts::persist::{FtsStatsCheck, FtsStatsOpen};
 pub use fts::{
     FTS_BASE_ROW_FETCHES, FTS_DOC_STATS_SCANS, FTS_FORCE_EXHAUSTIVE, FTS_LITERAL_SCANS,
-    FTS_TOPK_SEARCHES,
+    FTS_PREDICATES, FTS_TOPK_SEARCHES, FTS_WIDENINGS,
 };
 
 /// Full-text hits skipped since the process started because the row they
@@ -163,6 +163,10 @@ pub use fts::{
 /// hint names the `::reindex` that removes the postings.
 pub fn fts_dangling_postings_skipped() -> u64 {
     fts::FTS_DANGLING_POSTINGS_SKIPPED.load(std::sync::atomic::Ordering::Relaxed)
+}
+/// Full-text hits with present base rows but absent requested lookup rows.
+pub fn fts_missing_lookup_rows() -> u64 {
+    fts::FTS_MISSING_LOOKUP_ROWS.load(std::sync::atomic::Ordering::Relaxed)
 }
 pub mod parse;
 pub(crate) mod query;
