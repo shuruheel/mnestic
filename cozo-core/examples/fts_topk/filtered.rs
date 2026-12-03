@@ -213,7 +213,7 @@ pub fn run(
 #[cfg(feature = "test-hooks")]
 fn interrupt(db: &DbInstance, queries: &[String]) {
     use cozo::measurement::{capture, now_ns, probe_fts_interruption};
-    for phase in [
+    let phases = [
         "cold statistics",
         "term scan",
         "exhaustive term scan",
@@ -224,7 +224,13 @@ fn interrupt(db: &DbInstance, queries: &[String]) {
         "heap build",
         "heap extraction",
         "read",
-    ] {
+    ];
+    let only = std::env::var("FTS_INTERRUPT_PHASE").ok();
+    assert!(only.as_ref().is_none_or(|p| phases.contains(&p.as_str())));
+    for phase in phases {
+        if only.as_deref().is_some_and(|p| p != phase) {
+            continue;
+        }
         for timeout in [false, true] {
             FTS_FORCE_EXHAUSTIVE.with(|f| f.set(phase.starts_with("exhaustive")));
             // TF avoids seeding the disabled statistics cache in the later phases.

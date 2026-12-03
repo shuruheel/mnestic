@@ -127,6 +127,10 @@ struct PositionInfo {
     position: u32,
 }
 
+// A single-column document key is common. Keep it inline so cancelling an
+// exhaustive search does not have to free a separate tuple for every match.
+type RankedKey = smallvec::SmallVec<[DataValue; 1]>;
+
 /// Per-document result of an FTS sub-expression: the score plus, when the
 /// query binds `bind_spans`, the byte spans of the occurrences that evidence
 /// the match (left empty otherwise — spans are collected only on demand).
@@ -603,7 +607,7 @@ impl<'a> SessionTx<'a> {
         n: usize,
         avgdl: f64,
         progress: &SearchProgress<'_>,
-    ) -> Result<FxHashMap<Tuple, DocHit>> {
+    ) -> Result<FxHashMap<RankedKey, DocHit>> {
         // Spans are collected only when the query binds them (`bind_spans`);
         // otherwise every arm leaves them empty and pays nothing.
         let want_spans = config.bind_spans.is_some();
@@ -629,7 +633,7 @@ impl<'a> SessionTx<'a> {
                             l.booster.0,
                             config,
                         );
-                        res.insert(key, DocHit { score, spans: vec![] });
+                        res.insert(RankedKey::from_vec(key), DocHit { score, spans: vec![] });
                     }
                     return Ok(res);
                 }
@@ -651,7 +655,7 @@ impl<'a> SessionTx<'a> {
                         config,
                     );
                     let spans = el.position_info.iter().map(|p| (p.from, p.to)).collect();
-                    res.insert(el.key, DocHit { score, spans });
+                    res.insert(RankedKey::from_vec(el.key), DocHit { score, spans });
                 }
                 res
             }
@@ -746,7 +750,7 @@ impl<'a> SessionTx<'a> {
                         } else {
                             vec![]
                         };
-                        (k, DocHit { score, spans })
+                        (RankedKey::from_vec(k), DocHit { score, spans })
                     })
                     .collect()
             }
@@ -773,7 +777,7 @@ impl<'a> SessionTx<'a> {
                 // BM25 sums each query term's contribution (a doc matching more terms
                 // ranks higher); tf/tf_idf keep upstream's max-combine for compatibility.
                 let sum_terms = config.score_kind == FtsScoreKind::Bm25;
-                let mut res: FxHashMap<Tuple, DocHit> = FxHashMap::default();
+                let mut res: FxHashMap<RankedKey, DocHit> = FxHashMap::default();
                 for nxt in ls {
                     // Direct accumulation for plain non-prefix literals when spans are not
                     // requested: avoids building and merging a per-term intermediate FxHashMap
@@ -789,7 +793,9 @@ impl<'a> SessionTx<'a> {
                                         config.candidates.as_deref(),
                                         progress,
                                     )?;
-                                res.reserve(found_docs.len());
+                                // The accumulator already contains earlier terms. Reserve
+                                // for the largest known list; grow on genuinely new keys.
+                                res.reserve(found_docs.len().saturating_sub(res.len()));
                                 for (key, tf, doc_len) in found_docs {
                                     progress.step("exhaustive scoring")?;
                                     let score = Self::fts_compute_score(
@@ -801,7 +807,7 @@ impl<'a> SessionTx<'a> {
                                         l.booster.0,
                                         config,
                                     );
-                                    match res.get_mut(&key) {
+                                    match res.get_mut(key.as_slice()) {
                                         Some(old_v) => {
                                             old_v.score = if sum_terms {
                                                 old_v.score + score
@@ -810,7 +816,7 @@ impl<'a> SessionTx<'a> {
                                             };
                                         }
                                         None => {
-                                            res.insert(key, DocHit { score, spans: vec![] });
+                                            res.insert(RankedKey::from_vec(key), DocHit { score, spans: vec![] });
                                         }
                                     }
                                 }
@@ -939,7 +945,7 @@ impl<'a> SessionTx<'a> {
                         } else {
                             vec![]
                         };
-                        (k, DocHit { score, spans })
+                        (RankedKey::from_vec(k), DocHit { score, spans })
                     })
                     .collect()
             }
@@ -1175,7 +1181,7 @@ impl<'a> SessionTx<'a> {
         n: usize,
         avgdl: f64,
         progress: &SearchProgress<'_>,
-    ) -> Result<impl Iterator<Item = (Tuple, DocHit)>> {
+    ) -> Result<impl Iterator<Item = (RankedKey, DocHit)>> {
         let matches = self.fts_search_impl(ast, config, n, avgdl, progress)?;
         let mut ranked = Vec::with_capacity(matches.len());
         for entry in matches {
@@ -1196,9 +1202,9 @@ impl<'a> SessionTx<'a> {
 
     /// One admission loop for both rankings and both sides of the boundary.
     /// No batch can include a key past the kth surviving row.
-    fn fts_fetch_ranked(
+    fn fts_fetch_ranked<K: AsRef<[DataValue]>>(
         &self,
-        mut ranked: impl Iterator<Item = (Tuple, DocHit)>,
+        mut ranked: impl Iterator<Item = (K, DocHit)>,
         config: &FtsSearch,
         filter_code: &Option<(Vec<Bytecode>, SourceSpan)>,
         stack: &mut Vec<DataValue>,
@@ -1213,7 +1219,7 @@ impl<'a> SessionTx<'a> {
             if batch.is_empty() {
                 break;
             }
-            let keys: Vec<_> = batch.iter().map(|(key, _)| key.as_slice()).collect();
+            let keys: Vec<_> = batch.iter().map(|(key, _)| key.as_ref()).collect();
             progress.check("read")?;
             crate::fts::FTS_BASE_ROW_FETCHES.with(|c| c.set(c.get() + keys.len() as u64));
             let base_rows = config.base_handle.get_current_batch(self, &keys)?;
