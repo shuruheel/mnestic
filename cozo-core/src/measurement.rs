@@ -478,3 +478,77 @@ mod engine_tests {
             .any(|e| e.phase == "commit" && e.completed));
     }
 }
+
+/// Result of arming a real query cancellation or deadline immediately after a
+/// successful FTS checkpoint. Timestamps share the capture clock.
+#[derive(Debug, Default, Clone, Serialize)]
+pub struct FtsInterruption {
+    pub armed_ns: Option<u64>,
+    pub detected_in: Option<&'static str>,
+}
+
+struct FtsProbe {
+    phase: &'static str,
+    timeout: bool,
+    result: FtsInterruption,
+}
+
+thread_local! {
+    static FTS_PROBE: RefCell<Option<FtsProbe>> = const { RefCell::new(None) };
+}
+
+/// Run a single diagnostic probe on the calling thread. Deadline probes
+/// wait for the caller's configured deadline once the chosen phase is live.
+pub fn probe_fts_interruption<T>(
+    phase: &'static str,
+    timeout: bool,
+    f: impl FnOnce() -> T,
+) -> (T, FtsInterruption) {
+    FTS_PROBE.with(|slot| {
+        assert!(slot.borrow().is_none());
+        *slot.borrow_mut() = Some(FtsProbe {
+            phase,
+            timeout,
+            result: Default::default(),
+        });
+    });
+    struct Clear;
+    impl Drop for Clear {
+        fn drop(&mut self) {
+            FTS_PROBE.with(|slot| slot.borrow_mut().take());
+        }
+    }
+    let _clear = Clear;
+    let value = f();
+    (
+        value,
+        FTS_PROBE.with(|slot| slot.borrow().as_ref().unwrap().result.clone()),
+    )
+}
+
+pub(crate) fn fts_checkpoint(phase: &'static str, poison: &crate::Poison) -> Result<()> {
+    FTS_PROBE.with(|slot| {
+        let mut slot = slot.borrow_mut();
+        let Some(probe) = slot.as_mut() else {
+            return poison.check();
+        };
+        if let Err(e) = poison.check() {
+            probe.result.detected_in = Some(phase);
+            return Err(e);
+        }
+        if probe.phase == phase && probe.result.armed_ns.is_none() {
+            probe.result.armed_ns = Some(if probe.timeout {
+                let deadline = poison.deadline.expect("probe requires a query deadline");
+                let epoch = *EPOCH.get_or_init(Instant::now);
+                let timestamp = deadline.duration_since(epoch).as_nanos() as u64;
+                std::thread::sleep(deadline.saturating_duration_since(Instant::now()));
+                timestamp
+            } else {
+                let timestamp = now_ns();
+                poison.kill();
+                timestamp
+            });
+        }
+        Ok(())
+    })
+}

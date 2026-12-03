@@ -25,42 +25,95 @@ use std::cmp::Reverse;
 use std::collections::HashMap;
 use thiserror::Error;
 
-#[derive(Default)]
-pub(crate) struct FtsCache {
-    // Deliberately stateless. Both BM25 corpus statistics — the document count `N` and the
-    // average document length `avgdl` — come from the transaction's doc-stats view (see
-    // `get_doc_stats_for_index`), so there is nothing left to memoize per query. It is
-    // kept as a type so the `fts_search` signature and the `query/ra.rs` plumbing stay stable.
+use crate::data::relation::ColType;
+use crate::runtime::db::{MemBudget, Poison};
+use std::collections::BinaryHeap;
+
+/// A single cadence across scans, merges and heap operations. Check often
+/// enough that a cold posting scan can still observe a short deadline.
+struct SearchProgress<'a> {
+    poison: &'a Poison,
+    count: std::cell::Cell<u16>,
 }
 
-impl FtsCache {
-    /// The BM25 corpus statistics for an index: `(total_tokens, n_docs)`.
-    ///
-    /// **O(1)** on the serialized warm path: reads transaction-local totals or
-    /// a compatible committed entry from the process-level cache on the `Db`.
-    /// Cold, invalidated or overlapping snapshots seed their own totals with a
-    /// deduplicated full scan. Writes maintain local totals incrementally (see
-    /// `SessionTx::finish_fts_change`) and publish them only after a safe commit.
-    /// Nothing here writes a shared storage key: a durable counter written from
-    /// every document transaction makes all concurrent writers conflict on one
-    /// RocksDB lock (the 0.8.3 design, reverted).
-    ///
-    /// `n_docs` is the number of documents **carrying at least one posting** — the
-    /// population that `df` and `avgdl` are also measured against, and therefore the
-    /// `N` Okapi BM25's IDF term is defined over. It is *not* the base relation's row
-    /// count: a row whose extracted text yields no tokens is in the relation but is not
-    /// a document in the collection being searched, and rows loaded by `import_relations`
-    /// (which maintains no FTS index) are not documents either. Sourcing `N` from the
-    /// relation instead was both wrong (it mixes a relation-derived `N` into an IDF whose
-    /// `df` is index-derived) and ruinously slow (a full relation scan on every query).
-    /// Both counts come from the same posting snapshot as the ranked query.
-    /// See `docs/specs/fts-corpus-stats.md`.
-    fn get_doc_stats_for_index(
-        &mut self,
-        idx: &RelationHandle,
-        tx: &SessionTx<'_>,
-    ) -> Result<(u64, u64)> {
-        tx.fts_doc_stats(idx)
+impl SearchProgress<'_> {
+    #[inline]
+    fn step(&self, phase: &'static str) -> Result<()> {
+        let n = self.count.get().wrapping_add(1);
+        self.count.set(n);
+        if n & 1023 == 0 {
+            self.check(phase)?;
+        }
+        Ok(())
+    }
+
+    #[inline]
+    fn check(&self, _phase: &'static str) -> Result<()> {
+        #[cfg(feature = "test-hooks")]
+        {
+            crate::measurement::fts_checkpoint(_phase, self.poison)
+        }
+        #[cfg(not(feature = "test-hooks"))]
+        {
+            self.poison.check()
+        }
+    }
+}
+
+// Null sorts before every member of each of these types. Lists and tuples
+// compare lexicographically, so the property recurses through their schema.
+fn byte_ordered_key(ty: &ColType) -> bool {
+    match ty {
+        ColType::Any | ColType::Vec { .. } => false,
+        ColType::List { eltype, .. } => byte_ordered_key(&eltype.coltype),
+        ColType::Tuple(fields) => fields.iter().all(|f| byte_ordered_key(&f.coltype)),
+        ColType::Bool
+        | ColType::Int
+        | ColType::Float
+        | ColType::String
+        | ColType::Bytes
+        | ColType::Uuid
+        | ColType::Validity
+        | ColType::TxTime
+        | ColType::Json => true,
+    }
+}
+
+#[derive(Default)]
+struct Fetched {
+    rows: Vec<Tuple>,
+    dangling: u64,
+    missing_lookup: u64,
+}
+
+/// Capacities are grown from actual matches. Debit on every exit, including
+/// a failed charge or reservation.
+struct HeapCharge<'a> {
+    budget: Option<&'a MemBudget>,
+    bytes: usize,
+}
+
+impl HeapCharge<'_> {
+    fn growth(&mut self, capacity: usize) -> Result<usize> {
+        let additional = capacity.max(1);
+        let next = capacity
+            .checked_add(additional)
+            .and_then(|n| n.checked_mul(std::mem::size_of::<Kept<'_>>()))
+            .ok_or_else(|| miette!("FTS heap capacity overflow"))?;
+        let delta = next - self.bytes;
+        self.bytes = next;
+        if let Some(budget) = self.budget {
+            budget.charge_checked(delta)?;
+        }
+        Ok(additional)
+    }
+}
+
+impl Drop for HeapCharge<'_> {
+    fn drop(&mut self) {
+        if let Some(budget) = self.budget {
+            budget.debit(self.bytes);
+        }
     }
 }
 
@@ -111,6 +164,7 @@ impl TermPostings {
 
 /// A document kept by the top-k selection. Orders worse documents greater
 /// (lower score, then larger key), so a max-heap's top is the one to evict.
+#[derive(Clone, Copy)]
 struct Kept<'a> {
     score: OrderedFloat<f64>,
     key: &'a [u8],
@@ -133,6 +187,52 @@ impl Ord for Kept<'_> {
             .score
             .cmp(&self.score)
             .then_with(|| self.key.cmp(other.key))
+    }
+}
+
+/// In-place bottom-up heap construction permits cancellation and leaves the
+/// least (best) hit at the root. Only hits needed by the reader are popped.
+struct RankedHeap<'a>(Vec<Kept<'a>>);
+
+impl<'a> RankedHeap<'a> {
+    fn new(items: Vec<Kept<'a>>, progress: &SearchProgress<'_>) -> Result<Self> {
+        let mut heap = Self(items);
+        for i in (0..heap.0.len() / 2).rev() {
+            progress.step("heap build")?;
+            heap.sift(i);
+        }
+        Ok(heap)
+    }
+
+    fn sift(&mut self, mut i: usize) {
+        let len = self.0.len();
+        let item = self.0[i];
+        while i < len / 2 {
+            let mut child = 2 * i + 1;
+            if child + 1 < len && self.0[child + 1] < self.0[child] {
+                child += 1;
+            }
+            if item <= self.0[child] {
+                break;
+            }
+            self.0[i] = self.0[child];
+            i = child;
+        }
+        self.0[i] = item;
+    }
+}
+
+impl<'a> Iterator for RankedHeap<'a> {
+    type Item = Kept<'a>;
+    fn next(&mut self) -> Option<Self::Item> {
+        if self.0.is_empty() {
+            return None;
+        }
+        let best = self.0.swap_remove(0);
+        if !self.0.is_empty() {
+            self.sift(0);
+        }
+        Some(best)
     }
 }
 
@@ -227,7 +327,11 @@ impl<'a> SessionTx<'a> {
     /// exactly once to the pre-mutation population. Cache locks are released
     /// before the scan; generation checks prevent stale scans from being
     /// published into a newer committed cache.
-    fn fts_doc_stats(&self, idx: &RelationHandle) -> Result<(u64, u64)> {
+    fn fts_doc_stats(
+        &self,
+        idx: &RelationHandle,
+        progress: &SearchProgress<'_>,
+    ) -> Result<(u64, u64)> {
         // Persisted totals, when enabled and seeded, are exact for this
         // snapshot and need no scan; see `fts/persist.rs`.
         if let Some(stats) = self.persisted_fts_doc_stats(idx)? {
@@ -236,7 +340,7 @@ impl<'a> SessionTx<'a> {
         if let Some(stats) = self.fts_stats.get(idx.id) {
             return Ok(stats);
         }
-        let stats = self.scan_fts_doc_stats(idx)?;
+        let stats = self.scan_fts_doc_stats_with(idx, || progress.step("cold statistics"))?;
         self.fts_stats.remember(idx.id, stats);
         Ok(stats)
     }
@@ -277,12 +381,21 @@ impl<'a> SessionTx<'a> {
     /// stored redundantly on every posting (`vals[3]`), so we count each document
     /// key once. This is the legacy/seed path; the steady state reads cached totals.
     pub(crate) fn scan_fts_doc_stats(&self, idx: &RelationHandle) -> Result<(u64, u64)> {
+        self.scan_fts_doc_stats_with(idx, || Ok(()))
+    }
+
+    fn scan_fts_doc_stats_with(
+        &self,
+        idx: &RelationHandle,
+        mut checkpoint: impl FnMut() -> Result<()>,
+    ) -> Result<(u64, u64)> {
         crate::fts::FTS_DOC_STATS_SCANS.with(|c| c.set(c.get() + 1));
         let start = idx.encode_partial_key_for_store(&[]);
         let end = idx.encode_partial_key_for_store(&[DataValue::Bot]);
         let mut seen: FxHashSet<Tuple> = FxHashSet::default();
         let mut total: u64 = 0;
         for item in self.store_tx.range_scan(&start, &end) {
+            checkpoint()?;
             let (kvec, vvec) = item?;
             let key_tuple = decode_tuple_from_key(&kvec, idx.metadata.keys.len());
             if seen.insert(key_tuple[1..].to_vec()) {
@@ -341,6 +454,7 @@ impl<'a> SessionTx<'a> {
         literal: &FtsLiteral,
         idx_handle: &RelationHandle,
         candidates: Option<&FxHashSet<Tuple>>,
+        progress: &SearchProgress<'_>,
     ) -> Result<(Vec<(Tuple, usize, u32)>, usize)> {
         crate::fts::FTS_LITERAL_SCANS.with(|c| c.set(c.get() + 1));
         let start_key_str = &literal.value as &str;
@@ -354,6 +468,7 @@ impl<'a> SessionTx<'a> {
         let mut global_doc_frequency = 0;
         let key_arity = idx_handle.metadata.keys.len();
         for item in self.store_tx.range_scan(&start_key_bytes, &end_key_bytes) {
+            progress.step("exhaustive term scan")?;
             let (kvec, vvec) = item?;
             let mut key_tuple = decode_tuple_from_key(&kvec, key_arity);
             let found_str_key = key_tuple[0].get_str().unwrap();
@@ -400,6 +515,7 @@ impl<'a> SessionTx<'a> {
         literal: &FtsLiteral,
         idx_handle: &RelationHandle,
         candidates: Option<&FxHashSet<Tuple>>,
+        progress: &SearchProgress<'_>,
     ) -> Result<(Vec<LiteralStats>, usize)> {
         crate::fts::FTS_LITERAL_SCANS.with(|c| c.set(c.get() + 1));
         let start_key_str = &literal.value as &str;
@@ -412,6 +528,7 @@ impl<'a> SessionTx<'a> {
         let mut results = vec![];
         let mut global_doc_frequency = 0;
         for item in self.store_tx.range_scan(&start_key_bytes, &end_key_bytes) {
+            progress.step("exhaustive term scan")?;
             let (kvec, vvec) = item?;
             let key_tuple = decode_tuple_from_key(&kvec, idx_handle.metadata.keys.len());
             let found_str_key = key_tuple[0].get_str().unwrap();
@@ -478,6 +595,7 @@ impl<'a> SessionTx<'a> {
         config: &FtsSearch,
         n: usize,
         avgdl: f64,
+        progress: &SearchProgress<'_>,
     ) -> Result<FxHashMap<Tuple, DocHit>> {
         // Spans are collected only when the query binds them (`bind_spans`);
         // otherwise every arm leaves them empty and pays nothing.
@@ -490,9 +608,11 @@ impl<'a> SessionTx<'a> {
                         l,
                         &config.idx_handle,
                         config.candidates.as_deref(),
+                        progress,
                     )?;
                     res.reserve(found_docs.len());
                     for (key, tf, doc_len) in found_docs {
+                        progress.step("exhaustive scoring")?;
                         let score = Self::fts_compute_score(
                             tf,
                             global_doc_frequency,
@@ -506,9 +626,14 @@ impl<'a> SessionTx<'a> {
                     }
                     return Ok(res);
                 }
-                let (found_docs, global_doc_frequency) =
-                    self.fts_search_literal(l, &config.idx_handle, config.candidates.as_deref())?;
+                let (found_docs, global_doc_frequency) = self.fts_search_literal(
+                    l,
+                    &config.idx_handle,
+                    config.candidates.as_deref(),
+                    progress,
+                )?;
                 for el in found_docs {
+                    progress.step("exhaustive scoring")?;
                     let score = Self::fts_compute_score(
                         el.position_info.len(),
                         global_doc_frequency,
@@ -548,7 +673,7 @@ impl<'a> SessionTx<'a> {
                 // span covers the whole phrase occurrence (spec §6.1).
                 let mut coll: FxHashMap<Tuple, Vec<(u32, u32, u32)>> = FxHashMap::default();
                 for first_el in self
-                    .fts_search_literal(&as_literal(first_tok), &config.idx_handle, None)?
+                    .fts_search_literal(&as_literal(first_tok), &config.idx_handle, None, progress)?
                     .0
                 {
                     doc_lens.insert(first_el.key.clone(), first_el.doc_len);
@@ -567,10 +692,11 @@ impl<'a> SessionTx<'a> {
                     }
                     let delta = tok.position - q0;
                     let el_res = self
-                        .fts_search_literal(&as_literal(tok), &config.idx_handle, None)?
+                        .fts_search_literal(&as_literal(tok), &config.idx_handle, None, progress)?
                         .0;
                     let mut nxt_coll: FxHashMap<Tuple, Vec<(u32, u32, u32)>> = FxHashMap::default();
                     for x in el_res {
+                        progress.step("exhaustive scoring")?;
                         if let Some(anchors) = coll.remove(&x.key) {
                             let at: FxHashMap<u32, u32> = x
                                 .position_info
@@ -619,9 +745,10 @@ impl<'a> SessionTx<'a> {
             }
             FtsExpr::And(ls) => {
                 let mut l_iter = ls.iter();
-                let mut res = self.fts_search_impl(l_iter.next().unwrap(), config, n, avgdl)?;
+                let mut res =
+                    self.fts_search_impl(l_iter.next().unwrap(), config, n, avgdl, progress)?;
                 for nxt in l_iter {
-                    let mut nxt_res = self.fts_search_impl(nxt, config, n, avgdl)?;
+                    let mut nxt_res = self.fts_search_impl(nxt, config, n, avgdl, progress)?;
                     res = res
                         .into_iter()
                         .filter_map(|(k, mut v)| {
@@ -653,9 +780,11 @@ impl<'a> SessionTx<'a> {
                                         l,
                                         &config.idx_handle,
                                         config.candidates.as_deref(),
+                                        progress,
                                     )?;
                                 res.reserve(found_docs.len());
                                 for (key, tf, doc_len) in found_docs {
+                                    progress.step("exhaustive scoring")?;
                                     let score = Self::fts_compute_score(
                                         tf,
                                         global_doc_frequency,
@@ -682,7 +811,7 @@ impl<'a> SessionTx<'a> {
                             }
                         }
                     }
-                    let nxt_res = self.fts_search_impl(nxt, config, n, avgdl)?;
+                    let nxt_res = self.fts_search_impl(nxt, config, n, avgdl, progress)?;
                     for (k, v) in nxt_res {
                         if let Some(old_v) = res.get_mut(&k) {
                             old_v.score = if sum_terms {
@@ -711,7 +840,7 @@ impl<'a> SessionTx<'a> {
                 let mut occ_spans: FxHashMap<Tuple, FxHashMap<u32, (u32, u32)>> =
                     FxHashMap::default();
                 for first_el in self
-                    .fts_search_literal(l_it.next().unwrap(), &config.idx_handle, None)?
+                    .fts_search_literal(l_it.next().unwrap(), &config.idx_handle, None, progress)?
                     .0
                 {
                     doc_lens.insert(first_el.key.clone(), first_el.doc_len);
@@ -738,7 +867,7 @@ impl<'a> SessionTx<'a> {
                 // (results were unchanged: self-distance 0 always survived).
                 for lit_nxt in l_it {
                     let el_res = self
-                        .fts_search_literal(lit_nxt, &config.idx_handle, None)?
+                        .fts_search_literal(lit_nxt, &config.idx_handle, None, progress)?
                         .0;
                     coll = el_res
                         .into_iter()
@@ -808,8 +937,11 @@ impl<'a> SessionTx<'a> {
                     .collect()
             }
             FtsExpr::Not(fst, snd) => {
-                let mut res = self.fts_search_impl(fst, config, n, avgdl)?;
-                for el in self.fts_search_impl(snd, config, n, avgdl)?.keys() {
+                let mut res = self.fts_search_impl(fst, config, n, avgdl, progress)?;
+                for el in self
+                    .fts_search_impl(snd, config, n, avgdl, progress)?
+                    .keys()
+                {
                     res.remove(el);
                 }
                 res
@@ -874,6 +1006,7 @@ impl<'a> SessionTx<'a> {
         literal: &FtsLiteral,
         idx_handle: &RelationHandle,
         candidates: Option<&FxHashSet<Tuple>>,
+        progress: &SearchProgress<'_>,
     ) -> Result<TermPostings> {
         crate::fts::FTS_LITERAL_SCANS.with(|c| c.set(c.get() + 1));
         // The key encoding is self-delimiting, so a key belongs to this term
@@ -892,6 +1025,7 @@ impl<'a> SessionTx<'a> {
             booster: literal.booster.0,
         };
         self.store_tx.range_visit(&prefix, &upper, &mut |kvec, vvec| {
+            progress.step("term scan")?;
             let Some(suffix) = kvec.strip_prefix(prefix.as_slice()) else {
                 return Ok(false);
             };
@@ -929,48 +1063,42 @@ impl<'a> SessionTx<'a> {
         Ok(out)
     }
 
-    /// Top-k ranking for a query of plain terms (one term, or terms joined by
-    /// OR), with no spans: the same scores and order as ranking every matching
-    /// document, without building that list. Each term's postings arrive in
-    /// document-key order, so a k-way merge visits each matching document
-    /// once and sums (BM25) or maxes (TF, TF-IDF) its term scores in query
-    /// order, exactly as the exhaustive path does; a k-sized heap keeps the
-    /// best. Ties rank by ascending document key on both paths. Returns
-    /// `None` for any other query shape, and otherwise the ranked hits plus
-    /// whether documents beyond them were cut off.
-    fn fts_search_topk(
-        &self,
-        ast: &FtsExpr,
+    fn plain_literals<'input>(
+        ast: &'input FtsExpr,
+        config: &FtsSearch,
+    ) -> Option<Vec<&'input FtsLiteral>> {
+        if config.bind_spans.is_some()
+            || !config.base_handle.metadata.keys[..config.base_handle.index_key_len()]
+                .iter()
+                .all(|col| byte_ordered_key(&col.typing.coltype))
+        {
+            return None;
+        }
+        let literals = match ast {
+            FtsExpr::Literal(l) => vec![l],
+            FtsExpr::Or(children) => children
+                .iter()
+                .map(|child| match child {
+                    FtsExpr::Literal(l) => Some(l),
+                    _ => None,
+                })
+                .collect::<Option<Vec<_>>>()?,
+            _ => return None,
+        };
+        literals.iter().all(|l| !l.is_prefix).then_some(literals)
+    }
+
+    /// The same merge visits both passes in term order, including repeated
+    /// literals. The callback decides which side of the rank boundary to keep.
+    fn merge_postings<'input>(
+        terms: &'input [TermPostings],
         config: &FtsSearch,
         n: usize,
         avgdl: f64,
-    ) -> Result<Option<(Vec<(Tuple, DocHit)>, bool)>> {
-        if config.bind_spans.is_some() {
-            return Ok(None);
-        }
-        let literals: Vec<&FtsLiteral> = match ast {
-            FtsExpr::Literal(l) => vec![l],
-            FtsExpr::Or(children) => {
-                let mut ls = Vec::with_capacity(children.len());
-                for child in children {
-                    match child {
-                        FtsExpr::Literal(l) => ls.push(l),
-                        _ => return Ok(None),
-                    }
-                }
-                ls
-            }
-            _ => return Ok(None),
-        };
-        if literals.iter().any(|l| l.is_prefix) {
-            return Ok(None);
-        }
-        crate::fts::FTS_TOPK_SEARCHES.with(|c| c.set(c.get() + 1));
-        let candidates = config.candidates.as_deref();
-        let terms = literals
-            .iter()
-            .map(|l| self.fts_term_postings(l, &config.idx_handle, candidates))
-            .collect::<Result<Vec<_>>>()?;
+        progress: &SearchProgress<'_>,
+        phase: &'static str,
+        mut offer: impl FnMut(Kept<'input>) -> Result<()>,
+    ) -> Result<()> {
         let idfs: Vec<f64> = terms
             .iter()
             .map(|t| Self::fts_idf(config.score_kind, t.df, n))
@@ -988,10 +1116,6 @@ impl<'a> SessionTx<'a> {
             )
         };
 
-        let k = config.k;
-        let mut kept: std::collections::BinaryHeap<Kept<'_>> =
-            std::collections::BinaryHeap::with_capacity(k.saturating_add(1));
-        let mut distinct = 0usize;
         // Merge front: (key, term, posting index), smallest key first and,
         // among equal keys, terms in query order.
         let mut front: std::collections::BinaryHeap<Reverse<(&[u8], usize, usize)>> = terms
@@ -1002,6 +1126,7 @@ impl<'a> SessionTx<'a> {
             .collect();
         let mut current: Option<(&[u8], f64)> = None;
         while let Some(mut top) = front.peek_mut() {
+            progress.step(phase)?;
             let Reverse((key, ti, i)) = *top;
             // Advance this term in place: one sift instead of a pop and a push.
             if i + 1 < terms[ti].ends.len() {
@@ -1016,53 +1141,22 @@ impl<'a> SessionTx<'a> {
                 }
                 _ => {
                     if let Some((cur, acc)) = current.take() {
-                        distinct += 1;
-                        Self::fts_topk_offer(&mut kept, k, cur, acc);
+                        offer(Kept {
+                            key: cur,
+                            score: OrderedFloat(acc),
+                        })?;
                     }
                     current = Some((key, s));
                 }
             }
         }
         if let Some((cur, acc)) = current.take() {
-            distinct += 1;
-            Self::fts_topk_offer(&mut kept, k, cur, acc);
+            offer(Kept {
+                key: cur,
+                score: OrderedFloat(acc),
+            })?;
         }
-        let truncated = distinct > kept.len();
-        // Ascending `Kept` order is best first.
-        let doc_arity = config.idx_handle.metadata.keys.len().saturating_sub(1);
-        let ranked = kept
-            .into_sorted_vec()
-            .into_iter()
-            .map(|hit| {
-                (
-                    decode_key_suffix(hit.key, doc_arity),
-                    DocHit {
-                        score: hit.score.0,
-                        spans: vec![],
-                    },
-                )
-            })
-            .collect();
-        Ok(Some((ranked, truncated)))
-    }
-
-    fn fts_topk_offer<'k>(
-        kept: &mut std::collections::BinaryHeap<Kept<'k>>,
-        k: usize,
-        key: &'k [u8],
-        score: f64,
-    ) {
-        let cand = Kept {
-            score: OrderedFloat(score),
-            key,
-        };
-        if kept.len() < k {
-            kept.push(cand);
-        } else if let Some(mut worst) = kept.peek_mut() {
-            if cand < *worst {
-                *worst = cand;
-            }
-        }
+        Ok(())
     }
 
     /// Every matching document, best first: score descending, then document
@@ -1073,9 +1167,10 @@ impl<'a> SessionTx<'a> {
         config: &FtsSearch,
         n: usize,
         avgdl: f64,
+        progress: &SearchProgress<'_>,
     ) -> Result<Vec<(Tuple, DocHit)>> {
         let mut result: Vec<_> = self
-            .fts_search_impl(ast, config, n, avgdl)?
+            .fts_search_impl(ast, config, n, avgdl, progress)?
             .into_iter()
             .collect();
         result.sort_by(|(ka, a), (kb, b)| {
@@ -1086,39 +1181,50 @@ impl<'a> SessionTx<'a> {
         Ok(result)
     }
 
-    /// Read base rows for ranked hits, best first, until `k` rows survive
-    /// (dangling postings and the filter drop hits). Returns the rows and the
-    /// number of dangling hits seen.
+    /// One admission loop for both rankings and both sides of the boundary.
+    /// No batch can include a key past the kth surviving row.
     fn fts_fetch_ranked(
         &self,
-        result: &[(Tuple, DocHit)],
+        mut ranked: impl Iterator<Item = (Tuple, DocHit)>,
         config: &FtsSearch,
         filter_code: &Option<(Vec<Bytecode>, SourceSpan)>,
         stack: &mut Vec<DataValue>,
-    ) -> Result<(Vec<Tuple>, u64)> {
-        // Fetch in batches of the remaining needed rows so a healthy index
-        // still reads exactly `k` base rows, using one `multi_get` instead of
-        // `k` serial point gets (E7).
-        let mut ret = Vec::with_capacity(config.k.min(result.len()));
-        let mut dangling = 0u64;
-        let mut idx = 0usize;
-        while ret.len() < config.k && idx < result.len() {
-            let need = (config.k - ret.len()).min(result.len() - idx);
-            let slice = &result[idx..idx + need];
-            let key_slices: Vec<&[DataValue]> = slice.iter().map(|(k, _)| k.as_slice()).collect();
-            crate::fts::FTS_BASE_ROW_FETCHES.with(|count| count.set(count.get() + need as u64));
-            let base_rows = config.base_handle.get_current_batch(self, &key_slices)?;
-            for ((_, hit), row_opt) in slice.iter().zip(base_rows) {
-                let Some(mut cand_tuple) = row_opt else {
-                    dangling += 1;
+        progress: &SearchProgress<'_>,
+        phase: &'static str,
+        fetched: &mut Fetched,
+    ) -> Result<()> {
+        while fetched.rows.len() < config.k {
+            progress.check(phase)?;
+            let need = (config.k - fetched.rows.len()).min(1024);
+            let batch: Vec<_> = ranked.by_ref().take(need).collect();
+            if batch.is_empty() {
+                break;
+            }
+            let keys: Vec<_> = batch.iter().map(|(key, _)| key.as_slice()).collect();
+            progress.check("read")?;
+            crate::fts::FTS_BASE_ROW_FETCHES.with(|c| c.set(c.get() + keys.len() as u64));
+            let base_rows = config.base_handle.get_current_batch(self, &keys)?;
+            let mut lookup_rows = if let Some(lookup) = &config.lookup {
+                progress.check("read")?;
+                let present: Vec<_> = keys
+                    .iter()
+                    .zip(&base_rows)
+                    .filter_map(|(&k, row)| row.as_ref().map(|_| k))
+                    .collect();
+                Some(lookup.handle.get_current_batch(self, &present)?.into_iter())
+            } else {
+                None
+            };
+            for ((_, hit), row) in batch.into_iter().zip(base_rows) {
+                let Some(mut cand_tuple) = row else {
+                    fetched.dangling += 1;
                     continue;
                 };
-
                 if config.bind_score.is_some() {
                     cand_tuple.push(DataValue::from(hit.score));
                 }
                 if config.bind_spans.is_some() {
-                    let mut spans = hit.spans.clone();
+                    let mut spans = hit.spans;
                     spans.sort_unstable();
                     spans.dedup();
                     cand_tuple.push(DataValue::List(
@@ -1134,17 +1240,26 @@ impl<'a> SessionTx<'a> {
                     ));
                 }
 
+                let output_len = cand_tuple.len();
+                if let (Some(lookup), Some(rows)) = (&config.lookup, &mut lookup_rows) {
+                    let Some(row) = rows.next().expect("one lookup result per present base row")
+                    else {
+                        fetched.missing_lookup += 1;
+                        continue;
+                    };
+                    cand_tuple.extend(lookup.columns.iter().map(|(_, i)| row[*i].clone()));
+                }
                 if let Some((code, span)) = filter_code {
+                    crate::fts::FTS_PREDICATES.with(|c| c.set(c.get() + 1));
                     if !eval_bytecode_pred(code, &cand_tuple, stack, *span)? {
                         continue;
                     }
                 }
-
-                ret.push(cand_tuple);
+                cand_tuple.truncate(output_len);
+                fetched.rows.push(cand_tuple);
             }
-            idx += need;
         }
-        Ok((ret, dangling))
+        Ok(())
     }
 
     pub(crate) fn fts_search(
@@ -1154,8 +1269,13 @@ impl<'a> SessionTx<'a> {
         filter_code: &Option<(Vec<Bytecode>, SourceSpan)>,
         tokenizer: &TextAnalyzer,
         stack: &mut Vec<DataValue>,
-        cache: &mut FtsCache,
+        poison: &Poison,
     ) -> Result<Vec<Tuple>> {
+        let progress = SearchProgress {
+            poison,
+            count: Default::default(),
+        };
+        poison.check()?;
         let ast = parse_fts_query(q)?.tokenize(tokenizer)?;
         if ast.is_empty() {
             return Ok(vec![]);
@@ -1184,12 +1304,11 @@ impl<'a> SessionTx<'a> {
         let (n, avgdl) = match config.score_kind {
             FtsScoreKind::Tf => (0, 0.0),
             FtsScoreKind::TfIdf => {
-                let (_, n_docs) = cache.get_doc_stats_for_index(&config.idx_handle, self)?;
+                let (_, n_docs) = self.fts_doc_stats(&config.idx_handle, &progress)?;
                 (n_docs as usize, 0.0)
             }
             FtsScoreKind::Bm25 => {
-                let (total_tokens, n_docs) =
-                    cache.get_doc_stats_for_index(&config.idx_handle, self)?;
+                let (total_tokens, n_docs) = self.fts_doc_stats(&config.idx_handle, &progress)?;
                 let avgdl = if n_docs > 0 {
                     total_tokens as f64 / n_docs as f64
                 } else {
@@ -1198,33 +1317,131 @@ impl<'a> SessionTx<'a> {
                 (n_docs as usize, avgdl)
             }
         };
-        // The ranked list is not cut to `k` before the base rows are read: a
-        // hit can be dropped (dangling posting, or the filter), and the
-        // next-best hit must then take its place. Plain-term queries without a
-        // filter rank only the top `k`; if dangling postings then leave fewer
-        // than `k` rows, the full ranking supplies the rest.
-        let fast = if filter_code.is_none()
-            && !crate::fts::FTS_FORCE_EXHAUSTIVE.with(|force| force.get())
-        {
-            self.fts_search_topk(&ast, config, n, avgdl)?
-        } else {
-            None
-        };
-        let (ret, dangling) = match fast {
-            Some((top, truncated)) => {
-                let (ret, dangling) = self.fts_fetch_ranked(&top, config, filter_code, stack)?;
-                if truncated && ret.len() < config.k {
-                    let full = self.fts_ranked_exhaustive(&ast, config, n, avgdl)?;
-                    self.fts_fetch_ranked(&full, config, filter_code, stack)?
+        let mut fetched = Fetched::default();
+        let fast = !crate::fts::FTS_FORCE_EXHAUSTIVE.with(|f| f.get());
+        if let Some(literals) = fast.then(|| Self::plain_literals(&ast, config)).flatten() {
+            crate::fts::FTS_TOPK_SEARCHES.with(|c| c.set(c.get() + 1));
+            let terms = literals
+                .into_iter()
+                .map(|l| {
+                    self.fts_term_postings(
+                        l,
+                        &config.idx_handle,
+                        config.candidates.as_deref(),
+                        &progress,
+                    )
+                })
+                .collect::<Result<Vec<_>>>()?;
+            let h = if filter_code.is_some() {
+                config.k.saturating_mul(2).saturating_add(16)
+            } else {
+                config.k
+            };
+            let mut truncated = false;
+            let mut charge = HeapCharge {
+                budget: poison.mem.as_ref(),
+                bytes: 0,
+            };
+            let mut kept = BinaryHeap::new();
+            Self::merge_postings(&terms, config, n, avgdl, &progress, "first merge", |hit| {
+                if kept.len() < h {
+                    if kept.len() == kept.capacity() {
+                        kept.try_reserve_exact(charge.growth(kept.capacity())?)
+                            .map_err(|e| miette!("FTS heap reservation: {e}"))?;
+                    }
+                    kept.push(hit);
                 } else {
-                    (ret, dangling)
+                    truncated = true;
+                    if let Some(mut worst) = kept.peek_mut() {
+                        if hit < *worst {
+                            *worst = hit;
+                        }
+                    }
                 }
+                Ok(())
+            })?;
+            let boundary = kept.peek().copied();
+            let decode = |hit: Kept<'_>| {
+                (
+                    decode_key_suffix(hit.key, config.base_handle.index_key_len()),
+                    DocHit {
+                        score: hit.score.0,
+                        spans: Vec::new(),
+                    },
+                )
+            };
+            let prefix = RankedHeap::new(kept.into_vec(), &progress)?;
+            self.fts_fetch_ranked(
+                prefix.map(decode),
+                config,
+                filter_code,
+                stack,
+                &progress,
+                "list extraction",
+                &mut fetched,
+            )?;
+            drop(charge);
+            if truncated && fetched.rows.len() < config.k {
+                crate::fts::FTS_WIDENINGS.with(|c| c.set(c.get() + 1));
+                let boundary = boundary.expect("positive prefix size");
+                let mut tail = Vec::new();
+                let mut charge = HeapCharge {
+                    budget: poison.mem.as_ref(),
+                    bytes: 0,
+                };
+                Self::merge_postings(&terms, config, n, avgdl, &progress, "second merge", |hit| {
+                    if hit > boundary {
+                        if tail.len() == tail.capacity() {
+                            tail.try_reserve_exact(charge.growth(tail.capacity())?)
+                                .map_err(|e| miette!("FTS heap reservation: {e}"))?;
+                        }
+                        tail.push(hit);
+                    }
+                    Ok(())
+                })?;
+                let tail = RankedHeap::new(tail, &progress)?;
+                self.fts_fetch_ranked(
+                    tail.map(decode),
+                    config,
+                    filter_code,
+                    stack,
+                    &progress,
+                    "heap extraction",
+                    &mut fetched,
+                )?;
             }
-            None => {
-                let full = self.fts_ranked_exhaustive(&ast, config, n, avgdl)?;
-                self.fts_fetch_ranked(&full, config, filter_code, stack)?
-            }
-        };
+        } else {
+            let full = self.fts_ranked_exhaustive(&ast, config, n, avgdl, &progress)?;
+            self.fts_fetch_ranked(
+                full.into_iter(),
+                config,
+                filter_code,
+                stack,
+                &progress,
+                "list extraction",
+                &mut fetched,
+            )?;
+        }
+        let Fetched {
+            rows: ret,
+            dangling,
+            missing_lookup,
+        } = fetched;
+        if missing_lookup > 0 {
+            let name = &config
+                .lookup
+                .as_ref()
+                .expect("configured lookup")
+                .handle
+                .name;
+            crate::fts::FTS_MISSING_LOOKUP_ROWS
+                .fetch_add(missing_lookup, std::sync::atomic::Ordering::Relaxed);
+            crate::runtime::diagnostics::emit(
+                "fts.missing_lookup_row",
+                format!("{missing_lookup} ranked document(s) have no lookup row in '{name}'"),
+                format!("check the logical keys present in '{name}'"),
+            );
+        }
         if dangling > 0 {
             crate::fts::FTS_DANGLING_POSTINGS_SKIPPED
                 .fetch_add(dangling, std::sync::atomic::Ordering::Relaxed);
@@ -1442,6 +1659,139 @@ pub(crate) fn encode_fts_rows_for_tuple(
 mod tests {
     use super::decode_fts_posting_tf_doc_len;
     use crate::data::value::DataValue;
+
+    #[test]
+    fn encoded_key_order_matches_the_eligible_column_types() {
+        use super::{byte_ordered_key, ColType};
+        use crate::data::memcmp::MemCmpEncoder;
+        use crate::data::relation::{NullableColType, VecElementType};
+        use crate::data::value::{JsonData, UuidWrapper};
+        use rand::{Rng, SeedableRng};
+        let mut rng = rand::rngs::StdRng::seed_from_u64(42);
+        let mut ints = vec![
+            i64::MIN,
+            i64::MAX,
+            -(1i64 << 53),
+            -(1i64 << 53) - 1,
+            0,
+            1i64 << 53,
+            (1i64 << 53) + 1,
+        ];
+        ints.extend((0..40).map(|_| rng.gen::<i64>()));
+        let mut floats: Vec<_> = (0..40).map(|_| f64::from_bits(rng.gen())).collect();
+        floats.extend([
+            0.0,
+            -0.0,
+            f64::INFINITY,
+            f64::NEG_INFINITY,
+            f64::NAN,
+            -f64::NAN,
+        ]);
+        let validities: Vec<_> = ints
+            .iter()
+            .flat_map(|&i| [false, true].map(|b| DataValue::Validity((i, b).into())))
+            .collect();
+        let bytes: Vec<Vec<u8>> = (0..45)
+            .map(|i| (0..(i % 18)).map(|_| rng.gen()).collect())
+            .collect();
+        let cases = [
+            (ColType::Bool, vec![false.into(), true.into()]),
+            (
+                ColType::Int,
+                ints.iter().copied().map(DataValue::from).collect(),
+            ),
+            (
+                ColType::Float,
+                floats.into_iter().map(DataValue::from).collect(),
+            ),
+            (
+                ColType::String,
+                bytes.iter().map(|b| format!("ü{b:?}").into()).collect(),
+            ),
+            (
+                ColType::Bytes,
+                bytes.into_iter().map(DataValue::Bytes).collect(),
+            ),
+            (
+                ColType::Uuid,
+                (0..40)
+                    .map(|_| DataValue::Uuid(UuidWrapper(uuid::Uuid::from_u128(rng.gen()))))
+                    .collect(),
+            ),
+            (ColType::Validity, validities.clone()),
+            (ColType::TxTime, validities),
+            (
+                ColType::Json,
+                ints.iter()
+                    .map(|i| DataValue::Json(JsonData(serde_json::json!({"n":i}))))
+                    .collect(),
+            ),
+        ];
+        let check = |ty, values: Vec<DataValue>| {
+            assert!(byte_ordered_key(&ty));
+            let keys: Vec<_> = std::iter::once(DataValue::Null)
+                .chain(values)
+                .map(|v| {
+                    let mut key = Vec::new();
+                    key.encode_datavalue(&v);
+                    (v, key)
+                })
+                .collect();
+            for (a, ka) in &keys {
+                for (b, kb) in &keys {
+                    assert_eq!(a.cmp(b), ka.cmp(kb), "{ty:?} {a:?} {b:?}");
+                }
+            }
+        };
+        let nullable = |coltype| NullableColType {
+            coltype,
+            nullable: true,
+        };
+        for (ty, values) in cases {
+            check(ty.clone(), values.clone());
+            let mut lists = vec![DataValue::List(vec![])];
+            lists.extend(values.iter().map(|v| DataValue::List(vec![v.clone()])));
+            lists.extend(
+                values
+                    .iter()
+                    .rev()
+                    .map(|v| DataValue::List(vec![v.clone(), DataValue::Null])),
+            );
+            check(
+                ColType::List {
+                    eltype: Box::new(nullable(ty.clone())),
+                    len: None,
+                },
+                lists,
+            );
+            check(
+                ColType::Tuple(vec![nullable(ColType::Int), nullable(ty)]),
+                values
+                    .into_iter()
+                    .enumerate()
+                    .map(|(i, v)| DataValue::List(vec![((i % 3) as i64).into(), v]))
+                    .collect(),
+            );
+        }
+        for ty in [
+            ColType::Any,
+            ColType::Vec {
+                eltype: VecElementType::F32,
+                len: 1,
+            },
+            ColType::Vec {
+                eltype: VecElementType::F64,
+                len: 2,
+            },
+        ] {
+            assert!(!byte_ordered_key(&ty));
+            assert!(!byte_ordered_key(&ColType::List {
+                eltype: Box::new(nullable(ty.clone())),
+                len: None
+            }));
+            assert!(!byte_ordered_key(&ColType::Tuple(vec![nullable(ty)])));
+        }
+    }
 
     fn encode_blob(vals: &[DataValue]) -> Vec<u8> {
         let mut out = vec![0u8; 8];

@@ -696,10 +696,11 @@ impl InputProgram {
         // selector. Kind-aware — plain and vt-only relations are untouched,
         // so mixed queries keep working (with only their tt-stamped atoms
         // pinned; the docs call out the partial-reproducibility caveat).
+        let mut lookup_handles = BTreeMap::new();
         if let Some(t) = self.out_opts.as_of {
             let mut applied = false;
             for rules_or_fixed in self.prog.values_mut() {
-                apply_as_of_default(rules_or_fixed, t, tx, &mut applied)?;
+                apply_as_of_default(rules_or_fixed, t, tx, &mut applied, &mut lookup_handles)?;
             }
             if !applied {
                 bail!(
@@ -735,7 +736,7 @@ impl InputProgram {
                             inner: rule.body,
                             span: rule.span,
                         }
-                        .disjunctive_normal_form(tx)?;
+                        .disjunctive_normal_form(tx, &lookup_handles)?;
                         let mut new_head = Vec::with_capacity(rule.head.len());
                         let mut seen: BTreeMap<&Symbol, Vec<Symbol>> = BTreeMap::default();
                         for symb in rule.head.iter() {
@@ -1025,6 +1026,7 @@ fn apply_as_of_default(
     t: ValidityTs,
     tx: &SessionTx<'_>,
     applied: &mut bool,
+    lookup_handles: &mut FtsLookupHandles,
 ) -> Result<()> {
     fn is_tt_stamped(name: &Symbol, tx: &SessionTx<'_>) -> bool {
         tx.get_relation(name, false)
@@ -1048,7 +1050,13 @@ fn apply_as_of_default(
         }
         Ok(())
     }
-    fn walk(atom: &mut InputAtom, t: ValidityTs, tx: &SessionTx<'_>, applied: &mut bool) -> Result<()> {
+    fn walk(
+        atom: &mut InputAtom,
+        t: ValidityTs,
+        tx: &SessionTx<'_>,
+        applied: &mut bool,
+        lookup_handles: &mut FtsLookupHandles,
+    ) -> Result<()> {
         match atom {
             InputAtom::Relation { inner } => {
                 reject_index(&inner.name, tx, applied)?;
@@ -1068,14 +1076,30 @@ fn apply_as_of_default(
                     }
                 }
             }
-            InputAtom::Negation { inner, .. } => walk(inner, t, tx, applied)?,
+            InputAtom::Negation { inner, .. } => walk(inner, t, tx, applied, lookup_handles)?,
             InputAtom::Conjunction { inner, .. } | InputAtom::Disjunction { inner, .. } => {
                 for a in inner {
-                    walk(a, t, tx, applied)?;
+                    walk(a, t, tx, applied, lookup_handles)?;
                 }
             }
             InputAtom::Search { inner } => {
                 if let Ok(handle) = tx.get_relation(&inner.relation, false) {
+                    if handle.fts_indices.contains_key(&inner.index.name) {
+                        if let Some(target) = inner.resolve_fts_lookup(tx, lookup_handles)? {
+                            if target.has_txtime() {
+                                return Err(unsupported(&target.name));
+                            }
+                            // Preserve the single evaluated target through normalization.
+                            inner.parameters.insert(
+                                "lookup".into(),
+                                Expr::Const {
+                                    val: DataValue::Str(target.name.clone()),
+                                    span: inner.span,
+                                },
+                            );
+                            lookup_handles.insert(target.name.clone(), target);
+                        }
+                    }
                     if handle.has_txtime() {
                         *applied = true;
                         if handle.is_tt_only() && handle.hnsw_indices.contains_key(&inner.index.name)
@@ -1097,7 +1121,7 @@ fn apply_as_of_default(
         InputInlineRulesOrFixed::Rules { rules } => {
             for rule in rules {
                 for atom in rule.body.iter_mut() {
-                    walk(atom, t, tx, applied)?;
+                    walk(atom, t, tx, applied, lookup_handles)?;
                 }
             }
         }
@@ -1233,6 +1257,7 @@ pub(crate) enum FtsScoreKind {
 
 #[derive(Clone, Debug)]
 pub(crate) struct FtsSearch {
+    pub(crate) lookup: Option<Arc<FtsLookup>>,
     pub(crate) base_handle: RelationHandle,
     pub(crate) idx_handle: RelationHandle,
     pub(crate) manifest: FtsIndexManifest,
@@ -1260,6 +1285,14 @@ pub(crate) struct FtsSearch {
     // pub(crate) lax_mode: bool,
     pub(crate) filter: Option<Expr>,
     pub(crate) span: SourceSpan,
+}
+
+pub(crate) type FtsLookupHandles = BTreeMap<SmartString<LazyCompact>, RelationHandle>;
+
+#[derive(Clone, Debug)]
+pub(crate) struct FtsLookup {
+    pub(crate) handle: RelationHandle,
+    pub(crate) columns: Vec<(Symbol, usize)>,
 }
 
 impl HnswSearch {
@@ -1427,13 +1460,105 @@ impl SearchInput {
 
         Ok(Disjunction::conj(conj))
     }
+    /// Consume the option once. An as-of walk keeps this same authorized
+    /// handle for normalization and execution, even for a computed name.
+    fn resolve_fts_lookup(
+        &mut self,
+        tx: &SessionTx<'_>,
+        handles: &FtsLookupHandles,
+    ) -> Result<Option<RelationHandle>> {
+        let Some(expr) = self.parameters.remove("lookup") else {
+            return Ok(None);
+        };
+        let value = match expr {
+            Expr::Const { val, .. } => val,
+            other => other.eval_to_const()?,
+        };
+        let name = value
+            .get_str()
+            .ok_or_else(|| miette!("FTS lookup must name a stored relation"))?;
+        ensure!(
+            !name.contains(':') && !name.starts_with('_'),
+            "FTS lookup requires a stored base relation"
+        );
+        match handles.get(name) {
+            Some(handle) => Ok(Some(handle.clone())),
+            None => Ok(Some(tx.get_relation_for_read(name, "FTS lookup")?)),
+        }
+    }
+
+    fn normalize_fts_lookup(
+        &mut self,
+        tx: &SessionTx<'_>,
+        base: &RelationHandle,
+        handles: &FtsLookupHandles,
+    ) -> Result<Option<Arc<FtsLookup>>> {
+        let handle = self.resolve_fts_lookup(tx, handles)?;
+        let names = self.parameters.remove("lookup_bind");
+        let (handle, names) = match (handle, names) {
+            (None, None) => return Ok(None),
+            (Some(handle), Some(names)) if self.parameters.contains_key("filter") => {
+                (handle, names)
+            }
+            _ => bail!("FTS lookup requires lookup, lookup_bind and filter together"),
+        };
+        let keys = &handle.metadata.keys[..handle.index_key_len()];
+        ensure!(
+            keys.iter()
+                .all(|c| c.typing.coltype != crate::data::relation::ColType::Validity),
+            "FTS lookup does not support a Validity key"
+        );
+        ensure!(
+            keys.iter()
+                .map(|c| &c.typing)
+                .eq(base.metadata.keys[..base.index_key_len()]
+                    .iter()
+                    .map(|c| &c.typing)),
+            "FTS lookup logical key types must match the base relation"
+        );
+        let value = names.eval_to_const()?;
+        let names = value
+            .get_slice()
+            .filter(|v| !v.is_empty())
+            .ok_or_else(|| miette!("FTS lookup_bind must be a non-empty list"))?;
+        let mut used: BTreeSet<_> = self
+            .bindings
+            .values()
+            .chain(self.parameters.get("bind_score"))
+            .chain(self.parameters.get("bind_spans"))
+            .filter_map(|expr| match expr {
+                Expr::Binding { var, .. } => Some(var.name.as_str()),
+                _ => None,
+            })
+            .collect();
+        let mut columns = Vec::new();
+        for name in names {
+            let name = name
+                .get_str()
+                .ok_or_else(|| miette!("FTS lookup_bind entries must be column names"))?;
+            ensure!(used.insert(name), "duplicate FTS lookup binding: {name}");
+            let index = handle
+                .metadata
+                .keys
+                .iter()
+                .chain(&handle.metadata.non_keys)
+                .position(|c| c.name == name)
+                .ok_or_else(|| miette!("unknown FTS lookup column: {name}"))?;
+            columns.push((Symbol::new(name, self.span), index));
+        }
+        Ok(Some(Arc::new(FtsLookup { handle, columns })))
+    }
+
     fn normalize_fts(
         mut self,
         base_handle: RelationHandle,
         idx_handle: RelationHandle,
         manifest: FtsIndexManifest,
         gen: &mut TempSymbGen,
+        tx: &SessionTx<'_>,
+        handles: &FtsLookupHandles,
     ) -> Result<Disjunction> {
+        let lookup = self.normalize_fts_lookup(tx, &base_handle, handles)?;
         let mut conj = Vec::with_capacity(self.bindings.len() + 8);
         let mut bindings = Vec::with_capacity(self.bindings.len());
         let mut seen_variables = BTreeSet::new();
@@ -1662,7 +1787,8 @@ impl SearchInput {
             idx_handle,
             manifest,
             bindings,
-            k: k as usize,
+            lookup,
+            k: usize::try_from(k).unwrap_or(usize::MAX),
             k1,
             b,
             query,
@@ -1911,6 +2037,7 @@ impl SearchInput {
         self,
         gen: &mut TempSymbGen,
         tx: &SessionTx<'_>,
+        handles: &FtsLookupHandles,
     ) -> Result<Disjunction> {
         let base_handle = tx.get_relation(&self.relation, false)?;
         if base_handle.access_level < AccessLevel::ReadOnly {
@@ -1927,7 +2054,7 @@ impl SearchInput {
         }
         if let Some((idx_handle, manifest)) = base_handle.fts_indices.get(&self.index.name).cloned()
         {
-            return self.normalize_fts(base_handle, idx_handle, manifest, gen);
+            return self.normalize_fts(base_handle, idx_handle, manifest, gen, tx, handles);
         }
         if let Some((idx_handle, _, manifest)) =
             base_handle.lsh_indices.get(&self.index.name).cloned()

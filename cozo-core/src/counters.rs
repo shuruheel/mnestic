@@ -61,6 +61,7 @@ counters! {
     StoreSeekNs => "store.seek_ns",
     StoreStep => "store.step",
     StoreStepNs => "store.step_ns",
+    StoreReadMaxNs => "store.read_max_ns",
 
     /// `put_into_relation` (plain) or `buffer_tt_puts` (transaction-time):
     /// one per statement that writes rows.
@@ -174,7 +175,17 @@ impl Drop for Timer {
     fn drop(&mut self) {
         if let Some((count, ns, start)) = self.inner.take() {
             imp::add(count, 1);
-            imp::add(ns, start.elapsed().as_nanos() as u64);
+            let elapsed = start.elapsed().as_nanos() as u64;
+            imp::add(ns, elapsed);
+            if matches!(
+                count,
+                Counter::StoreGet
+                    | Counter::StoreMultiGet
+                    | Counter::StoreSeek
+                    | Counter::StoreStep
+            ) {
+                imp::record_max(Counter::StoreReadMaxNs, elapsed);
+            }
         }
     }
 }
@@ -230,6 +241,13 @@ pub(crate) mod imp {
                 c.set(c.get().wrapping_add(n));
             });
         }
+    }
+
+    pub(super) fn record_max(counter: Counter, sample: u64) {
+        VALUES.with(|v| {
+            let slot = &v[counter as usize];
+            slot.set(slot.get().max(sample));
+        });
     }
 
     /// Zero every counter and start or stop recording on this thread.

@@ -36,7 +36,16 @@ pub(crate) mod tokenizer;
 pub(crate) static FTS_DANGLING_POSTINGS_SKIPPED: std::sync::atomic::AtomicU64 =
     std::sync::atomic::AtomicU64::new(0);
 
+pub(crate) static FTS_MISSING_LOOKUP_ROWS: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+
 thread_local! {
+    /// Number of searches which merge retained postings a second time.
+    pub static FTS_WIDENINGS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+
+    /// Number of FTS hit predicates actually evaluated on this thread.
+    pub static FTS_PREDICATES: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+
     /// Per-thread count of FTS posting-range scans (`fts_search_literal`
     /// calls). One cell bump per *literal*, not per posting — negligible
     /// beside the scan itself. Exists so tests can pin scan counts: the NEAR

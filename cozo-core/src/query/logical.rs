@@ -14,8 +14,9 @@ use thiserror::Error;
 
 use crate::data::expr::Expr;
 use crate::data::program::{
-    InputAtom, InputNamedFieldRelationApplyAtom, InputRelationApplyAtom, InputRuleApplyAtom,
-    NormalFormAtom, NormalFormRelationApplyAtom, NormalFormRuleApplyAtom, TempSymbGen, Unification,
+    FtsLookupHandles, InputAtom, InputNamedFieldRelationApplyAtom, InputRelationApplyAtom,
+    InputRuleApplyAtom, NormalFormAtom, NormalFormRelationApplyAtom, NormalFormRuleApplyAtom,
+    TempSymbGen, Unification,
 };
 use crate::parse::SourceSpan;
 use crate::query::reorder::UnsafeNegation;
@@ -129,10 +130,14 @@ impl InputAtom {
         })
     }
 
-    pub(crate) fn disjunctive_normal_form(self, tx: &SessionTx<'_>) -> Result<Disjunction> {
+    pub(crate) fn disjunctive_normal_form(
+        self,
+        tx: &SessionTx<'_>,
+        handles: &FtsLookupHandles,
+    ) -> Result<Disjunction> {
         let neg_form = self.negation_normal_form()?;
         let mut gen = TempSymbGen::default();
-        neg_form.do_disjunctive_normal_form(&mut gen, tx)
+        neg_form.do_disjunctive_normal_form(&mut gen, tx, handles)
     }
 
     fn convert_named_field_relation(
@@ -186,6 +191,7 @@ impl InputAtom {
         self,
         gen: &mut TempSymbGen,
         tx: &SessionTx<'_>,
+        handles: &FtsLookupHandles,
     ) -> Result<Disjunction> {
         // invariants: the input is already in negation normal form
         // the return value is a disjunction of conjunctions, with no nesting
@@ -193,7 +199,7 @@ impl InputAtom {
             InputAtom::Disjunction { inner: args, .. } => {
                 let mut ret = vec![];
                 for arg in args {
-                    for a in arg.do_disjunctive_normal_form(gen, tx)?.inner {
+                    for a in arg.do_disjunctive_normal_form(gen, tx, handles)?.inner {
                         ret.push(a);
                     }
                 }
@@ -202,7 +208,7 @@ impl InputAtom {
             InputAtom::Conjunction { inner: args, .. } => {
                 let mut args = args
                     .into_iter()
-                    .map(|a| a.do_disjunctive_normal_form(gen, tx));
+                    .map(|a| a.do_disjunctive_normal_form(gen, tx, handles));
                 let mut result = args.next().ok_or_else(|| miette!("empty conjunction"))??;
                 for a in args {
                     result = result.conjunctive_to_disjunctive_de_morgen(a?)
@@ -231,7 +237,7 @@ impl InputAtom {
             InputAtom::Unification { inner: u } => {
                 Disjunction::singlet(NormalFormAtom::Unification(u))
             }
-            InputAtom::Search { inner } => inner.normalize(gen, tx)?,
+            InputAtom::Search { inner } => inner.normalize(gen, tx, handles)?,
         })
     }
 }
