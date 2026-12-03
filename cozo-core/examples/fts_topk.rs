@@ -14,6 +14,18 @@
 // documents a second against back-to-back searches); `FTS_UPKEEP=0` turns
 // off the engine's persisted-totals upkeep for an on/off comparison.
 //
+// Production-shaped variant (read-path plan B3): `FTS_TOPK_STOPWORDS=1` builds
+// the corpus with a stop-word layer (24 words; the commonest in ~75% of
+// documents, with repeats, so tf and document length vary) — use a separate
+// <db dir>, the flag only matters when the corpus is built. `FTS_TOPK_MIX=prod`
+// then asks sentence-shaped queries: 4-5 common words (stop words on that
+// corpus, the shared fillers otherwise) and 2-3 topic words, OR-joined.
+// `FTS_MAXSCORE=0` turns off MaxScore pruning so one binary times both paths;
+// `FTS_SHORT_LIST=<n>` sets its short-list cut (default 2048 postings).
+// After the warm rounds, a `first use` round puts or removes one document
+// before each query, which drops the in-memory term statistics, so each query
+// pays its first-use cost (the cost under a steady write load).
+//
 // The corpus is built once into <db dir> (index built after the load, as the
 // benchmark does) and reused by later runs. Output: p50/p90/p99/mean per
 // round, and a checksum of the returned ids and scores so two builds can be
@@ -22,7 +34,10 @@ use std::collections::BTreeMap;
 use std::io::Write;
 use std::time::Instant;
 
-use cozo::{DataValue, DbInstance, ScriptMutability};
+use cozo::{
+    DataValue, DbInstance, ScriptMutability, FTS_DISABLE_MAXSCORE, FTS_MAXSCORE_PROBES,
+    FTS_MAXSCORE_SEARCHES, FTS_MAXSCORE_SHORT_LIST, FTS_TERM_STAT_SCANS,
+};
 use rand::rngs::StdRng;
 use rand::seq::SliceRandom;
 use rand::{Rng, SeedableRng};
@@ -31,6 +46,17 @@ const CLUSTERS: usize = 256;
 const TOPIC: usize = 200;
 const FILLERS: usize = 20;
 const K: i64 = 100;
+
+/// `FTS_TOPK_K=<n>` overrides K (mindgraph-rs asks for k = max(limit, 1000)).
+fn k() -> i64 {
+    std::env::var("FTS_TOPK_K").ok().and_then(|v| v.parse().ok()).unwrap_or(K)
+}
+const STOPWORDS: usize = 24;
+
+/// Share of documents carrying stop word `i` (geometric: 75% down to ~4%).
+fn stop_share(i: usize) -> f64 {
+    0.75 * 0.88f64.powi(i as i32)
+}
 
 fn word(i: usize) -> String {
     // Pseudo-words of 5-9 letters, distinct per index.
@@ -61,6 +87,15 @@ fn main() {
         .map(|_| (0..TOPIC).map(|_| rng.gen_range(0..vocab)).collect())
         .collect();
     let fillers: Vec<usize> = (0..FILLERS).map(|i| vocab + i).collect();
+    let stops: Vec<usize> = (0..STOPWORDS).map(|i| vocab + FILLERS + i).collect();
+    let with_stops = std::env::var("FTS_TOPK_STOPWORDS").as_deref() == Ok("1");
+    let prod_mix = std::env::var("FTS_TOPK_MIX").as_deref() == Ok("prod");
+    if std::env::var("FTS_MAXSCORE").as_deref() == Ok("0") {
+        FTS_DISABLE_MAXSCORE.with(|d| d.set(true));
+    }
+    if let Ok(v) = std::env::var("FTS_SHORT_LIST") {
+        FTS_MAXSCORE_SHORT_LIST.with(|c| c.set(v.parse().unwrap()));
+    }
 
     let fresh = !std::path::Path::new(dir).join("manifest").exists();
     let db = DbInstance::new("rocksdb", dir, "").unwrap();
@@ -82,6 +117,16 @@ fn main() {
                         .copied()
                         .collect();
                     ws.extend(fillers.choose_multiple(&mut doc_rng, 2).copied());
+                    if with_stops {
+                        for (si, &sw) in stops.iter().enumerate() {
+                            if doc_rng.gen_bool(stop_share(si)) {
+                                ws.push(sw);
+                                if si < 3 && doc_rng.gen_bool(0.3) {
+                                    ws.push(sw);
+                                }
+                            }
+                        }
+                    }
                     ws.shuffle(&mut doc_rng);
                     let text = ws.iter().map(|&w| word(w)).collect::<Vec<_>>().join(" ");
                     DataValue::List(vec![
@@ -112,6 +157,16 @@ fn main() {
     let queries: Vec<String> = (0..nq)
         .map(|_| {
             let c = q_rng.gen_range(0..CLUSTERS);
+            if prod_mix {
+                // A sentence: common words first, as in "how did X ...".
+                let common = if with_stops { &stops[..12] } else { &fillers[..] };
+                let nc = q_rng.gen_range(4..=5);
+                let nr = q_rng.gen_range(2..=3);
+                let mut ws: Vec<usize> = common.choose_multiple(&mut q_rng, nc).copied().collect();
+                ws.extend(topics[c].choose_multiple(&mut q_rng, nr).copied());
+                ws.shuffle(&mut q_rng);
+                return ws.iter().map(|&w| word(w)).collect::<Vec<_>>().join(" OR ");
+            }
             let mut ws: Vec<usize> = topics[c].choose_multiple(&mut q_rng, 4).copied().collect();
             ws.extend(fillers.choose_multiple(&mut q_rng, 2).copied());
             ws.iter().map(|&w| word(w)).collect::<Vec<_>>().join(" OR ")
@@ -122,17 +177,57 @@ fn main() {
     let run = |q: &str| {
         let mut p = BTreeMap::new();
         p.insert("q".to_string(), DataValue::from(q));
-        p.insert("k".to_string(), DataValue::from(K));
+        p.insert("k".to_string(), DataValue::from(k()));
         db.run_script(script, p, ScriptMutability::Immutable).unwrap()
     };
     if let Ok(secs) = std::env::var("FTS_TOPK_MIXED") {
         mixed(&db, &queries, secs.parse().unwrap(), docs);
         return;
     }
-    // Warm the cache and the persisted totals.
+    let pct_of = |times: &mut Vec<f64>| {
+        times.sort_by(|a, b| a.partial_cmp(b).unwrap());
+        let pct = |p: f64| times[((times.len() as f64 * p) as usize).min(times.len() - 1)];
+        let mean = times.iter().sum::<f64>() / times.len() as f64;
+        format!(
+            "p50 {:.2} ms  p90 {:.2}  p95 {:.2}  p99 {:.2}  mean {:.2}",
+            pct(0.5),
+            pct(0.9),
+            pct(0.95),
+            pct(0.99),
+            mean
+        )
+    };
+    let counters = || {
+        (
+            FTS_MAXSCORE_SEARCHES.with(|c| c.get()),
+            FTS_TERM_STAT_SCANS.with(|c| c.get()),
+            FTS_MAXSCORE_PROBES.with(|c| c.get()),
+        )
+    };
+    println!(
+        "mix {} corpus {} maxscore {}",
+        if prod_mix { "prod" } else { "bench" },
+        if with_stops { "stopwords" } else { "plain" },
+        if FTS_DISABLE_MAXSCORE.with(|d| d.get()) { "off" } else { "on" }
+    );
+    // Warm the cache and the persisted totals. The very first query after
+    // open also seeds the corpus totals; the pass is reported, not compared.
+    let mut times = Vec::with_capacity(nq);
+    let c0 = counters();
     for q in &queries {
+        let t = Instant::now();
         run(q);
+        times.push(t.elapsed().as_secs_f64() * 1e3);
     }
+    let c1 = counters();
+    let first = times[0];
+    println!(
+        "warm-up pass: first query {:.2} ms; {}  (maxscore searches {}, term-stat scans {})",
+        first,
+        pct_of(&mut times),
+        c1.0 - c0.0,
+        c1.1 - c0.1
+    );
     let mut dump = std::env::var("FTS_TOPK_DUMP")
         .ok()
         .map(|p| std::fs::File::create(p).unwrap());
@@ -157,15 +252,81 @@ fn main() {
                 }
             }
         }
-        times.sort_by(|a, b| a.partial_cmp(b).unwrap());
-        let pct = |p: f64| times[((times.len() as f64 * p) as usize).min(times.len() - 1)];
-        let mean = times.iter().sum::<f64>() / times.len() as f64;
+        let c = counters();
         println!(
-            "round {round}: p50 {:.2} ms  p90 {:.2}  p99 {:.2}  mean {:.2}  checksum {checksum:x}",
-            pct(0.5),
-            pct(0.9),
-            pct(0.99),
-            mean
+            "round {round}: {}  checksum {checksum:x}  (term-stat scans {}, probes/query {:.0})",
+            pct_of(&mut times),
+            c.1 - c1.1,
+            (c.2 - c1.2) as f64 / ((round + 1) * nq) as f64
+        );
+    }
+    // Breakdown in place of a sampling profile (perf events are not open to
+    // the benchmark user): with `--features test-hooks` and
+    // `FTS_TOPK_PROFILE=1`, one more pass runs each query under a measurement
+    // capture and prints where the wall time went by storage call.
+    #[cfg(feature = "test-hooks")]
+    if std::env::var("FTS_TOPK_PROFILE").as_deref() == Ok("1") {
+        let mut totals: BTreeMap<&'static str, u64> = BTreeMap::new();
+        let mut wall = 0u64;
+        for (qi, q) in queries.iter().enumerate() {
+            let (_, trace) = cozo::measurement::capture(qi as u64, true, || run(q));
+            wall += trace.end_ns - trace.start_ns;
+            for (label, n) in trace.counters {
+                *totals.entry(label).or_default() += n;
+            }
+        }
+        let per_q = |ns: u64| ns as f64 / 1e6 / nq as f64;
+        println!("profile: wall {:.3} ms/query", per_q(wall));
+        let mut storage = 0u64;
+        for (label, n) in &totals {
+            if label.ends_with("_ns") {
+                storage += n;
+                println!(
+                    "  {label:<24} {:.3} ms/query  ({:.0}% of wall)",
+                    per_q(*n),
+                    100.0 * *n as f64 / wall as f64
+                );
+            } else {
+                println!("  {label:<24} {:.1} calls/query", *n as f64 / nq as f64);
+            }
+        }
+        println!(
+            "  outside storage calls  {:.3} ms/query  ({:.0}% of wall; decode, scoring, merge, query engine)",
+            per_q(wall.saturating_sub(storage)),
+            100.0 * wall.saturating_sub(storage) as f64 / wall as f64
+        );
+    }
+    // First use: a one-document write before each query drops the index's
+    // in-memory term statistics (and changes the corpus by that document,
+    // so this round has no checksum).
+    if std::env::var("FTS_TOPK_FIRST").as_deref() != Ok("0") {
+        let mut times = Vec::with_capacity(nq);
+        let c0 = counters();
+        for (qi, q) in queries.iter().enumerate() {
+            let script = if qi % 2 == 0 {
+                "?[cid, text] <- [['zz-first-use', 'zzfirstuse']] :put chunk {cid => text}"
+            } else {
+                "?[cid] <- [['zz-first-use']] :rm chunk {cid}"
+            };
+            db.run_script(script, BTreeMap::new(), ScriptMutability::Mutable)
+                .unwrap();
+            let t = Instant::now();
+            run(q);
+            times.push(t.elapsed().as_secs_f64() * 1e3);
+        }
+        if nq % 2 == 1 {
+            db.run_script(
+                "?[cid] <- [['zz-first-use']] :rm chunk {cid}",
+                BTreeMap::new(),
+                ScriptMutability::Mutable,
+            )
+            .unwrap();
+        }
+        let c = counters();
+        println!(
+            "first use (after a write): {}  (term-stat scans {})",
+            pct_of(&mut times),
+            c.1 - c0.1
         );
     }
 }
@@ -221,7 +382,7 @@ fn mixed(db: &DbInstance, queries: &[String], secs: u64, docs: usize) {
     while start.elapsed().as_secs() < secs {
         let mut p = BTreeMap::new();
         p.insert("q".to_string(), DataValue::from(queries[qi % queries.len()].as_str()));
-        p.insert("k".to_string(), DataValue::from(K));
+        p.insert("k".to_string(), DataValue::from(k()));
         let t = Instant::now();
         db.run_script(script, p, ScriptMutability::Immutable).unwrap();
         qlat.push(t.elapsed().as_secs_f64() * 1e3);

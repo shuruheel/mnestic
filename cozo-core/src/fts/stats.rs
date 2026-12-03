@@ -11,9 +11,26 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 
+use smartstring::{LazyCompact, SmartString};
+
 use crate::runtime::relation::RelationId;
 
 pub(crate) type DocStats = (u64, u64);
+
+/// Per-term statistics for MaxScore pruning (B3 prototype, in memory only):
+/// the term's document count (IDF's `df`) and the two inputs of a BM25 score
+/// upper bound, the largest term frequency and the smallest document length
+/// among its postings. Exact for the snapshot it was counted in; held under
+/// the same generation rules as the corpus totals, so a write to the index
+/// drops every term entry of that index.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct TermStat {
+    pub(crate) df: u64,
+    pub(crate) max_tf: u32,
+    pub(crate) min_doc_len: u32,
+}
+
+type TermMap = BTreeMap<RelationId, rustc_hash::FxHashMap<SmartString<LazyCompact>, TermStat>>;
 
 #[derive(Default)]
 struct Committed {
@@ -21,6 +38,7 @@ struct Committed {
     active: usize,
     disabled: bool,
     entries: BTreeMap<RelationId, DocStats>,
+    terms: TermMap,
 }
 
 impl Committed {
@@ -30,6 +48,7 @@ impl Committed {
         } else {
             self.disabled = true;
             self.entries.clear();
+            self.terms.clear();
         }
     }
 }
@@ -45,6 +64,7 @@ impl FtsStatsCache {
             // generation or writer count. Permanently fall back to local scans.
             state.disabled = true;
             state.entries.clear();
+            state.terms.clear();
             state
         })
     }
@@ -71,6 +91,7 @@ impl FtsStatsCache {
 #[derive(Default)]
 struct Local {
     entries: BTreeMap<RelationId, DocStats>,
+    terms: TermMap,
     dirty: BTreeSet<RelationId>,
     uncertain: BTreeSet<RelationId>,
     all: bool,
@@ -92,11 +113,13 @@ impl TxFtsStats {
         self.local.lock().unwrap_or_else(|poison| {
             let mut state = poison.into_inner();
             state.entries.clear();
+            state.terms.clear();
             // Fail closed even if the interrupted operation did not finish
             // registering its dirty index or active-writer fence.
             let mut shared = self.shared.lock();
             shared.disabled = true;
             shared.entries.clear();
+            shared.terms.clear();
             state
         })
     }
@@ -119,6 +142,56 @@ impl TxFtsStats {
             }
         }
         None
+    }
+
+    /// A term's statistics, from this transaction or from the shared cache
+    /// under exactly the conditions [`Self::get`] reads shared totals.
+    pub(crate) fn get_term(&self, id: RelationId, term: &str) -> Option<TermStat> {
+        let mut local = self.local();
+        if let Some(stat) = local.terms.get(&id).and_then(|m| m.get(term)) {
+            return Some(*stat);
+        }
+        let shared = self.shared.lock();
+        if !shared.disabled
+            && shared.generation == self.generation
+            && shared.active == usize::from(local.active)
+            && !local.all
+            && !local.dirty.contains(&id)
+        {
+            if let Some(stat) = shared.terms.get(&id).and_then(|m| m.get(term)).copied() {
+                local
+                    .terms
+                    .entry(id)
+                    .or_default()
+                    .insert(SmartString::from(term), stat);
+                return Some(stat);
+            }
+        }
+        None
+    }
+
+    /// Install a term's statistics counted through this transaction's
+    /// StoreTx; shared publication follows [`Self::remember`]'s rule.
+    pub(crate) fn remember_term(&self, id: RelationId, term: &str, stat: TermStat) {
+        let mut local = self.local();
+        local
+            .terms
+            .entry(id)
+            .or_default()
+            .insert(SmartString::from(term), stat);
+        let mut shared = self.shared.lock();
+        if !shared.disabled
+            && shared.generation == self.generation
+            && shared.active == usize::from(local.active)
+            && !local.all
+            && !local.dirty.contains(&id)
+        {
+            shared
+                .terms
+                .entry(id)
+                .or_default()
+                .insert(SmartString::from(term), stat);
+        }
     }
 
     /// Install an exact result computed through this transaction's StoreTx.
@@ -152,11 +225,14 @@ impl TxFtsStats {
             let uncertain = !local.uncertain.insert(id);
             local.dirty.insert(id);
             local.entries.remove(&id);
+            local.terms.remove(&id);
             uncertain
         } else {
             local.all = true;
             local.entries.clear();
+            local.terms.clear();
             shared.entries.clear();
+            shared.terms.clear();
             true
         }
     }
@@ -199,6 +275,7 @@ impl TxFtsStats {
     pub(crate) fn removed(&self, id: RelationId) {
         let mut local = self.local();
         local.entries.remove(&id);
+        local.terms.remove(&id);
         local.uncertain.remove(&id);
     }
 
@@ -220,11 +297,16 @@ impl TxFtsStats {
             && !local.all
             && shared.generation == self.generation
             && shared.active == 1;
+        // Term statistics are never promoted from a writer: a write drops
+        // every term entry of the index it touched, and the next reader
+        // counts the terms it needs again (the prototype's known cost).
         if local.all {
             shared.entries.clear();
+            shared.terms.clear();
         } else {
             for id in &local.dirty {
                 shared.entries.remove(id);
+                shared.terms.remove(id);
             }
         }
         shared.advance();
@@ -240,6 +322,7 @@ impl TxFtsStats {
         } else {
             shared.disabled = true;
             shared.entries.clear();
+            shared.terms.clear();
         }
         local.active = false;
     }

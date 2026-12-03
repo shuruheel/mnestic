@@ -11,6 +11,7 @@ use crate::data::program::{FtsScoreKind, FtsSearch};
 use crate::data::tuple::{decode_tuple_from_key, Tuple};
 use crate::data::value::LARGEST_UTF_CHAR;
 use crate::fts::ast::{FtsExpr, FtsLiteral, FtsNear, FtsPhrase, FtsPhraseToken};
+use crate::fts::stats::TermStat;
 use crate::fts::tokenizer::TextAnalyzer;
 use crate::parse::fts::parse_fts_query;
 use crate::runtime::relation::{try_decode_val_only, RelationHandle};
@@ -134,6 +135,73 @@ impl Ord for Kept<'_> {
             .cmp(&self.score)
             .then_with(|| self.key.cmp(other.key))
     }
+}
+
+/// [`Kept`] with an owned key, for MaxScore, whose documents come from
+/// several scans and point lookups rather than one borrowed arena.
+struct KeptOwned {
+    score: OrderedFloat<f64>,
+    key: Box<[u8]>,
+}
+
+impl PartialEq for KeptOwned {
+    fn eq(&self, other: &Self) -> bool {
+        self.cmp(other) == std::cmp::Ordering::Equal
+    }
+}
+impl Eq for KeptOwned {}
+impl PartialOrd for KeptOwned {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+impl Ord for KeptOwned {
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        other
+            .score
+            .cmp(&self.score)
+            .then_with(|| self.key.cmp(&other.key))
+    }
+}
+
+/// `(tf, doc_len)` of one posting, through the fast decoder or, for any other
+/// encoding, the general one (which reports corruption precisely).
+fn posting_tf_doc_len(kvec: &[u8], vvec: &[u8]) -> Result<(u32, u32)> {
+    let (tf, doc_len) = match decode_fts_posting_tf_doc_len(vvec) {
+        Some(pair) => pair,
+        None => {
+            let vals = try_decode_val_only(kvec, vvec)?;
+            let froms = vals
+                .first()
+                .and_then(DataValue::get_slice)
+                .ok_or_else(|| miette!("corrupt FTS posting value: missing start offsets"))?;
+            let total_length = vals
+                .get(3)
+                .and_then(DataValue::get_int)
+                .ok_or_else(|| miette!("corrupt FTS posting value: missing document length"))?;
+            (froms.len(), total_length as u32)
+        }
+    };
+    Ok((
+        u32::try_from(tf).map_err(|_| miette!("FTS term frequency overflow"))?,
+        doc_len,
+    ))
+}
+
+/// Relative and absolute slack added to a MaxScore bound before it is
+/// compared with the threshold, so float rounding in the bound's sum can
+/// never prune a document whose exact score would have been kept.
+const MAXSCORE_SLACK: f64 = 1e-9;
+
+/// Rough cost of one point lookup into a posting list, in sequential
+/// posting steps of a merge (see the phase 2 cost rule in MaxScore).
+const MAXSCORE_PROBE_COST: u64 = 8;
+
+/// Whether a document whose score is at most `bound` could still enter a
+/// top-k heap whose worst kept score is `theta` (`None`: heap not full).
+/// Equal scores can still enter on the document-key tie-break.
+fn maxscore_can_reach(bound: f64, theta: Option<f64>) -> bool {
+    theta.is_none_or(|th| bound * (1.0 + MAXSCORE_SLACK) + MAXSCORE_SLACK >= th)
 }
 
 /// Decode the document-key part of a posting key (everything after the term).
@@ -966,6 +1034,9 @@ impl<'a> SessionTx<'a> {
             return Ok(None);
         }
         crate::fts::FTS_TOPK_SEARCHES.with(|c| c.set(c.get() + 1));
+        if let Some(found) = self.fts_search_maxscore(&literals, config, n, avgdl)? {
+            return Ok(Some(found));
+        }
         let candidates = config.candidates.as_deref();
         let terms = literals
             .iter()
@@ -1036,6 +1107,407 @@ impl<'a> SessionTx<'a> {
             .map(|hit| {
                 (
                     decode_key_suffix(hit.key, doc_arity),
+                    DocHit {
+                        score: hit.score.0,
+                        spans: vec![],
+                    },
+                )
+            })
+            .collect();
+        Ok(Some((ranked, truncated)))
+    }
+
+    /// A term's MaxScore statistics (B3 prototype): from the in-memory cache
+    /// when this snapshot may read it, otherwise counted with one scan of the
+    /// term's postings and remembered. The scan is the cost a persisted design
+    /// (per-term count and bound records maintained by writers) would remove.
+    fn fts_term_stat(&self, literal: &FtsLiteral, idx_handle: &RelationHandle) -> Result<TermStat> {
+        if let Some(stat) = self.fts_stats.get_term(idx_handle.id, &literal.value) {
+            return Ok(stat);
+        }
+        crate::fts::FTS_TERM_STAT_SCANS.with(|c| c.set(c.get() + 1));
+        let prefix =
+            idx_handle.encode_partial_key_for_store(&[DataValue::Str(literal.value.clone())]);
+        let mut end_key_str = literal.value.clone();
+        end_key_str.push(LARGEST_UTF_CHAR);
+        let upper = idx_handle.encode_partial_key_for_store(&[DataValue::Str(end_key_str)]);
+        let mut stat = TermStat {
+            df: 0,
+            max_tf: 0,
+            min_doc_len: u32::MAX,
+        };
+        self.store_tx.range_visit(&prefix, &upper, &mut |kvec, vvec| {
+            if !kvec.starts_with(prefix.as_slice()) {
+                return Ok(false);
+            }
+            let (tf, doc_len) = posting_tf_doc_len(kvec, vvec)?;
+            stat.df += 1;
+            stat.max_tf = stat.max_tf.max(tf);
+            stat.min_doc_len = stat.min_doc_len.min(doc_len);
+            Ok(true)
+        })?;
+        self.fts_stats
+            .remember_term(idx_handle.id, &literal.value, stat);
+        Ok(stat)
+    }
+
+    /// MaxScore top-k for a BM25 OR of plain terms (B3 prototype). Returns
+    /// the same ranking and bit-identical scores as the top-k merge, while
+    /// skipping the postings of terms that cannot lift a document into the
+    /// top k.
+    ///
+    /// Each term has an upper bound on its score: BM25 at the term's largest
+    /// term frequency and smallest document length (BM25 rises with `tf` and
+    /// falls with document length when `k1 ≥ 0`, `0 ≤ b ≤ 1`). With terms
+    /// sorted by bound, a document found only in the lowest-bound terms whose
+    /// bounds sum below the current k-th best score cannot enter: those terms
+    /// are non-essential and their postings are only probed by point lookup
+    /// for documents some essential term already found.
+    ///
+    /// Phase 1 reads every short list whole (rare terms, which carry the
+    /// high bounds) and completes each document found by point lookups into
+    /// the long lists, highest bound first, pruning against the k-th best
+    /// partial sum, a lower bound on the final threshold. Phase 2 merges the
+    /// long lists that the true threshold still leaves essential, probing the
+    /// others per document; for a query of common words only, it is the
+    /// plain merge. A document's exact score
+    /// is always summed over every term in query order, as the merge does.
+    fn fts_search_maxscore(
+        &self,
+        literals: &[&FtsLiteral],
+        config: &FtsSearch,
+        n: usize,
+        avgdl: f64,
+    ) -> Result<Option<(Vec<(Tuple, DocHit)>, bool)>> {
+        let k = config.k;
+        if crate::fts::FTS_DISABLE_MAXSCORE.with(|d| d.get())
+            || config.score_kind != FtsScoreKind::Bm25
+            || literals.len() < 2
+            || k == 0
+            || !(config.k1.is_finite() && config.k1 >= 0.0)
+            || !(0.0..=1.0).contains(&config.b)
+            || literals
+                .iter()
+                .any(|l| !(l.booster.0.is_finite() && l.booster.0 >= 0.0))
+        {
+            return Ok(None);
+        }
+        let idx = &config.idx_handle;
+        let m = literals.len();
+        let stats = literals
+            .iter()
+            .map(|l| self.fts_term_stat(l, idx))
+            .collect::<Result<Vec<_>>>()?;
+        let idfs: Vec<f64> = stats
+            .iter()
+            .map(|s| Self::fts_idf(config.score_kind, s.df as usize, n))
+            .collect();
+        let ubs: Vec<f64> = (0..m)
+            .map(|t| {
+                if stats[t].df == 0 {
+                    0.0
+                } else {
+                    Self::fts_term_score(
+                        stats[t].max_tf as usize,
+                        stats[t].min_doc_len,
+                        avgdl,
+                        idfs[t],
+                        literals[t].booster.0,
+                        config,
+                    )
+                }
+            })
+            .collect();
+        // Bounds are only sound for finite, non-negative term scores.
+        if idfs.iter().chain(ubs.iter()).any(|v| !(v.is_finite() && *v >= 0.0)) {
+            return Ok(None);
+        }
+        crate::fts::FTS_MAXSCORE_SEARCHES.with(|c| c.set(c.get() + 1));
+        let score_of = |t: usize, tf: u32, doc_len: u32| {
+            Self::fts_term_score(
+                tf as usize,
+                doc_len,
+                avgdl,
+                idfs[t],
+                literals[t].booster.0,
+                config,
+            )
+        };
+        // Short lists are read whole in phase 1; long ones, highest bound
+        // first, are probed for phase 1's documents and merged in phase 2
+        // only while they can still lift a document into the top k.
+        // A list up to this long is read whole in phase 1; a longer one is
+        // probed, or merged in phase 2.
+        let short_list = crate::fts::FTS_MAXSCORE_SHORT_LIST.with(|c| c.get());
+        let short: Vec<usize> = (0..m)
+            .filter(|&t| stats[t].df > 0 && stats[t].df <= short_list)
+            .collect();
+        let mut long: Vec<usize> = (0..m)
+            .filter(|&t| stats[t].df > short_list)
+            .collect();
+        long.sort_by(|&a, &b| {
+            ubs[b]
+                .total_cmp(&ubs[a])
+                .then(stats[a].df.cmp(&stats[b].df))
+                .then(a.cmp(&b))
+        });
+        let nl = long.len();
+        // suffix[j]: the most the long terms long[j..] can add to a document.
+        let mut suffix = vec![0.0f64; nl + 1];
+        for j in (0..nl).rev() {
+            suffix[j] = suffix[j + 1] + ubs[long[j]];
+        }
+        let prefixes: Vec<Vec<u8>> = literals
+            .iter()
+            .map(|l| idx.encode_partial_key_for_store(&[DataValue::Str(l.value.clone())]))
+            .collect();
+        let candidates = config.candidates.as_deref();
+        let doc_arity = idx.metadata.keys.len().saturating_sub(1);
+
+        let mut kept: std::collections::BinaryHeap<KeptOwned> =
+            std::collections::BinaryHeap::with_capacity(k.saturating_add(1));
+        let theta = |kept: &std::collections::BinaryHeap<KeptOwned>| {
+            if kept.len() < k {
+                None
+            } else {
+                kept.peek().map(|w| w.score.0)
+            }
+        };
+        let offer = |kept: &mut std::collections::BinaryHeap<KeptOwned>,
+                     key: Box<[u8]>,
+                     score: f64| {
+            let cand = KeptOwned {
+                score: OrderedFloat(score),
+                key,
+            };
+            if kept.len() < k {
+                kept.push(cand);
+            } else if let Some(mut worst) = kept.peek_mut() {
+                if cand < *worst {
+                    *worst = cand;
+                }
+            }
+        };
+        // Exact score: every term's contribution (0 where absent) summed in
+        // query order. `0.0 + x == x` and `x + 0.0 == x` for x ≥ 0, so this
+        // is bit-identical to the merge, which sums only matching terms.
+        let exact = |slots: &[f64]| slots.iter().fold(0.0f64, |acc, s| acc + s);
+        // A lower bound on the final k-th best score: k documents score at
+        // least their partial sums. `None` below k documents.
+        let kth_partial = |partials: &mut Vec<f64>| {
+            if k > partials.len() {
+                return None;
+            }
+            let (_, kth, _) = partials.select_nth_unstable_by(k - 1, |a, b| b.total_cmp(a));
+            Some(*kth)
+        };
+
+        let mut offered = 0usize;
+        let mut pruned = false;
+
+        // Phase 1: read every short list whole; complete each document by
+        // point lookups into the long terms, pruning against the k-th best
+        // partial sum.
+        let mut docs: FxHashMap<Box<[u8]>, (Vec<f64>, f64)> = FxHashMap::default();
+        for &t in &short {
+            crate::fts::FTS_LITERAL_SCANS.with(|c| c.set(c.get() + 1));
+            let prefix = &prefixes[t];
+            let mut end_key_str = literals[t].value.clone();
+            end_key_str.push(LARGEST_UTF_CHAR);
+            let upper = idx.encode_partial_key_for_store(&[DataValue::Str(end_key_str)]);
+            self.store_tx.range_visit(prefix, &upper, &mut |kvec, vvec| {
+                let Some(suffix_bytes) = kvec.strip_prefix(prefix.as_slice()) else {
+                    return Ok(false);
+                };
+                if let Some(allowed) = candidates {
+                    if !allowed.contains(&decode_key_suffix(suffix_bytes, doc_arity)) {
+                        return Ok(true);
+                    }
+                }
+                let (tf, doc_len) = posting_tf_doc_len(kvec, vvec)?;
+                let s = score_of(t, tf, doc_len);
+                if let Some((slots, partial)) = docs.get_mut(suffix_bytes) {
+                    // A repeated query term reads the same list twice.
+                    slots[t] = s;
+                    *partial += s;
+                } else {
+                    let mut slots = vec![0.0f64; m];
+                    slots[t] = s;
+                    docs.insert(suffix_bytes.into(), (slots, s));
+                }
+                Ok(true)
+            })?;
+        }
+        let mut seen: FxHashSet<Box<[u8]>> = FxHashSet::default();
+        let mut alive: Vec<(Box<[u8]>, Vec<f64>, f64)> = docs
+            .into_iter()
+            .map(|(key, (slots, partial))| (key, slots, partial))
+            .collect();
+        // Key order, so each batch of lookups walks the store in order.
+        alive.sort_unstable_by(|a, b| a.0.cmp(&b.0));
+        seen.extend(alive.iter().map(|(key, _, _)| key.clone()));
+        let mut partials: Vec<f64> = alive.iter().map(|(_, _, p)| *p).collect();
+        let mut th = kth_partial(&mut partials);
+        for j in 0..nl {
+            alive.retain(|(_, _, partial)| {
+                let keep = maxscore_can_reach(partial + suffix[j], th);
+                pruned |= !keep;
+                keep
+            });
+            if alive.is_empty() {
+                break;
+            }
+            let u = long[j];
+            let keys: Vec<Vec<u8>> = alive
+                .iter()
+                .map(|(key, _, _)| {
+                    let mut full = prefixes[u].clone();
+                    full.extend_from_slice(key);
+                    full
+                })
+                .collect();
+            crate::fts::FTS_MAXSCORE_PROBES.with(|c| c.set(c.get() + keys.len() as u64));
+            let vals = self.store_tx.multi_get(&keys, false)?;
+            for ((full, val), (_, slots, partial)) in keys.iter().zip(vals).zip(alive.iter_mut()) {
+                if let Some(val) = val {
+                    let (tf, doc_len) = posting_tf_doc_len(full, &val)?;
+                    let s = score_of(u, tf, doc_len);
+                    slots[u] = s;
+                    *partial += s;
+                }
+            }
+            partials.clear();
+            partials.extend(alive.iter().map(|(_, _, p)| *p));
+            if let Some(better) = kth_partial(&mut partials) {
+                th = Some(th.map_or(better, |old| old.max(better)));
+            }
+        }
+        for (key, slots, partial) in alive {
+            if !maxscore_can_reach(partial, th) {
+                pruned = true;
+                continue;
+            }
+            offered += 1;
+            offer(&mut kept, key, exact(&slots));
+        }
+
+        // Phase 2: merge the long lists that are still essential against the
+        // true threshold; probe the rest per document.
+        let mut essential = (0..=nl)
+            .find(|&e| !maxscore_can_reach(suffix[e], theta(&kept)))
+            .unwrap_or(nl);
+        // Cost rule: a point lookup costs several sequential posting steps,
+        // and every merged document may probe each non-essential term. Merge
+        // a non-essential list too (exact, no probes) unless it is much
+        // longer than the essential lists together; then MaxScore degrades
+        // to the plain merge instead of to per-document lookups.
+        if essential > 0 {
+            let mut merged_df: u64 = long[..essential].iter().map(|&t| stats[t].df).sum();
+            while essential < nl
+                && stats[long[essential]].df < MAXSCORE_PROBE_COST.saturating_mul(merged_df)
+            {
+                merged_df += stats[long[essential]].df;
+                essential += 1;
+            }
+        }
+        if essential > 0 {
+            let lists = long[..essential]
+                .iter()
+                .map(|&t| {
+                    self.fts_term_postings(literals[t], idx, candidates)
+                        .map(|p| (t, p))
+                })
+                .collect::<Result<Vec<_>>>()?;
+            let non_essential = &long[essential..];
+            let mut front: std::collections::BinaryHeap<Reverse<(&[u8], usize, usize)>> = lists
+                .iter()
+                .enumerate()
+                .filter(|(_, (_, p))| !p.ends.is_empty())
+                .map(|(li, (_, p))| Reverse((p.key(0), li, 0)))
+                .collect();
+            let mut slots = vec![0.0f64; m];
+            let mut current: Option<&[u8]> = None;
+            let mut partial = 0.0f64;
+            let mut probe_key: Vec<u8> = Vec::new();
+            // Decide the document whose postings were just merged. Documents
+            // phase 1 decided are skipped: they are complete or pruned.
+            let mut finish = |key: &[u8],
+                              slots: &mut Vec<f64>,
+                              partial: f64,
+                              kept: &mut std::collections::BinaryHeap<KeptOwned>,
+                              offered: &mut usize,
+                              pruned: &mut bool|
+             -> Result<()> {
+                if seen.contains(key) {
+                    slots.iter_mut().for_each(|s| *s = 0.0);
+                    return Ok(());
+                }
+                let th = theta(kept);
+                let mut partial = partial;
+                let mut alive = true;
+                for (pos, &u) in non_essential.iter().enumerate() {
+                    if !maxscore_can_reach(partial + suffix[essential + pos], th) {
+                        alive = false;
+                        break;
+                    }
+                    probe_key.clear();
+                    probe_key.extend_from_slice(&prefixes[u]);
+                    probe_key.extend_from_slice(key);
+                    crate::fts::FTS_MAXSCORE_PROBES.with(|c| c.set(c.get() + 1));
+                    if let Some(val) = self.store_tx.get(&probe_key, false)? {
+                        let (tf, doc_len) = posting_tf_doc_len(&probe_key, &val)?;
+                        let s = score_of(u, tf, doc_len);
+                        slots[u] = s;
+                        partial += s;
+                    }
+                }
+                if alive && maxscore_can_reach(partial, th) {
+                    *offered += 1;
+                    offer(kept, key.into(), exact(slots));
+                } else {
+                    *pruned = true;
+                }
+                slots.iter_mut().for_each(|s| *s = 0.0);
+                Ok(())
+            };
+            while let Some(mut top) = front.peek_mut() {
+                let Reverse((key, li, i)) = *top;
+                let p = &lists[li].1;
+                if i + 1 < p.ends.len() {
+                    *top = Reverse((p.key(i + 1), li, i + 1));
+                } else {
+                    std::collections::binary_heap::PeekMut::pop(top);
+                }
+                if current.is_some_and(|cur| cur != key) {
+                    finish(
+                        current.take().unwrap(),
+                        &mut slots,
+                        partial,
+                        &mut kept,
+                        &mut offered,
+                        &mut pruned,
+                    )?;
+                    partial = 0.0;
+                }
+                current = Some(key);
+                let t = lists[li].0;
+                let (tf, doc_len) = p.stats[i];
+                let s = score_of(t, tf, doc_len);
+                slots[t] = s;
+                partial += s;
+            }
+            if let Some(cur) = current.take() {
+                finish(cur, &mut slots, partial, &mut kept, &mut offered, &mut pruned)?;
+            }
+        }
+        let skipped_lists = essential < nl;
+        let truncated = pruned || skipped_lists || offered > kept.len();
+        let ranked = kept
+            .into_sorted_vec()
+            .into_iter()
+            .map(|hit| {
+                (
+                    decode_key_suffix(&hit.key, doc_arity),
                     DocHit {
                         score: hit.score.0,
                         spans: vec![],
