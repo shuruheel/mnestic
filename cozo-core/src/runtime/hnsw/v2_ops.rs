@@ -45,13 +45,11 @@ impl SessionTx<'_> {
                 .collect();
             let raw_outs = self.idx_multi_get(idx_table, &out_keys)?;
             let mut extra: Vec<(Vec<u8>, u16)> = Vec::new();
-            for opt_val in raw_outs {
-                if let Some(val_bytes) = opt_val {
-                    let rec = V2VertexRecord::decode(&val_bytes)?;
-                    for entry in rec.entries {
-                        if seen.insert(entry.key_bytes.clone()) {
-                            extra.push((entry.key_bytes, entry.tuple_key_len));
-                        }
+            for val_bytes in raw_outs.into_iter().flatten() {
+                let rec = V2VertexRecord::decode(&val_bytes)?;
+                for entry in rec.entries {
+                    if seen.insert(entry.key_bytes.clone()) {
+                        extra.push((entry.key_bytes, entry.tuple_key_len));
                     }
                 }
             }
@@ -402,7 +400,7 @@ impl SessionTx<'_> {
             for ((nb, nb_out_key), opt_val) in canonical_nbs
                 .iter()
                 .zip(nb_out_keys.iter())
-                .zip(nb_out_vals.into_iter())
+                .zip(nb_out_vals)
             {
                 let Some(val_bytes) = opt_val else {
                     bail!(
@@ -953,7 +951,7 @@ impl SessionTx<'_> {
                 for ((u_bytes, u_out_key), opt_val) in rev_raw
                     .iter()
                     .zip(pred_out_keys.iter())
-                    .zip(pred_out_vals.into_iter())
+                    .zip(pred_out_vals)
                 {
                     let Some(val_bytes) = opt_val else {
                         bail!("corrupt HNSW v2 index: missing predecessor OUT record for REV");
@@ -1280,7 +1278,7 @@ impl SessionTx<'_> {
                                     e.dist,
                                 ));
                             }
-                            if existing_cks.len() + 1 <= m_max {
+                            if existing_cks.len() < m_max {
                                 continue;
                             }
                             existing_cks.sort();
