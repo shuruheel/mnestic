@@ -1563,7 +1563,7 @@ impl SessionTx<'_> {
         old: Option<&[DataValue]>,
         new_kv: &[DataValue],
         commit_tt: i64,
-        vec_cache: Option<&mut VectorCache<'_, '_>>,
+        vec_cache: Option<&mut VectorCache<'static, 'static>>,
     ) -> Result<()> {
         if !manifest.deferred_maintenance {
             match vec_cache {
@@ -1658,7 +1658,7 @@ impl SessionTx<'_> {
         tuple_key: &[DataValue],
         op: layout_v2::V2PendingOp,
         commit_tt: i64,
-        vec_cache: Option<&mut VectorCache<'_, '_>>,
+        vec_cache: Option<&mut VectorCache<'static, 'static>>,
     ) -> Result<()> {
         let raw_tuple_key = layout_v2::encode_tuple_key(tuple_key);
         let pending_key = layout_v2::encode_pending_key_raw(idx_table.id, &raw_tuple_key);
@@ -1779,7 +1779,7 @@ impl SessionTx<'_> {
     pub(crate) fn list_deferred_hnsw_indexes(
         &self,
     ) -> Result<Vec<(RelationHandle, RelationHandle, HnswIndexManifest)>> {
-        use crate::data::tuple::TupleEncoder;
+        use crate::data::tuple::TupleT;
         use crate::data::value::LARGEST_UTF_CHAR;
         use crate::runtime::relation::RelationId;
 

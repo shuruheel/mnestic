@@ -666,6 +666,7 @@ impl SessionTx<'_> {
         touched: &BTreeMap<u64, TouchedRelation>,
         prewarm: &mut PrewarmedTtHnsw,
         commit_tt: i64,
+        force_sync: bool,
     ) -> Result<()> {
         let _t = timer(Counter::TtMaintain, Counter::TtMaintainNs);
         for entry in touched.values() {
@@ -711,7 +712,7 @@ impl SessionTx<'_> {
             }
             for (name, (index, manifest)) in &handle.hnsw_indices {
                 let filter = filters.get(name);
-                if manifest.deferred_maintenance {
+                if manifest.deferred_maintenance && !force_sync {
                     for (old, new) in &changes {
                         if let (Some(old), Some(new)) = (old, new) {
                             let same_vectors = manifest

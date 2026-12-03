@@ -537,7 +537,7 @@ impl<'a> SessionTx<'a> {
             let touched = self.collect_tt_index_old_rows()?;
             self.apply_tt_evicts()?;
             self.stamp_pending_tt_writes(tt)?;
-            self.maintain_tt_indexes(&touched, &mut prewarm, tt)?;
+            self.maintain_tt_indexes(&touched, &mut prewarm, tt, false)?;
             self.fire_tt_triggers(&touched, tt)?;
             // If triggers dirtied any additional plain derived relations, enroll
             // them in the in-flight projection commit set before storage commit.

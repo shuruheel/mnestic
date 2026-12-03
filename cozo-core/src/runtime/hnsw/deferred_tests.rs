@@ -427,7 +427,7 @@ fn deferred_multi_vector_partial_filter_and_in_tx_ryw() {
     // Query-time filter combined with partial index
     let res = run(
         &db,
-        "q[v] <- [[vec([1.0, 0.0, 0.0, 0.0])]] ?[id] := q[v], ~pf:idx{id | query: v, k: 2, ef: 16, filter: tag == 'y'}",
+        "q[v] <- [[vec([1.0, 0.0, 0.0, 0.0])]] ?[id] := q[v], ~pf:idx{id, tag | query: v, k: 2, ef: 16, filter: tag == 'y'}",
     );
     assert_eq!(res.rows.len(), 1);
     assert_eq!(res.rows[0][0].get_int().unwrap(), 3);
@@ -448,7 +448,7 @@ fn deferred_multi_vector_partial_filter_and_in_tx_ryw() {
     // 3. Multi-statement transaction in-tx read-your-writes & abort rollback of approx_pending
     let approx_before = index_approx_pending(&db, "pf", "idx").unwrap_or(0);
     {
-        let tx = db.run_multi_transaction(true);
+        let tx = db.multi_transaction(true);
         tx.run_script(
             "?[id, active, tag, v] <- [[100, true, 'z', vec([0.0,0.0,1.0,0.0])]] :put pf { id => active, tag, v }",
             Default::default(),
@@ -494,14 +494,16 @@ fn deferred_txtime_as_of_and_reindex() {
     assert_eq!(rep.layer0_vertices, 3);
     assert_eq!(rep.pending_records, 0);
 
-    // Helper to read current max tt
+    // Helper to read current max tt for id=10 (including retracted versions)
     let max_tt = || -> i64 {
-        let r = run(&db, "?[max(t)] := *docs{id, tt: t}");
-        match &r.rows[0][0] {
-            DataValue::Validity(v) => v.timestamp.0 .0,
-            DataValue::Num(n) => n.get_int().unwrap(),
-            other => panic!("unexpected tt value: {other:?}"),
-        }
+        let history = run(&db, "::history docs [[10]]");
+        let tt_col = history.headers.iter().position(|h| h == "tt").unwrap();
+        history
+            .rows
+            .iter()
+            .map(|row| row[tt_col].get_int().unwrap())
+            .max()
+            .expect("docs[[10]] should have at least one version")
     };
 
     // Commit v1 for id=10 at t1 (deferred, not drained)
@@ -526,7 +528,7 @@ fn deferred_txtime_as_of_and_reindex() {
     assert_eq!(verify_index(&db, "docs", "idx").pending_records, 0);
 
     // Retract id=10 at t3 (deferred)
-    run(&db, "?[id] <- [[10]] :retract docs { id }");
+    run(&db, "?[id] <- [[10]] :rm docs { id }");
     let t3 = max_tt();
     assert!(t3 > t2);
     assert_eq!(verify_index(&db, "docs", "idx").pending_records, 1);

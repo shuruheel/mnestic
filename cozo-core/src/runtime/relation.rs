@@ -43,6 +43,7 @@ use crate::{NamedRows, StoreTx};
     Eq,
     PartialEq,
     Debug,
+    Hash,
     serde_derive::Serialize,
     serde_derive::Deserialize,
     PartialOrd,

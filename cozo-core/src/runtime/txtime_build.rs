@@ -956,7 +956,7 @@ impl<'s, S: Storage<'s>> Db<S> {
                         },
                     )]);
                     let mut no_prewarm = crate::runtime::txtime_index::PrewarmedTtHnsw::default();
-                    tx.maintain_tt_indexes(&changes, &mut no_prewarm)?;
+                    tx.maintain_tt_indexes(&changes, &mut no_prewarm, 0, true)?;
                 }
                 #[cfg(feature = "test-hooks")]
                 catchup_span.finish();
