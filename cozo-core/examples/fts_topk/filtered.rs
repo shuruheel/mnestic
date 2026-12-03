@@ -130,10 +130,12 @@ pub fn run(
     }
     if mode == "interrupt" {
         #[cfg(feature = "test-hooks")]
-        interrupt(db, queries);
+        {
+            interrupt(db, queries);
+            return;
+        }
         #[cfg(not(feature = "test-hooks"))]
         panic!("interrupt probes require --features test-hooks");
-        return;
     }
     let cutoffs: Vec<u64> = serde_json::from_slice(&std::fs::read(calibration).unwrap()).unwrap();
     let memory_arm = (mode == "memory").then(|| {
@@ -197,8 +199,8 @@ pub fn run(
                 signatures[arm] = Some(sig);
             }
             if memory_arm.is_none() {
-                for pair in signatures[1..].chunks_exact(2) {
-                    assert_eq!(pair[0], pair[1]);
+                for [fast, full] in signatures[1..].as_chunks::<2>().0 {
+                    assert_eq!(fast, full);
                 }
             }
         }
