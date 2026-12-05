@@ -159,6 +159,58 @@ fn keyword_prefixed_identifiers_parse() {
     );
 }
 
+/// Regression from the #281 fix above: the word-boundary lookahead sat in a
+/// non-atomic rule, so pest skipped whitespace before it and the literal's span
+/// became `"true "`. A `true` followed by whitespace or a newline then evaluated
+/// as `false` everywhere: in a binding, a filter, a list or a stored write.
+/// Fix: `boolean` and `null` are atomic rules.
+#[test]
+fn keyword_literals_followed_by_whitespace_keep_their_value() {
+    let db = DbInstance::default();
+    let q = |s: &str| db.run_script(s, BTreeMap::new(), ScriptMutability::Mutable);
+
+    for ws in [" ", "\t", "\n", "  \n    "] {
+        let r = q(&format!(
+            "?[t, f, n, l] := t = true{ws}, f = false{ws}, n = null{ws}, l = [true{ws}, false{ws}]"
+        ))
+        .unwrap();
+        assert_eq!(r.rows.len(), 1, "{ws:?}");
+        assert_eq!(r.rows[0][0], DataValue::from(true), "{ws:?}");
+        assert_eq!(r.rows[0][1], DataValue::from(false), "{ws:?}");
+        assert_eq!(r.rows[0][2], DataValue::Null, "{ws:?}");
+        assert_eq!(
+            r.rows[0][3],
+            DataValue::List(vec![DataValue::from(true), DataValue::from(false)]),
+            "{ws:?}"
+        );
+    }
+
+    q(":create src { k: String => n: Int }").unwrap();
+    q("?[k, n] <- [['a', 1], ['b', 2]] :put src { k => n }").unwrap();
+
+    // The shape found in mindgraph-rs: the literal ends the body, the write follows.
+    q(":create flags { k: String => b: Bool }").unwrap();
+    q("?[k, b] := *src{k}, b = true :put flags { k => b }").unwrap();
+    let stored = q("?[k, b] := *flags{k, b}").unwrap();
+    assert_eq!(stored.rows.len(), 2);
+    assert!(
+        stored
+            .rows
+            .iter()
+            .all(|row| row[1] == DataValue::from(true)),
+        "{:?}",
+        stored.rows
+    );
+
+    // An inline rule whose body ends with the literal, read by the entry rule.
+    let r = q("r[k, b] := *src{k}, b = true\n?[k, b] := r[k, b]").unwrap();
+    assert!(r.rows.iter().all(|row| row[1] == DataValue::from(true)));
+
+    // A filter against the literal keeps the matching rows.
+    let r = q("?[k] := *flags{k, b}, b == true\n").unwrap();
+    assert_eq!(r.rows.len(), 2);
+}
+
 /// Fork #1 boundary (review fix): numeric equality post-filters must NOT be pushed
 /// to a keyed lookup. `op_eq` treats `Int(n) == Float(n)` as equal (cross-type),
 /// but the key index uses strict `Num` ordering where `Int(n) != Float(n)`, so a
