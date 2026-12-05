@@ -201,6 +201,19 @@ changes were superseded by #100 and #102.
 
 ### Fixed
 
+- **`true` followed by whitespace evaluated as `false`.** Since the fix for
+  upstream #281 (2026-05-30, first shipped in 0.8.0), the `boolean` grammar
+  rule was non-atomic, so pest skipped whitespace before its word-boundary
+  lookahead and the literal's text became `"true "`, which compared unequal to
+  `"true"`. Any `true` followed by a space, tab or newline was `false`: in a
+  binding (`b = true :put t {k => b}` stored `false`), a filter
+  (`b == true` on its own line matched nothing), a list, a function argument
+  or a fixed-rule option such as `keep_pruned_connections: true }`. A `true`
+  followed directly by `,`, `)`, `]` or the end of the script was unaffected,
+  which is why most queries kept working. `boolean` and `null` are now atomic
+  rules. Regression test:
+  `tests/fork_regressions.rs::keyword_literals_followed_by_whitespace_keep_their_value`.
+
 - **SST ingest no longer leaves empty staging files behind.** `ingest_sorted`
   stages each bulk index load as `idx_build_<pid>_<seq>.sst` beside the RocksDB
   data directory. Opening the SST writer creates that file, but it was only
