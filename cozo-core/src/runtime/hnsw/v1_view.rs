@@ -20,7 +20,11 @@
 //!   `(layer, v, v) => (out-degree, vector hash, false)` and one row
 //!   `(layer, v, u) => (dist, null, false)` per out-neighbour `u`;
 //! - the canary yields `(1, null…) => (entry level, encoded entry key, false)`;
-//! - `REV` rows are internal and yield nothing.
+//! - `REV` rows are internal and yield nothing;
+//! - `PENDING` records (deferred maintenance) yield nothing: the view shows
+//!   the graph, and a row whose index write is still pending is not in the
+//!   graph until the drain folds it in. A vertex with a pending delete or
+//!   replacement keeps its old graph rows until then.
 //!
 //! v2 keeps no pruned links, so `ignore_link` is always `false` and only live
 //! directed links appear. Rows come out in key order, so prefix and range
@@ -33,7 +37,8 @@ use miette::Result;
 use crate::data::tuple::{Tuple, TupleT, ENCODED_KEY_MIN_LEN};
 use crate::data::value::DataValue;
 use crate::runtime::hnsw::layout_v2::{
-    decode_compound_key, split_out_key, V2CanaryRecord, V2VertexRecord, V2_CANARY_TAG, V2_REV_TAG,
+    decode_compound_key, split_out_key, V2CanaryRecord, V2VertexRecord, V2_CANARY_TAG,
+    V2_PENDING_TAG, V2_REV_TAG,
 };
 use crate::runtime::relation::RelationHandle;
 use crate::runtime::transact::SessionTx;
@@ -134,7 +139,7 @@ fn expand_record(
     let (tag, _) = DataValue::decode_from_key(&raw_key[ENCODED_KEY_MIN_LEN..]);
     let half = key_len + 2;
     match tag.get_int() {
-        Some(V2_REV_TAG) => Ok(vec![]),
+        Some(V2_REV_TAG) | Some(V2_PENDING_TAG) => Ok(vec![]),
         Some(V2_CANARY_TAG) => {
             let canary = V2CanaryRecord::decode(raw_val)?;
             let (ep, f, s) = decode_compound_key(&canary.ep_key_bytes, key_len)?;
