@@ -2874,7 +2874,7 @@ mod tests {
         script(&db, ":create p {id:Int=>v:<F32;2>}");
         script(
             &db,
-            "::hnsw create p:g {fields:[v],dim:2,m:8,dtype:F32,distance:L2,ef_construction:50}",
+            "::hnsw create p:g {fields:[v],dim:2,m:8,dtype:F32,distance:L2,ef_construction:50,layout:1}",
         );
         for id in 0..5 {
             script(
@@ -3037,7 +3037,7 @@ mod tests {
         script(&db, "?[id,v]<-[[0,[0,0]],[1,[1,0]],[2,[-1,0]],[3,[0,1]],[4,[0,-1]],[5,[0.1,0.1]]] :put p{id=>v}");
         script(
             &db,
-            "::hnsw create p:g {fields:[v],dim:2,m:8,dtype:F32,distance:L2,ef_construction:50}",
+            "::hnsw create p:g {fields:[v],dim:2,m:8,dtype:F32,distance:L2,ef_construction:50,layout:1}",
         );
         let crate::DbInstance::Mem(inner) = &db else {
             unreachable!()
@@ -3131,7 +3131,7 @@ mod tests {
         );
         script(
             &db,
-            "::hnsw create p:g {fields:[v],dim:2,m:8,dtype:F32,distance:L2,ef_construction:50}",
+            "::hnsw create p:g {fields:[v],dim:2,m:8,dtype:F32,distance:L2,ef_construction:50,layout:1}",
         );
         let crate::DbInstance::Mem(inner) = &db else {
             unreachable!()
@@ -3669,7 +3669,7 @@ mod tests {
         );
         script(
             &db,
-            "::hnsw create p:g {fields:[v],dim:2,m:8,dtype:F32,distance:L2,ef_construction:50}",
+            "::hnsw create p:g {fields:[v],dim:2,m:8,dtype:F32,distance:L2,ef_construction:50,layout:1}",
         );
         let crate::DbInstance::Mem(inner) = &db else {
             unreachable!()
@@ -3772,7 +3772,7 @@ mod tests {
         script(&db, ":create p {id:Int=>v:<F32;2>}");
         script(
             &db,
-            "::hnsw create p:g {fields:[v],dim:2,m:8,dtype:F32,distance:L2,ef_construction:50}",
+            "::hnsw create p:g {fields:[v],dim:2,m:8,dtype:F32,distance:L2,ef_construction:50,layout:1}",
         );
         script(
             &db,
@@ -3900,7 +3900,7 @@ mod tests {
         );
         script(
             &db,
-            "::hnsw create p:g {fields:[v],dim:2,m:4,dtype:F32,distance:L2,ef_construction:50}",
+            "::hnsw create p:g {fields:[v],dim:2,m:4,dtype:F32,distance:L2,ef_construction:50,layout:1}",
         );
         let crate::DbInstance::Mem(inner) = &db else {
             unreachable!()

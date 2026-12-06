@@ -125,7 +125,7 @@ fn v2_rocksdb_reopen_persistence_and_reindex_upgrade() {
         run(
             &db,
             "::hnsw create docs:idx { fields: [emb], dim: 16, m: 8, dtype: F32, \
-             distance: Cosine, ef_construction: 32 }",
+             distance: Cosine, ef_construction: 32, layout: 1 }",
         );
         let mut params = BTreeMap::new();
         params.insert(

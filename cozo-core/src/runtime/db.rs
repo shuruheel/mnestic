@@ -5697,6 +5697,11 @@ fn export_relation_raw(tx: &SessionTx<'_>, handle: &RelationHandle) -> Result<Na
         .chain(handle.metadata.non_keys.iter())
         .map(|col| col.name.to_string())
         .collect();
+    if handle.hnsw_v2_view.is_some() {
+        // A layout-v2 HNSW index exports its rows in the documented v1 shape.
+        let rows = handle.scan_all(tx).collect::<Result<Vec<_>>>()?;
+        return Ok(NamedRows::new(headers, rows));
+    }
     let start = Tuple::default().encode_as_key(handle.id);
     let end = Tuple::default().encode_as_key(handle.id.next());
     let mut rows = vec![];

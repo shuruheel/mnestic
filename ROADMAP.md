@@ -75,8 +75,34 @@ release/issue descriptions retain their September 6 reconciliation date.
   `hybrid_search` & HNSW/FTS latency optimizations (E5–E8),
   `storage.relation_id_collision` warnings, and the GCC 15+ RocksDB fix
   (`mnestic-rocks` moves to 0.1.14).
+- `mnestic` 0.21.0 (December 6, 2026) is a write- and read-latency release. New
+  HNSW indexes use a packed adjacency layout (v2) that roughly halves insert
+  cost; `::reindex` upgrades existing indexes. Full-text search ranks only
+  the top k for plain-term queries and filters ranked hits through a second
+  relation; joins on a temporal relation's whole key seek it; persisted BM25
+  totals are on by default for RocksDB. `mnestic-rocks` moves to 0.1.15.
+  Numbers are in the [0.21.0 changelog](CHANGELOG-FORK.md).
 
-### Selected next — owner decision, November 13, 2026
+### Selected next — owner decision, December 6, 2026
+
+Write latency was raised in priority on December 1, 2026: consumers write to
+memory on every agent turn and ingest documents with highly concurrent model
+calls, so graph writes, not model time, bound throughput. The target is a
+single-row upsert under 5 ms at 400,000 rows, under concurrency.
+
+| Order | Work | Current state and gate |
+|---:|---|---|
+| 1 | Re-measure the reference benchmark on 0.21.0 | Single-row upsert at 40k and 400k rows (21–24 ms p50 at 400k on 0.20.0), bulk build, and query latency alone and under writes. The engine harness numbers behind 0.21.0 are at 20,000 rows; this run says how much of the gap remains |
+| 2 | Publish the hybrid-recall benchmark | Reference runs on 0.21.0 at 40k and 400k chunks against sqlite-vec, DuckDB and LanceDB, with the filtered-query workload and read-your-writes latency. Publish every leg, including the ones mnestic loses |
+| 3 | Optional deferred HNSW maintenance | A write commits its row and a pending record; searches scan pending rows exactly until a drain links them into the graph. Off by default; qualification covers query overhead, crash recovery and the mixed read/write phase before any default changes. Spec approved December 3, 2026 |
+
+Proposed, not yet selected: a read-only HNSW integrity verifier with a failure
+corpus ([#56](https://github.com/shuruheel/mnestic/issues/56)), now that the
+index has two layouts; a date after which v1 HNSW indexes must be rebuilt;
+MaxScore pruning for full-text top-k with persisted per-term statistics; and a
+fresh HNSW query-latency profile on the v2 layout.
+
+### Selected November 13, 2026 (all shipped)
 
 | Order | Work | Current state and scope |
 |---:|---|---|
@@ -89,7 +115,8 @@ Considered and not selected on November 13, 2026:
 - **Sub-millisecond single-row writes.** The gap to Relate is architectural (in-RAM
   graph against durable disk-resident indexes). Closing it means deferred or batched
   index maintenance, with consistency trade-offs. Revisit when a consumer workload
-  shows write latency, not LLM extraction, bounding throughput.
+  shows write latency, not LLM extraction, bounding throughput. (Revisited December
+  1, 2026: a consumer workload showed it; see the December 6 selection above.)
 - The preceding engine release is 0.18.0.
 - Atomic Parquet/Arrow import and candidate-aware FTS shipped in 0.17.0.
 - Arrow export is not implemented and remains demand-gated.

@@ -150,7 +150,16 @@ non-`file://` URLs. Only run CozoScript from callers you trust with those
 capabilities, or build the binding from source without the `rdf-io` feature
 for a locked-down deployment.
 
-## New in 0.20.0
+## New in 0.21.0
+
+- **Faster HNSW writes:** new indexes use a packed adjacency layout (v2); an insert costs 39–51% less and a transaction-time commit holds its lock 64–70% less time, with recall unchanged. Existing indexes stay v1 until `::reindex`; `layout: 1` in `::hnsw create` keeps the old layout. 0.20.0 and earlier cannot read a v2 index.
+- **Faster full-text search:** plain-term and `OR` queries rank only the top k; `lookup:` / `lookup_bind:` filter ranked hits through a second relation; persisted BM25 totals are on by default for RocksDB, and `enable_persisted_fts_stats()` / `seed_fts_stats()` are available from Python.
+- **Keyed joins on temporal relations** seek the key instead of scanning the relation.
+- **Fixes:** `true` followed by whitespace evaluates to `true` (it was `false` since 0.8.0); FTS `candidates` on transaction-time relations take the logical key.
+
+Full-text ties now rank by ascending document key. No storage version change.
+
+## From 0.20.0
 
 - **Transaction-time (`TxTime`) indexing, `:as_of` vector search, triggers, and graph projections:** FTS, HNSW, LSH, and B-tree indexes (`::index create`), commit-section triggers (`::set_triggers` `on put`/`on rm`), and cached `::graph` projections now work on `tt-only` relations; `:as_of` vector queries execute a bounded exact history scan (`hnsw_history_scan`, 200,000-row fail-closed bound). History-preserving export/import (`export_txtime_state` / `import_relations_with_history`) is exposed in the Rust API.
 - **Native parallel `hybrid_search` & `GraphLeg` mapping:** `db.hybrid_search(...)` runs independent HNSW, FTS, and graph legs in parallel on one snapshot, and graph legs now accept `target_relation`, `target_node_col`, `target_id_col`, and `limit`.

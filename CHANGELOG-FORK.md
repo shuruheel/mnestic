@@ -5,6 +5,47 @@ provenance and licensing.
 
 ## Unreleased
 
+## 0.21.0 — 2026-12-06
+
+Write and read latency. New HNSW indexes use a packed adjacency layout (v2)
+that roughly halves the cost of an insert and of the lock a transaction-time
+commit holds; plain-term full-text searches rank only the top k; full-text
+search can filter ranked hits through a second relation; a join on a temporal
+relation's whole key seeks that key; and persisted BM25 corpus totals are on by
+default for RocksDB, so searches no longer rescan an index while writes
+commit. `mnestic-rocks` moves to 0.1.15.
+
+| Measurement | Before | After |
+|---|---:|---:|
+| HNSW insert per row, 384-dim, 100-row statements, layout v1 → v2 | 2.86 ms | 1.39 ms |
+| HNSW insert per row, 1,536-dim, transaction-time relation, v1 → v2 | 4.81 ms | 2.62 ms |
+| Commit lock held per 100-row transaction-time commit, 1,536-dim, v1 → v2 | 171 ms | 52 ms |
+| Full-text top-100, 6-term OR query, 400k documents, median | 33–40 ms | 16 ms |
+| Full-text p99 under 20 writes/s, 400k chunks, persisted totals off → on | 3,364 ms | 51 ms |
+| Space-scoped search joining a 160k-row transaction-time relation on its key | 255 ms | 18 ms |
+
+The HNSW rows compare the two layouts on the same build, on the `hnsw_ab`
+harness (20,000 clustered vectors, `m: 16`, `ef_construction: 50`, RocksDB,
+mean of two seeds); against 0.20.0 the release also includes cheaper distance
+kernels and `m` links per new vertex (entries below). Full-text numbers are
+from `examples/fts_topk.rs` and the hybrid-recall benchmark's mixed phase; the
+join is MindGraph's own query. Recall@10 is unchanged within run-to-run
+noise.
+
+**Before upgrading:**
+
+- **0.20.0 and earlier cannot read the new HNSW layout.** Existing indexes
+  stay v1 until you run `::reindex`. If a database must stay openable by an
+  older engine, create its indexes with `layout: 1` and do not reindex.
+- **Some results change.** Full-text ties at equal score rank by ascending
+  document key on every path (they followed hash order); HNSW distances on
+  `f32` vectors can differ in their last bits; `true` followed by whitespace
+  now evaluates to `true` (it was `false` since 0.8.0); and an `:as_of` join on
+  a temporal relation's key counts the rows it finds, not the relation's size,
+  against the 200,000-row history scan limit.
+
+No storage version change; existing databases open without migration.
+
 ### Added
 
 - Full-text search accepts `lookup` and `lookup_bind` to filter ranked hits on
@@ -26,7 +67,7 @@ provenance and licensing.
   `replace_stmt=`, `paths=` and `queries=`, reports per-statement p50/p99,
   and with `test-hooks` prints the counters per row and the time each
   transaction-time commit waited for and held the commit lock. Without
-  `test-hooks` the counters compile to nothing. Write-path plan, batch W0;
+  `test-hooks` the counters compile to nothing.
   `cozo-core/src/counters.rs`, `measurement.rs`, `examples/hnsw_ab.rs`.
 
 - **Python: `CozoDbPy.enable_persisted_fts_stats()` and `seed_fts_stats()`.**
@@ -45,6 +86,55 @@ provenance and licensing.
   wheel and the sdist.
 
 ### Changed
+
+- **New HNSW indexes use a packed adjacency layout (v2), which roughly halves
+  insert cost.** Layout v1 stores one row per directed edge, so reading a
+  vertex's neighbours means an iterator seek and a decode per edge, and pruned
+  edges stay behind as rows that later scans step over. Layout v2 stores each
+  vertex's out-neighbours on one layer as one packed row with their distances,
+  plus an exact reverse-edge row per link, so a neighbour read is one point
+  lookup and a removal finds its in-neighbours without a scan. `::hnsw create`
+  builds v2, on plain and transaction-time relations. Measured on the
+  `hnsw_ab` harness (20,000 clustered vectors, `m: 16`, `ef_construction: 50`,
+  100-row insert statements, RocksDB, mean of two seeds), v2 against v1 on the
+  same build:
+
+  | Path | v1 | v2 | Change |
+  |---|---:|---:|---:|
+  | Insert, 384-dim, plain relation, per row | 2.86 ms | 1.39 ms | −51% |
+  | Insert, 384-dim, transaction-time relation, per row | 3.47 ms | 1.69 ms | −51% |
+  | Insert, 1,536-dim, plain, per row | 4.02 ms | 2.45 ms | −39% |
+  | Insert, 1,536-dim, transaction-time, per row | 4.81 ms | 2.62 ms | −46% |
+  | Replace (vector changed), per row | 5.18–8.49 ms | 2.86–5.31 ms | −34% to −45% |
+  | Commit lock held per 100-row transaction-time commit, 384 / 1,536-dim | 122 / 171 ms | 44 / 52 ms | −64% / −70% |
+  | Query, 384-dim plain, `ef: 32` | 1.78 ms | 1.12 ms | −37% |
+
+  Recall@10 was equal within run-to-run noise at `ef` 16–128 on every path.
+  - Existing indexes keep layout v1 and stay readable and writable; nothing is
+    rebuilt at open. `::reindex <relation>` rebuilds a relation's HNSW indexes
+    as v2 in one transaction. `::indices <relation>` reports each index's
+    `layout_version`.
+  - `::hnsw create` takes `layout: 1` or `layout: 2` to choose explicitly; the
+    environment variable `MNESTIC_HNSW_LAYOUT_V2=0` changes the default back
+    to v1 for a whole process.
+  - **The index stays readable as a graph relation.** Datalog reads of the
+    index relation (`*rel:idx{layer: 0, fr_id, to_id, dist}`), its exports and
+    point lookups return the documented row shape on either layout. On v2 the
+    rows are the live directed links only: `ignore_link` is always `false`,
+    and a link appears in one direction unless both vertices keep it.
+  - **Downgrade:** 0.20.0 and earlier cannot use a v2 index. On a relation
+    that has one, vector searches and writes fail with
+    `eval::corrupt_value_blob`; the data is intact and 0.21.0 reads it
+    normally. Do not follow that error's advice to run `::repair_corrupt`,
+    which would delete the index rows. To keep a database usable by an older
+    engine, create its indexes with `layout: 1`; `::reindex` always builds v2.
+  A plain-relation `:put` or `:update` now shares one vector cache across the
+  statement's rows, evicting a row's entry when the statement replaces it.
+  Spec: `docs/specs/hnsw-layout-v2.md`. `runtime/hnsw.rs`, `hnsw/layout_v2.rs`,
+  `hnsw/v2_ops.rs`, `hnsw/repair.rs`, `hnsw/v1_view.rs`, `runtime/reindex.rs`;
+  guarded by `tests/hnsw_layout_v2.rs`, `tests/hnsw_v1_view.rs`, the
+  `hnsw::verify` dual-layout checks, and the HNSW mutation-repair suite, which
+  CI runs on both layouts.
 
 - **A join on a temporal relation's whole key plus a value column seeks the
   key.** A transaction-time relation keeps its `tt` column as the last key
@@ -91,7 +181,7 @@ provenance and licensing.
   SQLite and RocksDB.
 
 - **Cheaper HNSW inserts: one distance kernel, batched reads in write
-  transactions, and copy-free edge scans.** Write-path plan, batch W1. On the
+  transactions, and copy-free edge scans.** On the
   `hnsw_ab` harness (20,000 clustered vectors, `m: 16`, `ef_construction: 50`,
   100-row statements, RocksDB, two seeds) an insert costs about 7% less at 384
   dimensions and 18% less at 1,536, on plain and transaction-time relations,
@@ -174,8 +264,6 @@ provenance and licensing.
   high-priority pool, so all of it stays available to data blocks.
   `cozorocks/bridge/db.{h,cpp}`.
 
-  **Release note for whoever cuts the next version:** this is a `cozorocks`
-  change, so `mnestic-rocks` publishes first and `cozo-core/Cargo.toml` re-pins.
 - **One-pass index builds no longer fill the block cache.** Building a search
   index scans the whole base relation once; the scanned blocks used to evict
   the working set of concurrent readers and writers. The TxTime backfills
@@ -195,9 +283,6 @@ provenance and licensing.
   write target returned an empty lock list only after taking the map's read
   lock; a single-relation write no longer builds a `BTreeSet`.
   `runtime/db.rs` (`obtain_relation_locks`).
-
-These are ported from the closed PR #101 (EA3 Stage 2), whose remaining
-changes were superseded by #100 and #102.
 
 ### Fixed
 
@@ -233,6 +318,14 @@ changes were superseded by #100 and #102.
   `node`/`node_search` failed this way in production (2026-11-24 to 11-29).
   Candidates now match the logical key: a bare value for a one-column key, a
   list for a composite one. `data/program.rs`
+
+### API and compatibility
+
+- `cozo::parse::sys::HnswIndexConfig` has a new public field,
+  `layout_version: Option<u8>` (`None` = the engine default). Code that builds
+  the struct with a literal must add it.
+- No storage version change. New HNSW indexes are layout v2, which 0.20.0 and
+  earlier cannot read; see the layout entry under Changed.
 
 ## 0.20.0 — 2026-11-22
 

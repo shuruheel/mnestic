@@ -142,6 +142,9 @@ pub struct HnswIndexConfig {
     pub index_filter: Option<String>,
     pub extend_candidates: bool,
     pub keep_pruned_connections: bool,
+    /// On-disk graph layout: `Some(1)` per-edge rows, `Some(2)` packed
+    /// adjacency, `None` the engine default (2 since 0.21.0).
+    pub layout_version: Option<u8>,
 }
 
 #[derive(
@@ -758,6 +761,7 @@ pub(crate) fn parse_sys(
                     let mut index_filter = None;
                     let mut extend_candidates = false;
                     let mut keep_pruned_connections = false;
+                    let mut layout_version = None;
 
                     for opt_pair in inner {
                         let mut opt_inner = opt_pair.into_inner();
@@ -828,6 +832,18 @@ pub(crate) fn parse_sys(
                             "keep_pruned_connections" => {
                                 keep_pruned_connections = opt_val.as_str().trim() == "true";
                             }
+                            "layout" => {
+                                let v = build_expr(opt_val, param_pool)?
+                                    .eval_to_const()?
+                                    .get_int()
+                                    .ok_or_else(|| miette!("Invalid layout: {}", opt_val_str))?;
+                                ensure!(
+                                    v == 1 || v == 2,
+                                    "Invalid layout: {} (expected 1 or 2)",
+                                    v
+                                );
+                                layout_version = Some(v as u8);
+                            }
                             _ => return Err(miette!("Invalid option: {}", opt_name.as_str())),
                         }
                     }
@@ -849,6 +865,7 @@ pub(crate) fn parse_sys(
                         index_filter,
                         extend_candidates,
                         keep_pruned_connections,
+                        layout_version,
                     })
                 }
                 Rule::index_drop => {

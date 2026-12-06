@@ -169,7 +169,7 @@ fn bulk_build_preserves_paired_edge_rows() {
     run(
         &db,
         "::hnsw create pts:idx { dim: 8, m: 4, dtype: F32, fields: [emb], \
-         distance: L2, ef_construction: 32 }",
+         distance: L2, ef_construction: 32, layout: 1 }",
     );
 
     let result = run(
