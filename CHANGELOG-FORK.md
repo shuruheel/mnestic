@@ -5,6 +5,47 @@ provenance and licensing.
 
 ## Unreleased
 
+## 0.21.0 — 2026-12-06
+
+Write and read latency. New HNSW indexes use a packed adjacency layout (v2)
+that roughly halves the cost of an insert and of the lock a transaction-time
+commit holds; plain-term full-text searches rank only the top k; full-text
+search can filter ranked hits through a second relation; a join on a temporal
+relation's whole key seeks that key; and persisted BM25 corpus totals are on by
+default for RocksDB, so searches no longer rescan an index while writes
+commit. `mnestic-rocks` moves to 0.1.15.
+
+| Measurement | Before | After |
+|---|---:|---:|
+| HNSW insert per row, 384-dim, 100-row statements, layout v1 → v2 | 2.86 ms | 1.39 ms |
+| HNSW insert per row, 1,536-dim, transaction-time relation, v1 → v2 | 4.81 ms | 2.62 ms |
+| Commit lock held per 100-row transaction-time commit, 1,536-dim, v1 → v2 | 171 ms | 52 ms |
+| Full-text top-100, 6-term OR query, 400k documents, median | 33–40 ms | 16 ms |
+| Full-text p99 under 20 writes/s, 400k chunks, persisted totals off → on | 3,364 ms | 51 ms |
+| Space-scoped search joining a 160k-row transaction-time relation on its key | 255 ms | 18 ms |
+
+The HNSW rows compare the two layouts on the same build, on the `hnsw_ab`
+harness (20,000 clustered vectors, `m: 16`, `ef_construction: 50`, RocksDB,
+mean of two seeds); against 0.20.0 the release also includes cheaper distance
+kernels and `m` links per new vertex (entries below). Full-text numbers are
+from `examples/fts_topk.rs` and the hybrid-recall benchmark's mixed phase; the
+join is MindGraph's own query. Recall@10 is unchanged within run-to-run
+noise.
+
+**Before upgrading:**
+
+- **0.20.0 and earlier cannot read the new HNSW layout.** Existing indexes
+  stay v1 until you run `::reindex`. If a database must stay openable by an
+  older engine, create its indexes with `layout: 1` and do not reindex.
+- **Some results change.** Full-text ties at equal score rank by ascending
+  document key on every path (they followed hash order); HNSW distances on
+  `f32` vectors can differ in their last bits; `true` followed by whitespace
+  now evaluates to `true` (it was `false` since 0.8.0); and an `:as_of` join on
+  a temporal relation's key counts the rows it finds, not the relation's size,
+  against the 200,000-row history scan limit.
+
+No storage version change; existing databases open without migration.
+
 ### Added
 
 - Full-text search accepts `lookup` and `lookup_bind` to filter ranked hits on
@@ -26,7 +67,7 @@ provenance and licensing.
   `replace_stmt=`, `paths=` and `queries=`, reports per-statement p50/p99,
   and with `test-hooks` prints the counters per row and the time each
   transaction-time commit waited for and held the commit lock. Without
-  `test-hooks` the counters compile to nothing. Write-path plan, batch W0;
+  `test-hooks` the counters compile to nothing.
   `cozo-core/src/counters.rs`, `measurement.rs`, `examples/hnsw_ab.rs`.
 
 - **Python: `CozoDbPy.enable_persisted_fts_stats()` and `seed_fts_stats()`.**
@@ -140,7 +181,7 @@ provenance and licensing.
   SQLite and RocksDB.
 
 - **Cheaper HNSW inserts: one distance kernel, batched reads in write
-  transactions, and copy-free edge scans.** Write-path plan, batch W1. On the
+  transactions, and copy-free edge scans.** On the
   `hnsw_ab` harness (20,000 clustered vectors, `m: 16`, `ef_construction: 50`,
   100-row statements, RocksDB, two seeds) an insert costs about 7% less at 384
   dimensions and 18% less at 1,536, on plain and transaction-time relations,
@@ -223,8 +264,6 @@ provenance and licensing.
   high-priority pool, so all of it stays available to data blocks.
   `cozorocks/bridge/db.{h,cpp}`.
 
-  **Release note for whoever cuts the next version:** this is a `cozorocks`
-  change, so `mnestic-rocks` publishes first and `cozo-core/Cargo.toml` re-pins.
 - **One-pass index builds no longer fill the block cache.** Building a search
   index scans the whole base relation once; the scanned blocks used to evict
   the working set of concurrent readers and writers. The TxTime backfills
@@ -244,9 +283,6 @@ provenance and licensing.
   write target returned an empty lock list only after taking the map's read
   lock; a single-relation write no longer builds a `BTreeSet`.
   `runtime/db.rs` (`obtain_relation_locks`).
-
-These are ported from the closed PR #101 (EA3 Stage 2), whose remaining
-changes were superseded by #100 and #102.
 
 ### Fixed
 

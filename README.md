@@ -100,7 +100,18 @@ Everything else — CozoScript, the storage engines, the data model — is upstr
 CozoDB, unchanged unless noted in
 [`CHANGELOG-FORK.md`](CHANGELOG-FORK.md).
 
-## New in 0.20.0
+## New in 0.21.0
+
+**Faster writes and reads: a packed HNSW layout, top-k full-text ranking, keyed temporal joins, and persisted BM25 totals by default.**
+
+- **HNSW layout v2 for new indexes:** each vertex's out-links are one packed row plus an exact reverse-edge row per link, so a neighbour read is one point lookup and pruning or removal needs no scan. On the `hnsw_ab` harness (20,000 vectors, RocksDB) an insert costs 39–51% less than on layout v1 and a 100-row transaction-time commit holds its lock 64–70% less time, with recall unchanged. Existing indexes stay v1 until `::reindex`; `::hnsw create … { layout: 1 }` keeps the old layout. The index stays readable as a graph relation (`*rel:idx{layer: 0, fr_id, to_id, dist}`) on either layout.
+- **Full-text search:** plain-term and `OR` queries rank only the top k (16 ms against 33–40 ms on 400k documents); `lookup:` / `lookup_bind:` filter ranked hits on columns of a second relation keyed like the first; persisted BM25 corpus totals are on by default for RocksDB and maintained by the engine, so searches no longer rescan an index while writes commit (full-text p99 under 20 writes/s at 400k chunks: 3,364 → 51 ms).
+- **Keyed joins on temporal relations:** a join that binds a transaction-time or validity relation's whole key seeks it instead of materializing the relation (255 → 18 ms on a 160k-row relation).
+- **Fixes:** `true` followed by whitespace evaluates to `true` (it was `false` since 0.8.0); FTS `candidates` on transaction-time relations take the logical key; SST ingest no longer leaves empty staging files.
+
+**Before upgrading:** 0.20.0 and earlier cannot read a v2 HNSW index. Full-text ties now rank by ascending document key, and HNSW distances on `f32` vectors can differ in their last bits. No storage version change; `mnestic-rocks` moves to 0.1.15. Details: [`CHANGELOG-FORK.md`](CHANGELOG-FORK.md).
+
+## From 0.20.0
 
 **Complete transaction-time indexing, triggers, projections, and history-preserving backup/restore — plus keyed planner seeks, parallel native `hybrid_search`, and GCC 15+ RocksDB builds.**
 
