@@ -67,9 +67,11 @@ impl Drop for TestHnswLayoutGuard {
 
 /// Default on-disk layout version for newly created HNSW indexes.
 ///
-/// Controlled by `MNESTIC_HNSW_LAYOUT_V2` (`1`/`true`/`v2` => v2; `0`/`false`/`v1` => v1)
-/// or `MNESTIC_HNSW_LAYOUT_VERSION` (`2`/`v2` => v2; `1`/`v1` => v1).
-/// Defaults to v1 during rollout until the W3 benchmark gate passes.
+/// v2 (packed adjacency) since 0.21.0, when the W3 benchmark gate passed.
+/// `MNESTIC_HNSW_LAYOUT_V2` (`0`/`false`/`v1` => v1) or
+/// `MNESTIC_HNSW_LAYOUT_VERSION` (`1`/`v1` => v1) forces v1 for regression
+/// testing and comparison (spec `hnsw-layout-v2.md` §7 ruling); existing
+/// indexes keep the layout they were built with until `::reindex`.
 pub(crate) fn default_new_hnsw_layout_version() -> u8 {
     #[cfg(test)]
     if let Some(v) = TEST_NEW_HNSW_LAYOUT_OVERRIDE.with(|c| c.get()) {
@@ -93,7 +95,7 @@ pub(crate) fn default_new_hnsw_layout_version() -> u8 {
             return HNSW_LAYOUT_V1;
         }
     }
-    HNSW_LAYOUT_V1
+    HNSW_LAYOUT_V2
 }
 
 #[derive(Debug, Clone, PartialEq, serde_derive::Serialize, serde_derive::Deserialize)]
@@ -172,6 +174,7 @@ pub(crate) mod kernels;
 pub(crate) mod layout_v2;
 mod repair;
 mod v2_ops;
+pub(crate) mod v1_view;
 pub(crate) mod verify;
 pub(crate) use repair::PrecomputedLayerRemoval;
 

@@ -97,13 +97,20 @@ pub(crate) struct RelationHandle {
     /// reconstruction, so they error instead. `None` = never garbage
     /// collected.
     ///
-    /// MUST stay the LAST field. rmp_serde encodes structs as positional
+    /// MUST stay the LAST serialized field (only `#[serde(skip)]` fields may
+    /// follow it). rmp_serde encodes structs as positional
     /// arrays on the pre-`with_struct_map` catalog-write paths, and
     /// `#[serde(default)]` only rescues a *missing trailing* element. A
     /// mid-struct position here bricks every legacy (13-field) catalog on
     /// upgrade — see the `legacy_catalog_without_tt_gc_floor` regression test.
     #[serde(default)]
     pub(crate) tt_gc_floor: Option<i64>,
+    /// Set only on a handle returned by `get_relation_for_read` for a
+    /// layout-v2 HNSW index relation: its scans then serve the documented v1
+    /// row shape (`runtime/hnsw/v1_view.rs`). Never persisted; skipped
+    /// fields take no position in the positional catalog encoding.
+    #[serde(skip)]
+    pub(crate) hnsw_v2_view: Option<crate::runtime::hnsw::v1_view::HnswV2ReadView>,
 }
 
 impl RelationHandle {
@@ -145,14 +152,35 @@ impl<'a> SessionTx<'a> {
         name: &str,
         operation: &str,
     ) -> Result<RelationHandle> {
-        let handle = self.get_relation(name, false)?;
-        let access_level = self.effective_read_access_level(&handle)?;
+        let mut handle = self.get_relation(name, false)?;
+        // An index never grants more access than its base relation (the same
+        // rule as `effective_read_access_level`, with the base read once).
+        let base = match handle.name.split_once(':') {
+            Some((base_name, index_name)) => {
+                Some((self.get_relation(base_name, false)?, index_name.to_string()))
+            }
+            None => None,
+        };
+        let access_level = match &base {
+            Some((base, _)) => handle.access_level.min(base.access_level),
+            None => handle.access_level,
+        };
         if access_level < AccessLevel::ReadOnly {
             bail!(InsufficientAccessLevel(
                 handle.name.to_string(),
                 operation.to_string(),
                 access_level
             ));
+        }
+        // A layout-v2 HNSW index relation is read through the v1-shaped view.
+        if let Some((base, index_name)) = &base {
+            if let Some((_, manifest)) = base.hnsw_indices.get(index_name.as_str()) {
+                if manifest.is_layout_v2()? {
+                    handle.hnsw_v2_view = Some(crate::runtime::hnsw::v1_view::HnswV2ReadView {
+                        base_key_len: base.index_key_len(),
+                    });
+                }
+            }
         }
         Ok(handle)
     }
@@ -866,13 +894,22 @@ impl RelationHandle {
         &self,
         tx: &'a SessionTx<'_>,
     ) -> impl Iterator<Item = Result<Tuple>> + 'a {
+        if let Some(view) = &self.hnsw_v2_view {
+            return itertools::Either::Left(crate::runtime::hnsw::v1_view::view_range(
+                self,
+                view,
+                tx,
+                &[],
+                &[DataValue::Bot],
+            ));
+        }
         let lower = Tuple::default().encode_as_key(self.id);
         let upper = Tuple::default().encode_as_key(self.id.next());
-        if self.is_temp {
+        itertools::Either::Right(if self.is_temp {
             tx.temp_store_tx.range_scan_tuple(&lower, &upper)
         } else {
             tx.store_tx.range_scan_tuple(&lower, &upper)
-        }
+        })
     }
 
     pub(crate) fn skip_scan_all<'a>(
@@ -880,17 +917,24 @@ impl RelationHandle {
         tx: &'a SessionTx<'_>,
         valid_at: ValidityTs,
     ) -> impl Iterator<Item = Result<Tuple>> + 'a {
+        if self.hnsw_v2_view.is_some() {
+            // An index relation has no validity column.
+            return itertools::Either::Left(self.scan_all(tx));
+        }
         let lower = Tuple::default().encode_as_key(self.id);
         let upper = Tuple::default().encode_as_key(self.id.next());
-        if self.is_temp {
+        itertools::Either::Right(if self.is_temp {
             tx.temp_store_tx
                 .range_skip_scan_tuple(&lower, &upper, valid_at)
         } else {
             tx.store_tx.range_skip_scan_tuple(&lower, &upper, valid_at)
-        }
+        })
     }
 
     pub(crate) fn get(&self, tx: &SessionTx<'_>, key: &[DataValue]) -> Result<Option<Tuple>> {
+        if let Some(view) = &self.hnsw_v2_view {
+            return crate::runtime::hnsw::v1_view::view_get(self, view, tx, key);
+        }
         let key_data = key.encode_as_key(self.id);
         if self.is_temp {
             tx.temp_store_tx
@@ -914,6 +958,9 @@ impl RelationHandle {
         tx: &SessionTx<'_>,
         keys: &[&[DataValue]],
     ) -> Result<Vec<Option<Tuple>>> {
+        if self.hnsw_v2_view.is_some() {
+            return keys.iter().map(|k| self.get(tx, k)).collect();
+        }
         let encoded: Vec<Vec<u8>> = keys.iter().map(|k| k.encode_as_key(self.id)).collect();
         let raw = if self.is_temp {
             tx.temp_store_tx.multi_get(&encoded, false)?
@@ -934,6 +981,10 @@ impl RelationHandle {
         tx: &SessionTx<'_>,
         key: &[DataValue],
     ) -> Result<Option<Tuple>> {
+        if self.hnsw_v2_view.is_some() {
+            let nkeys = self.metadata.keys.len();
+            return Ok(self.get(tx, key)?.map(|row| row[nkeys..].to_vec()));
+        }
         let key_data = key.encode_as_key(self.id);
         if self.is_temp {
             tx.temp_store_tx
@@ -949,6 +1000,9 @@ impl RelationHandle {
     }
 
     pub(crate) fn exists(&self, tx: &SessionTx<'_>, key: &[DataValue]) -> Result<bool> {
+        if self.hnsw_v2_view.is_some() {
+            return Ok(self.get(tx, key)?.is_some());
+        }
         let key_data = key.encode_as_key(self.id);
         if self.is_temp {
             tx.temp_store_tx.exists(&key_data, false)
@@ -966,15 +1020,20 @@ impl RelationHandle {
         lower.truncate(self.metadata.keys.len());
         let mut upper = lower.clone();
         upper.push(DataValue::Bot);
+        if let Some(view) = &self.hnsw_v2_view {
+            return itertools::Either::Left(crate::runtime::hnsw::v1_view::view_range(
+                self, view, tx, &lower, &upper,
+            ));
+        }
         let prefix_encoded = lower.encode_as_key(self.id);
         let upper_encoded = upper.encode_as_key(self.id);
-        if self.is_temp {
+        itertools::Either::Right(if self.is_temp {
             tx.temp_store_tx
                 .range_scan_tuple(&prefix_encoded, &upper_encoded)
         } else {
             tx.store_tx
                 .range_scan_tuple(&prefix_encoded, &upper_encoded)
-        }
+        })
     }
 
     pub(crate) fn scan_prefix_raw<'a>(
@@ -1067,19 +1126,22 @@ impl RelationHandle {
         prefix: &Tuple,
         valid_at: ValidityTs,
     ) -> impl Iterator<Item = Result<Tuple>> + 'a {
+        if self.hnsw_v2_view.is_some() {
+            return itertools::Either::Left(self.scan_prefix(tx, prefix));
+        }
         let mut lower = prefix.clone();
         lower.truncate(self.metadata.keys.len());
         let mut upper = lower.clone();
         upper.push(DataValue::Bot);
         let prefix_encoded = lower.encode_as_key(self.id);
         let upper_encoded = upper.encode_as_key(self.id);
-        if self.is_temp {
+        itertools::Either::Right(if self.is_temp {
             tx.temp_store_tx
                 .range_skip_scan_tuple(&prefix_encoded, &upper_encoded, valid_at)
         } else {
             tx.store_tx
                 .range_skip_scan_tuple(&prefix_encoded, &upper_encoded, valid_at)
-        }
+        })
     }
 
     pub(crate) fn scan_bounded_prefix<'a>(
@@ -1094,14 +1156,19 @@ impl RelationHandle {
         let mut upper_t = prefix.to_vec();
         upper_t.extend_from_slice(upper);
         upper_t.push(DataValue::Bot);
+        if let Some(view) = &self.hnsw_v2_view {
+            return itertools::Either::Left(crate::runtime::hnsw::v1_view::view_range(
+                self, view, tx, &lower_t, &upper_t,
+            ));
+        }
         let lower_encoded = lower_t.encode_as_key(self.id);
         let upper_encoded = upper_t.encode_as_key(self.id);
-        if self.is_temp {
+        itertools::Either::Right(if self.is_temp {
             tx.temp_store_tx
                 .range_scan_tuple(&lower_encoded, &upper_encoded)
         } else {
             tx.store_tx.range_scan_tuple(&lower_encoded, &upper_encoded)
-        }
+        })
     }
     pub(crate) fn skip_scan_bounded_prefix<'a>(
         &self,
@@ -1111,6 +1178,9 @@ impl RelationHandle {
         upper: &[DataValue],
         valid_at: ValidityTs,
     ) -> impl Iterator<Item = Result<Tuple>> + 'a {
+        if self.hnsw_v2_view.is_some() {
+            return itertools::Either::Left(self.scan_bounded_prefix(tx, prefix, lower, upper));
+        }
         let mut lower_t = prefix.clone();
         lower_t.extend_from_slice(lower);
         let mut upper_t = prefix.clone();
@@ -1118,13 +1188,13 @@ impl RelationHandle {
         upper_t.push(DataValue::Bot);
         let lower_encoded = lower_t.encode_as_key(self.id);
         let upper_encoded = upper_t.encode_as_key(self.id);
-        if self.is_temp {
+        itertools::Either::Right(if self.is_temp {
             tx.temp_store_tx
                 .range_skip_scan_tuple(&lower_encoded, &upper_encoded, valid_at)
         } else {
             tx.store_tx
                 .range_skip_scan_tuple(&lower_encoded, &upper_encoded, valid_at)
-        }
+        })
     }
 }
 
@@ -1346,6 +1416,7 @@ impl<'a> SessionTx<'a> {
             access_level: AccessLevel::Normal,
             is_temp,
             tt_gc_floor: None,
+            hnsw_v2_view: None,
             indices: Default::default(),
             hnsw_indices: Default::default(),
             fts_indices: Default::default(),
@@ -1995,7 +2066,9 @@ impl<'a> SessionTx<'a> {
             index_filter: config.index_filter.clone(),
             extend_candidates: config.extend_candidates,
             keep_pruned_connections: config.keep_pruned_connections,
-            layout_version: crate::runtime::hnsw::default_new_hnsw_layout_version(),
+            layout_version: config
+                .layout_version
+                .unwrap_or_else(crate::runtime::hnsw::default_new_hnsw_layout_version),
         };
 
         let filter = if let Some(f_code) = &manifest.index_filter {

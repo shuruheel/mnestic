@@ -2372,7 +2372,7 @@ fn corrupt_hnsw_rows_return_errors() {
         .unwrap();
     db.run_default(
         "::hnsw create pts:search { dim: 2, m: 8, dtype: F32, fields: [emb], \
-         distance: L2, ef_construction: 32 }",
+         distance: L2, ef_construction: 32, layout: 1 }",
     )
     .unwrap();
     db.run_default(

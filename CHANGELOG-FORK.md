@@ -46,6 +46,55 @@ provenance and licensing.
 
 ### Changed
 
+- **New HNSW indexes use a packed adjacency layout (v2), which roughly halves
+  insert cost.** Layout v1 stores one row per directed edge, so reading a
+  vertex's neighbours means an iterator seek and a decode per edge, and pruned
+  edges stay behind as rows that later scans step over. Layout v2 stores each
+  vertex's out-neighbours on one layer as one packed row with their distances,
+  plus an exact reverse-edge row per link, so a neighbour read is one point
+  lookup and a removal finds its in-neighbours without a scan. `::hnsw create`
+  builds v2, on plain and transaction-time relations. Measured on the
+  `hnsw_ab` harness (20,000 clustered vectors, `m: 16`, `ef_construction: 50`,
+  100-row insert statements, RocksDB, mean of two seeds), v2 against v1 on the
+  same build:
+
+  | Path | v1 | v2 | Change |
+  |---|---:|---:|---:|
+  | Insert, 384-dim, plain relation, per row | 2.86 ms | 1.39 ms | −51% |
+  | Insert, 384-dim, transaction-time relation, per row | 3.47 ms | 1.69 ms | −51% |
+  | Insert, 1,536-dim, plain, per row | 4.02 ms | 2.45 ms | −39% |
+  | Insert, 1,536-dim, transaction-time, per row | 4.81 ms | 2.62 ms | −46% |
+  | Replace (vector changed), per row | 5.18–8.49 ms | 2.86–5.31 ms | −34% to −45% |
+  | Commit lock held per 100-row transaction-time commit, 384 / 1,536-dim | 122 / 171 ms | 44 / 52 ms | −64% / −70% |
+  | Query, 384-dim plain, `ef: 32` | 1.78 ms | 1.12 ms | −37% |
+
+  Recall@10 was equal within run-to-run noise at `ef` 16–128 on every path.
+  - Existing indexes keep layout v1 and stay readable and writable; nothing is
+    rebuilt at open. `::reindex <relation>` rebuilds a relation's HNSW indexes
+    as v2 in one transaction. `::indices <relation>` reports each index's
+    `layout_version`.
+  - `::hnsw create` takes `layout: 1` or `layout: 2` to choose explicitly; the
+    environment variable `MNESTIC_HNSW_LAYOUT_V2=0` changes the default back
+    to v1 for a whole process.
+  - **The index stays readable as a graph relation.** Datalog reads of the
+    index relation (`*rel:idx{layer: 0, fr_id, to_id, dist}`), its exports and
+    point lookups return the documented row shape on either layout. On v2 the
+    rows are the live directed links only: `ignore_link` is always `false`,
+    and a link appears in one direction unless both vertices keep it.
+  - **Downgrade:** 0.20.0 and earlier cannot use a v2 index. On a relation
+    that has one, vector searches and writes fail with
+    `eval::corrupt_value_blob`; the data is intact and 0.21.0 reads it
+    normally. Do not follow that error's advice to run `::repair_corrupt`,
+    which would delete the index rows. To keep a database usable by an older
+    engine, create its indexes with `layout: 1`; `::reindex` always builds v2.
+  A plain-relation `:put` or `:update` now shares one vector cache across the
+  statement's rows, evicting a row's entry when the statement replaces it.
+  Spec: `docs/specs/hnsw-layout-v2.md`. `runtime/hnsw.rs`, `hnsw/layout_v2.rs`,
+  `hnsw/v2_ops.rs`, `hnsw/repair.rs`, `hnsw/v1_view.rs`, `runtime/reindex.rs`;
+  guarded by `tests/hnsw_layout_v2.rs`, `tests/hnsw_v1_view.rs`, the
+  `hnsw::verify` dual-layout checks, and the HNSW mutation-repair suite, which
+  CI runs on both layouts.
+
 - **A join on a temporal relation's whole key plus a value column seeks the
   key.** A transaction-time relation keeps its `tt` column as the last key
   column, so `*node_space{node_uid, space_uid}` with both bound joins on
@@ -233,6 +282,14 @@ changes were superseded by #100 and #102.
   `node`/`node_search` failed this way in production (2026-11-24 to 11-29).
   Candidates now match the logical key: a bare value for a one-column key, a
   list for a composite one. `data/program.rs`
+
+### API and compatibility
+
+- `cozo::parse::sys::HnswIndexConfig` has a new public field,
+  `layout_version: Option<u8>` (`None` = the engine default). Code that builds
+  the struct with a literal must add it.
+- No storage version change. New HNSW indexes are layout v2, which 0.20.0 and
+  earlier cannot read; see the layout entry under Changed.
 
 ## 0.20.0 — 2026-11-22
 

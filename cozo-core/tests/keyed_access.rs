@@ -548,7 +548,7 @@ fn keyed_access_timing() {
     });
 }
 
-fn neg_op<'a>(plan: &'a [BTreeMap<String, Value>]) -> &'a str {
+fn neg_op(plan: &[BTreeMap<String, Value>]) -> &str {
     ops(plan)
         .into_iter()
         .find(|op| op.starts_with("stored_neg_"))
