@@ -205,6 +205,9 @@ pub struct Db<S> {
     pub(crate) fts_persist: Arc<crate::fts::persist::FtsPersist>,
     /// Per-Db coordinator for optional deferred HNSW maintenance (W4 / D6).
     pub(crate) hnsw_deferred: Arc<crate::runtime::hnsw::deferred::HnswDeferredState>,
+    /// Owner of the background drain worker, shared by the user's handles
+    /// only (see `HnswUpkeepLink`).
+    pub(crate) hnsw_upkeep: Arc<crate::runtime::hnsw::deferred::HnswUpkeepLink>,
     /// Db-wide default per-query wall-clock budget in milliseconds (mnestic
     /// fork, query budget). `0` = unset. Set via
     /// [`Db::set_default_query_timeout`]; folded (via `min`) into every
@@ -499,11 +502,47 @@ impl<'s, S: Storage<'s>> crate::runtime::transact::TtTriggerExecutor<'s> for Db<
     }
 }
 
+#[cfg(not(target_arch = "wasm32"))]
+impl<S> Db<S>
+where
+    S: for<'a> Storage<'a> + 'static,
+{
+    /// Let automatic deferred-HNSW upkeep run on a background worker (one
+    /// per `Db`, started the first time an index wants draining). Called by
+    /// the `new_cozo_*` constructors. The worker gets its own `Db` clone with
+    /// an inert upkeep link, so it never keeps the user's handles alive; the
+    /// last user handle's drop stops and joins it.
+    pub(crate) fn enable_background_hnsw_upkeep(&self) {
+        let mut worker_db = self.clone();
+        worker_db.hnsw_upkeep = Arc::new(crate::runtime::hnsw::deferred::HnswUpkeepLink::new(
+            self.hnsw_deferred.clone(),
+        ));
+        self.hnsw_upkeep.install(Box::new(move || {
+            let db = worker_db.clone();
+            std::thread::Builder::new()
+                .name("mnestic-hnsw-drain".to_string())
+                .spawn(move || db.run_hnsw_upkeep_worker())
+        }));
+    }
+
+    fn run_hnsw_upkeep_worker(&self) {
+        let state = self.hnsw_deferred.clone();
+        while state.wait_for_work() {
+            let wanted = state.take_wanted();
+            if !wanted.is_empty() {
+                self.drain_wanted_hnsw_indexes(&wanted, &|| state.stopping() || state.is_manual());
+            }
+        }
+    }
+}
+
 impl<'s, S: Storage<'s>> Db<S> {
     /// Create a new database object with the given storage.
     /// You must call [`initialize`](Self::initialize) immediately after creation.
     /// Due to lifetime restrictions we are not able to call that for you automatically.
     pub fn new(storage: S) -> Result<Self> {
+        let hnsw_deferred: Arc<crate::runtime::hnsw::deferred::HnswDeferredState> =
+            Default::default();
         let ret = Self {
             db: storage,
             temp_db: Default::default(),
@@ -528,7 +567,10 @@ impl<'s, S: Storage<'s>> Db<S> {
             index_builds_in_progress: Default::default(),
             fts_doc_stats_cache: Default::default(),
             fts_persist: Default::default(),
-            hnsw_deferred: Default::default(),
+            hnsw_upkeep: Arc::new(crate::runtime::hnsw::deferred::HnswUpkeepLink::new(
+                hnsw_deferred.clone(),
+            )),
+            hnsw_deferred,
             default_query_timeout_ms: Default::default(),
             default_query_mem_limit: Default::default(),
             // DEFAULT for the automatic factorized-count rewrite: ON as of
@@ -634,6 +676,9 @@ impl<'s, S: Storage<'s>> Db<S> {
                     break;
                 }
                 TransactionPayload::Abort => {
+                    // Release PENDING slot reservations before replying, so
+                    // the caller sees the counter as of the abort.
+                    tx.rollback_hnsw_deferred_state();
                     let _ = results.send(Ok(NamedRows::default()));
                     break;
                 }
@@ -1451,15 +1496,24 @@ impl<'s, S: Storage<'s>> Db<S> {
             if remaining == Some(0) {
                 break;
             }
-            drained_total += self.drain_one_hnsw_index(idx_handle.id, remaining)?;
+            drained_total +=
+                self.drain_one_hnsw_index(idx_handle.id, remaining, &|| false, true)?;
         }
         Ok(drained_total)
     }
 
-    /// Drain pending rows for deferred HNSW indexes marked during recent
-    /// scripts or transactions. Runs outside caller transactions and commit
-    /// locks with a thread-local re-entrancy guard and never fails the caller.
+    /// Automatic upkeep after a script or transaction: wake the background
+    /// worker (starting it the first time), or, where there is none (wasm32,
+    /// a `Db` built with `Db::new` directly), drain the wanted indexes on
+    /// this thread with a re-entrancy guard. Never fails the caller.
     pub(crate) fn maintain_hnsw_pending(&'s self) {
+        if !self.hnsw_deferred.has_wanted() {
+            return;
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        if self.hnsw_upkeep.ensure_worker() {
+            return;
+        }
         thread_local! {
             static RUNNING: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
         }
@@ -1471,17 +1525,44 @@ impl<'s, S: Storage<'s>> Db<S> {
             return;
         }
         RUNNING.with(|r| r.set(true));
-        let result = (|| -> Result<()> {
-            let indexes = {
-                let tx = self.transact()?;
-                tx.list_deferred_hnsw_indexes()?
-            };
-            for (_, idx_handle, manifest) in indexes {
-                if !wanted.contains(&idx_handle.id) {
-                    continue;
+        self.drain_wanted_hnsw_indexes(&wanted, &|| false);
+        RUNNING.with(|r| r.set(false));
+    }
+
+    /// One round of automatic upkeep over `wanted`: each index drains up to
+    /// `max(pending_cap / 2, 1)` rows; an index that may have more is wanted
+    /// again, so the round repeats until its PENDING records are gone. A
+    /// failure is logged and backs the index off for 30 s.
+    pub(crate) fn drain_wanted_hnsw_indexes(
+        &'s self,
+        wanted: &BTreeSet<crate::runtime::relation::RelationId>,
+        should_stop: &dyn Fn() -> bool,
+    ) {
+        let indexes = match self
+            .transact()
+            .and_then(|tx| tx.list_deferred_hnsw_indexes())
+        {
+            Ok(indexes) => indexes,
+            Err(error) => {
+                log::warn!("hnsw.deferred_upkeep: {error}");
+                return;
+            }
+        };
+        for (_, idx_handle, manifest) in indexes {
+            if !wanted.contains(&idx_handle.id) {
+                continue;
+            }
+            if should_stop() {
+                return;
+            }
+            let budget = manifest.drain_trigger() as usize;
+            match self.drain_one_hnsw_index(idx_handle.id, Some(budget), should_stop, false) {
+                Ok(drained) => {
+                    if drained >= budget && !should_stop() {
+                        self.hnsw_deferred.want(idx_handle.id);
+                    }
                 }
-                let budget = Some(manifest.drain_trigger() as usize);
-                if let Err(error) = self.drain_one_hnsw_index(idx_handle.id, budget) {
+                Err(error) => {
                     self.hnsw_deferred.upkeep_failed(idx_handle.id);
                     log::warn!(
                         "hnsw.deferred_upkeep: index {} not drained: {error}",
@@ -1489,11 +1570,6 @@ impl<'s, S: Storage<'s>> Db<S> {
                     );
                 }
             }
-            Ok(())
-        })();
-        RUNNING.with(|r| r.set(false));
-        if let Err(error) = result {
-            log::warn!("hnsw.deferred_upkeep: {error}");
         }
     }
 
@@ -1503,11 +1579,23 @@ impl<'s, S: Storage<'s>> Db<S> {
         &'s self,
         target_idx_id: crate::runtime::relation::RelationId,
         budget: Option<usize>,
+        should_stop: &dyn Fn() -> bool,
+        wait_turn: bool,
     ) -> Result<usize> {
-        use crate::runtime::hnsw::deferred::{DRAIN_BATCH_SIZE, DRAIN_BATCH_SIZE_TT};
+        use crate::runtime::hnsw::deferred::{
+            DRAIN_BATCH_SIZE, DRAIN_BATCH_SIZE_TT, DRAIN_BATCH_TIME,
+        };
 
-        let Some(_drain_guard) = self.hnsw_deferred.try_acquire_drain(target_idx_id) else {
-            return Ok(0);
+        // One drain per index at a time. Automatic upkeep skips an index that
+        // is being drained; an explicit `drain_hnsw_pending` waits its turn,
+        // so it returns with the index drained even while the background
+        // worker is at it.
+        let _drain_guard = loop {
+            match self.hnsw_deferred.try_acquire_drain(target_idx_id) {
+                Some(guard) => break guard,
+                None if wait_turn => std::thread::sleep(std::time::Duration::from_millis(1)),
+                None => return Ok(0),
+            }
         };
 
         let (is_tt, base_name) = {
@@ -1529,7 +1617,9 @@ impl<'s, S: Storage<'s>> Db<S> {
         let mut drained_total = 0usize;
         let max_total = budget.unwrap_or(usize::MAX);
 
-        while drained_total < max_total {
+        // Every lock is released between sub-batches; a stop request (the
+        // `Db` is being dropped) is honoured there.
+        while drained_total < max_total && !should_stop() {
             let remaining = max_total - drained_total;
             if is_tt {
                 let sub_batch_limit = DRAIN_BATCH_SIZE_TT.min(remaining);
@@ -1559,6 +1649,7 @@ impl<'s, S: Storage<'s>> Db<S> {
                     &idx_handle,
                     &manifest,
                     sub_batch_limit,
+                    DRAIN_BATCH_TIME,
                 )?;
                 if batch_drained == 0 {
                     drop(tx);
@@ -1590,6 +1681,7 @@ impl<'s, S: Storage<'s>> Db<S> {
                     &idx_handle,
                     &manifest,
                     sub_batch_limit,
+                    DRAIN_BATCH_TIME,
                 );
                 let (batch_drained, has_more) = match drain_res {
                     Ok(v) => v,

@@ -1676,7 +1676,7 @@ impl SessionTx<'_> {
         let counter = self.hnsw_deferred.counter(idx_table.id);
         if let Some(new_count) = counter.try_reserve(manifest.pending_cap) {
             *self.hnsw_deferred_reserved.entry(idx_table.id).or_default() += 1;
-            if new_count >= manifest.drain_trigger() {
+            if new_count >= self.hnsw_deferred.drain_trigger(manifest.pending_cap) {
                 self.hnsw_deferred_mark_on_commit.insert(idx_table.id);
             }
             return self.hnsw_write_pending_record(
@@ -1870,7 +1870,9 @@ impl SessionTx<'_> {
     }
 
     /// Fold up to `max_rows` PENDING records into the Layout v2 graph in
-    /// this transaction (spec §5.2): each record's sub-vectors are inserted
+    /// this transaction (spec §7.2), stopping after the record that takes
+    /// the sub-batch past `time_budget` (at least one record is folded in):
+    /// each record's sub-vectors are inserted
     /// with the ordinary synchronous insert (its key has no graph vertex, by
     /// the invariant) and the record is deleted. Uses the inline vectors, so
     /// it reads no base row for the drained keys.
@@ -1882,7 +1884,9 @@ impl SessionTx<'_> {
         idx_table: &RelationHandle,
         manifest: &HnswIndexManifest,
         max_rows: usize,
+        time_budget: std::time::Duration,
     ) -> Result<(usize, bool)> {
+        let started = std::time::Instant::now();
         manifest.validate_deferred_config()?;
         if max_rows == 0 {
             return Ok((0, false));
@@ -1906,11 +1910,15 @@ impl SessionTx<'_> {
 
         let key_len = orig_table.index_key_len();
         let mut vec_cache = VectorCache::new(manifest.distance);
-        let batch_drained = batch.len();
+        let batch_len = batch.len();
+        let mut batch_drained = 0usize;
 
         self.hnsw_mutations_incomplete += 1;
         let result = (|| -> Result<()> {
             for (pending_key, raw_tk, raw_val) in batch {
+                if batch_drained > 0 && started.elapsed() >= time_budget {
+                    break;
+                }
                 let tuple_key = layout_v2::decode_tuple_key(&raw_tk, key_len)?;
                 let rec =
                     layout_v2::V2PendingRecord::decode(&raw_val, manifest.dtype, manifest.vec_dim)?;
@@ -1928,6 +1936,7 @@ impl SessionTx<'_> {
                     )?;
                 }
                 self.idx_del(idx_table, &pending_key)?;
+                batch_drained += 1;
             }
             Ok(())
         })();
@@ -1937,6 +1946,6 @@ impl SessionTx<'_> {
         }
         result?;
 
-        Ok((batch_drained, has_more))
+        Ok((batch_drained, has_more || batch_drained < batch_len))
     }
 }

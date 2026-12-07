@@ -174,6 +174,7 @@ pub fn new_cozo_sqlite_with_options(
     })?;
 
     ret.initialize()?;
+    ret.enable_background_hnsw_upkeep();
     Ok(ret)
 }
 

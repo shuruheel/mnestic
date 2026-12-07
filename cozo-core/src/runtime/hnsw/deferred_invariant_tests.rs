@@ -927,3 +927,200 @@ fn more_than_u16_max_sub_vectors() {
         assert_eq!(check(&db, "mv", "idx", name).pending_records, 0);
     }
 }
+
+// ------------------------------------------------ background drain worker
+
+fn upkeep_link(db: &DbInstance) -> std::sync::Arc<crate::runtime::hnsw::deferred::HnswUpkeepLink> {
+    match db {
+        DbInstance::Mem(inner) => inner.hnsw_upkeep.clone(),
+        #[cfg(feature = "storage-sqlite")]
+        DbInstance::Sqlite(inner) => inner.hnsw_upkeep.clone(),
+        #[cfg(feature = "storage-rocksdb")]
+        DbInstance::RocksDb(inner) => inner.hnsw_upkeep.clone(),
+        #[allow(unreachable_patterns)]
+        _ => panic!("unsupported test engine"),
+    }
+}
+
+/// Wait (up to 60 s) until the index has no PENDING record.
+fn wait_drained(db: &DbInstance, rel: &str) -> HnswVerifyReport {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+    loop {
+        let rep = check(db, rel, "idx", "waiting for the background drain");
+        if rep.pending_records == 0 || std::time::Instant::now() > deadline {
+            return rep;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+}
+
+/// Automatic upkeep drains on the background worker and empties PENDING
+/// without further writes; turned off, nothing drains and no worker starts.
+#[test]
+fn background_drain_empties_pending_and_upkeep_off_does_not_drain() {
+    for (name, db, _dir) in engines() {
+        create_single(&db, "off", "deferred_maintenance: true, pending_cap: 8");
+        create_single(&db, "on", "deferred_maintenance: true, pending_cap: 8");
+        db.set_hnsw_deferred_upkeep(false);
+        let mut rng = StdRng::seed_from_u64(5);
+        let mut live: BTreeMap<i64, Vec<Vec<f64>>> = BTreeMap::new();
+        for id in 0..6 {
+            let v = rand_vec(&mut rng, 4);
+            put1(&db, "off", id, &v);
+            live.insert(id, vec![v]);
+        }
+        std::thread::sleep(std::time::Duration::from_millis(200));
+        assert_eq!(check(&db, "off", "idx", name).pending_records, 6);
+        assert!(
+            !upkeep_link(&db).worker_running(),
+            "{name}: worker started with upkeep off"
+        );
+
+        db.set_hnsw_deferred_upkeep(true);
+        // With a background worker any pending row marks the index; the
+        // worker drains it to empty although no write follows.
+        for id in 0..6 {
+            put1(&db, "on", id, &live[&id][0]);
+        }
+        assert!(
+            upkeep_link(&db).worker_running(),
+            "{name}: no background worker"
+        );
+        let rep = wait_drained(&db, "on");
+        assert_eq!((rep.pending_records, rep.layer0_vertices), (0, 6), "{name}");
+        check_connected(&db, "on", "idx", name);
+        assert_self_recall(&db, "on", "idx", &live, name);
+        // The index whose rows were written with upkeep off was never marked.
+        assert_eq!(check(&db, "off", "idx", name).pending_records, 6);
+    }
+}
+
+/// No deferred index wants draining: no worker thread.
+#[test]
+fn no_worker_without_a_deferred_index() {
+    for (name, db, _dir) in engines() {
+        create_single(&db, "s", "m: 8");
+        for id in 0..20 {
+            put1(&db, "s", id, &[id as f64, 1.0, 0.0, 0.0]);
+        }
+        assert!(!upkeep_link(&db).worker_running(), "{name}");
+    }
+}
+
+/// The script that crosses the drain trigger no longer pays for the drain:
+/// every write returns in well under the time a 256-row drain takes.
+#[test]
+fn writer_latency_excludes_the_drain() {
+    let db = DbInstance::new("mem", "", Default::default()).unwrap();
+    let dim = 32;
+    for rel in ["a", "b"] {
+        run(
+            &db,
+            &format!(":create {rel} {{ id: Int => v: <F32; {dim}> }}"),
+        );
+        run(
+            &db,
+            &format!("::hnsw create {rel}:idx {{ dim: {dim}, dtype: F32, fields: [v], distance: L2, m: 16, ef_construction: 50, deferred_maintenance: true }}"),
+        );
+    }
+    let mut rng = StdRng::seed_from_u64(9);
+    let put = |rel: &str, id: i64, rng: &mut StdRng| {
+        let mut p = BTreeMap::new();
+        p.insert("id".to_string(), DataValue::from(id));
+        p.insert("v".to_string(), vec_dv(&rand_vec(rng, dim)));
+        let t = std::time::Instant::now();
+        db.run_script(
+            &format!("?[id, v] <- [[$id, vec($v)]] :put {rel} {{ id => v }}"),
+            p,
+            ScriptMutability::Mutable,
+        )
+        .unwrap();
+        t.elapsed()
+    };
+    // Reference: a synchronous drain of 256 rows of the same shape.
+    db.set_hnsw_deferred_upkeep(false);
+    for id in 0..256 {
+        put("b", id, &mut rng);
+    }
+    let t = std::time::Instant::now();
+    assert_eq!(db.drain_hnsw_pending(None).unwrap(), 256);
+    let drain_256 = t.elapsed();
+    // Automatic upkeep on: the 256th write marks the index.
+    db.set_hnsw_deferred_upkeep(true);
+    let max_write = (0..300).map(|id| put("a", id, &mut rng)).max().unwrap();
+    wait_drained(&db, "a");
+    eprintln!("256-row drain {drain_256:?}, slowest write {max_write:?}");
+    assert!(
+        max_write * 2 < drain_256,
+        "slowest write {max_write:?} vs a 256-row drain {drain_256:?}"
+    );
+}
+
+/// Dropping the last handle while the worker is draining returns promptly
+/// (the worker stops between sub-batches), and the reopened database is
+/// consistent: counter equals disk, verify passes, and a drain finishes.
+#[cfg(feature = "storage-rocksdb")]
+#[test]
+fn drop_with_busy_worker_is_prompt_and_reopen_is_consistent() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().to_str().unwrap().to_string();
+    let n = 3000i64;
+    let mut live: BTreeMap<i64, Vec<Vec<f64>>> = BTreeMap::new();
+    {
+        let db = DbInstance::new("rocksdb", &path, Default::default()).unwrap();
+        db.set_hnsw_deferred_upkeep(false);
+        run(&db, ":create big { id: Int => v: <F32; 16> }");
+        run(
+            &db,
+            "::hnsw create big:idx { dim: 16, dtype: F32, fields: [v], distance: L2, m: 16, ef_construction: 50, deferred_maintenance: true, pending_cap: 4096 }",
+        );
+        let mut rng = StdRng::seed_from_u64(1);
+        let rows: Vec<DataValue> = (0..n)
+            .map(|id| {
+                let v = rand_vec(&mut rng, 16);
+                live.insert(id, vec![v.clone()]);
+                DataValue::List(vec![DataValue::from(id), vec_dv(&v)])
+            })
+            .collect();
+        let mut p = BTreeMap::new();
+        p.insert("rows".to_string(), DataValue::List(rows));
+        db.run_script(
+            "input[id, x] <- $rows ?[id, v] := input[id, x], v = vec(x) :put big { id => v }",
+            p,
+            ScriptMutability::Mutable,
+        )
+        .unwrap();
+        db.set_hnsw_deferred_upkeep(true);
+        let v = rand_vec(&mut rng, 16);
+        put1(&db, "big", n, &v);
+        live.insert(n, vec![v]);
+        // Let the worker get going, then drop the only handle.
+        std::thread::sleep(std::time::Duration::from_millis(300));
+        // The worker commits concurrently, so compare with the disk only
+        // after reopening.
+        let before = verify_raw(&db, "big", "idx").0.unwrap().pending_records;
+        assert!(
+            before > 0 && before < (n + 1) as usize,
+            "worker not draining: {before}"
+        );
+        let t = std::time::Instant::now();
+        drop(db);
+        let took = t.elapsed();
+        eprintln!("drop with a busy worker took {took:?}");
+        assert!(
+            took < std::time::Duration::from_secs(2),
+            "drop took {took:?}"
+        );
+    }
+    let db = DbInstance::new("rocksdb", &path, Default::default()).unwrap();
+    db.set_hnsw_deferred_upkeep(false);
+    let rep = check(&db, "big", "idx", "after reopen");
+    assert!(rep.pending_records > 0);
+    // Writing seeds the counter from disk: it must still equal the disk.
+    put1(&db, "big", n + 1, &[0.5; 16]);
+    live.insert(n + 1, vec![vec![0.5; 16]]);
+    check(&db, "big", "idx", "after a write");
+    db.drain_hnsw_pending(None).unwrap();
+    let rep = check_connected(&db, "big", "idx", "after drain");
+    assert_eq!(rep.layer0_vertices, live.len());
+}

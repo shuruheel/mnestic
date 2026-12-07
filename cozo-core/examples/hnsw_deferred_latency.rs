@@ -5,7 +5,7 @@
 // writer latency beside a drain loop at several drain batch sizes.
 //
 //   cargo run --release -p mnestic --features storage-rocksdb \
-//       --example hnsw_deferred_latency -- <n> <dim> [ops=1000] [mode=latency|drain] [tt=0|1]
+//       --example hnsw_deferred_latency -- <n> <dim> [ops=1000] [mode=latency|drain|sustain] [tt=0|1] [secs=60] [rate=20]
 //
 // `tt=1` makes the relations transaction-time (`k: Int, tt: TxTime`).
 //
@@ -21,6 +21,14 @@
 // for b in 64, 32, 16, 8; reports writer p50/p99/max and the drain rate. The
 // drain holds the base relation's lock for one sub-batch, so a writer can
 // wait up to one sub-batch.
+//
+// `sustain`: one writer at `rate` scripts per second for `secs` seconds
+// against the deferred relation with automatic upkeep on (the background
+// worker drains), alternating the insert of a new key and the replacement of
+// an existing key's vector; reports writer p50/p99/max per operation, then
+// turns upkeep off and drains what is left (the backlog the worker had not
+// caught up with). Then it times a synchronous drain of `ops` new rows
+// (drain throughput, same sub-batch path as the worker).
 //
 // Data: Gaussian vectors around 200 centres, Cosine, m 16, ef_construction 50.
 // /proc/loadavg is printed before and after.
@@ -145,11 +153,17 @@ fn main() {
     let mut ops = 1000usize;
     let mut mode = "latency".to_string();
     let mut tt = false;
+    let mut secs = 60u64;
+    let mut rate = 20u64;
     for a in args.iter().skip(3) {
         if let Some(v) = a.strip_prefix("ops=") {
             ops = v.parse().unwrap();
         } else if let Some(v) = a.strip_prefix("mode=") {
             mode = v.to_string();
+        } else if let Some(v) = a.strip_prefix("secs=") {
+            secs = v.parse().unwrap();
+        } else if let Some(v) = a.strip_prefix("rate=") {
+            rate = v.parse().unwrap();
         } else if let Some(v) = a.strip_prefix("tt=") {
             tt = v == "1" || v == "true";
         }
@@ -162,7 +176,7 @@ fn main() {
     );
     let mut gen = Gen::new(dim, 1);
     let rows: Vec<(i64, Vec<f32>)> = (0..n as i64).map(|k| (k, gen.next())).collect();
-    let rels: &[(&str, &str)] = if mode == "drain" {
+    let rels: &[(&str, &str)] = if mode == "drain" || mode == "sustain" {
         &[("t_def", ", deferred_maintenance: true")]
     } else {
         &[("t_sync", ""), ("t_def", ", deferred_maintenance: true")]
@@ -191,6 +205,11 @@ fn main() {
         );
     }
 
+    if mode == "sustain" {
+        sustain_mode(&db, n, ops, secs, rate, &mut gen);
+        println!("loadavg at end: {}", loadavg());
+        return;
+    }
     if mode == "drain" {
         drain_mode(Arc::new(db), n, ops, &mut gen);
         println!("loadavg at end: {}", loadavg());
@@ -290,4 +309,51 @@ fn drain_mode(db: Arc<DbInstance>, n: usize, ops: usize, gen: &mut Gen) {
             d as f64 / dsecs
         );
     }
+}
+
+fn sustain_mode(db: &DbInstance, n: usize, ops: usize, secs: u64, rate: u64, gen: &mut Gen) {
+    let mut rng = StdRng::seed_from_u64(3);
+    let mut next_key = n as i64;
+    let (mut ins, mut rep) = (vec![], vec![]);
+    let period = std::time::Duration::from_nanos(1_000_000_000 / rate);
+    let start = Instant::now();
+    let mut i = 0u64;
+    while start.elapsed().as_secs() < secs {
+        let due = start + period * i as u32;
+        if let Some(wait) = due.checked_duration_since(Instant::now()) {
+            std::thread::sleep(wait);
+        }
+        let v = gen.next();
+        if i.is_multiple_of(2) {
+            ins.push(put1(db, "t_def", next_key, &v));
+            next_key += 1;
+        } else {
+            let k = rng.gen_range(0..n as i64);
+            rep.push(put1(db, "t_def", k, &v));
+        }
+        i += 1;
+    }
+    let elapsed = start.elapsed().as_secs_f64();
+    db.set_hnsw_deferred_upkeep(false);
+    let left = db.drain_hnsw_pending(None).unwrap();
+    println!(
+        "sustain {:.1} writes/s for {:.0} s with the background drain: insert {}  replace {}",
+        i as f64 / elapsed,
+        elapsed,
+        summary(&mut ins),
+        summary(&mut rep)
+    );
+    println!("backlog the worker had not drained at the end: {left} rows");
+    for _ in 0..ops {
+        let v = gen.next();
+        put1(db, "t_def", next_key, &v);
+        next_key += 1;
+    }
+    let t = Instant::now();
+    let d = db.drain_hnsw_pending(None).unwrap();
+    println!(
+        "drain throughput: {d} rows in {:.2} s = {:.0} rows/s",
+        t.elapsed().as_secs_f64(),
+        d as f64 / t.elapsed().as_secs_f64()
+    );
 }

@@ -427,7 +427,9 @@ impl<'a> SessionTx<'a> {
         }
     }
 
-    fn rollback_hnsw_deferred_state(&mut self) {
+    /// Release this transaction's PENDING slot reservations (abort). Also
+    /// done on `Drop`; idempotent.
+    pub(crate) fn rollback_hnsw_deferred_state(&mut self) {
         for (id, reserved) in std::mem::take(&mut self.hnsw_deferred_reserved) {
             self.hnsw_deferred.sub_delta(id, reserved);
         }

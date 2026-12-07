@@ -53,6 +53,7 @@ pub fn new_cozo_rocksdb_without_fts_stats(path: impl AsRef<Path>) -> Result<Db<R
 
     let ret = Db::new(RocksDbStorage::new(db))?;
     ret.initialize()?;
+    ret.enable_background_hnsw_upkeep();
     Ok(ret)
 }
 
@@ -97,6 +98,7 @@ pub(crate) fn open_with_memory(
 
     let ret = Db::new(RocksDbStorage::new(db))?;
     ret.initialize()?;
+    ret.enable_background_hnsw_upkeep();
     Ok(ret)
 }
 

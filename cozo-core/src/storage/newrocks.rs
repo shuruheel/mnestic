@@ -75,6 +75,7 @@ pub fn new_cozo_newrocksdb(path: impl AsRef<Path>) -> Result<Db<NewRocksDbStorag
 
     let ret = Db::new(NewRocksDbStorage::new(db))?;
     ret.initialize()?;
+    ret.enable_background_hnsw_upkeep();
     Ok(ret)
 }
 

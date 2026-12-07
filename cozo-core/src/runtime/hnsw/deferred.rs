@@ -8,8 +8,14 @@
 
 //! Per-`Db` state for optional deferred HNSW maintenance (W4 / D6).
 //!
-//! Modeled after D8's `FtsPersist` (`fts/persist.rs`): no background threads by
-//! default; upkeep runs after scripts finish or via explicit `Db::drain_hnsw_pending`.
+//! Automatic upkeep runs on one background worker per `Db` (owner decision
+//! 2026-12-07), started the first time a deferred index wants draining and
+//! woken by [`HnswDeferredState::want`]. [`HnswUpkeepLink`] owns the worker:
+//! every user handle of a `Db` shares one link, the worker's own `Db` clone
+//! does not, so dropping the last user handle stops and joins the worker and
+//! the storage closes. Without a worker (wasm32, or a `Db` built with
+//! `Db::new` directly) upkeep runs on the caller's thread after scripts, as
+//! D8's `FtsPersist` does. `Db::drain_hnsw_pending` is always synchronous.
 //!
 //! Cap tracking uses per-index serialized lazy initialization plus **strictly
 //! relative-delta** updates (`+1` on reservation, `-reserved` on tx abort/Drop,
@@ -21,7 +27,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use miette::Result;
@@ -29,11 +35,17 @@ use rustc_hash::{FxHashMap, FxHashSet};
 
 use crate::runtime::relation::RelationId;
 
-/// Sub-batch size for draining pending HNSW rows on plain relations.
-pub(crate) const DRAIN_BATCH_SIZE: usize = 64;
-/// Sub-batch size for draining pending HNSW rows on transaction-time relations
-/// (held under `tt_commit_lock`, so kept smaller).
-pub(crate) const DRAIN_BATCH_SIZE_TT: usize = 32;
+/// Most rows one drain sub-batch folds in on a plain relation.
+pub(crate) const DRAIN_BATCH_SIZE: usize = 32;
+/// Most rows one drain sub-batch folds in on a transaction-time relation
+/// (held under `tt_commit_lock`, which every transaction-time committer
+/// waits for, so kept smaller).
+pub(crate) const DRAIN_BATCH_SIZE_TT: usize = 16;
+/// A sub-batch stops early once it has run this long (it always folds in at
+/// least one row). Writers to the relation wait for at most one sub-batch,
+/// and a fixed row count alone is too long on a large graph (~13 ms per
+/// insert at 400k rows).
+pub(crate) const DRAIN_BATCH_TIME: Duration = Duration::from_millis(20);
 
 const RETRY_AFTER: Duration = Duration::from_secs(30);
 
@@ -140,6 +152,13 @@ pub(crate) struct HnswDeferredState {
     counters: Mutex<FxHashMap<RelationId, Arc<PendingCounterEntry>>>,
     /// Backoff timestamps for indexes whose automatic drain failed unexpectedly.
     failed: Mutex<BTreeMap<RelationId, Instant>>,
+    /// Wakes the background worker (`want`, shutdown).
+    wake_lock: Mutex<()>,
+    wake: Condvar,
+    /// Set when the last user handle of the `Db` is dropped.
+    stop: AtomicBool,
+    /// A background worker can be started for this `Db`.
+    background: AtomicBool,
 }
 
 impl HnswDeferredState {
@@ -195,6 +214,57 @@ impl HnswDeferredState {
             .unwrap_or_else(|p| p.into_inner())
             .insert(id);
         self.any_wanted.store(true, Ordering::Release);
+        // Taking the lock orders this notify after a worker's check of
+        // `any_wanted`, so the wakeup cannot be lost.
+        drop(self.wake_lock.lock().unwrap_or_else(|p| p.into_inner()));
+        self.wake.notify_one();
+    }
+
+    /// Pending count at which a transaction marks an index for automatic
+    /// upkeep: 1 with a background worker (it drains as soon as anything is
+    /// pending; a sub-batch takes whatever has accumulated), half the cap
+    /// when upkeep runs on the caller's thread.
+    pub(crate) fn drain_trigger(&self, pending_cap: u32) -> u32 {
+        if self.background.load(Ordering::Acquire) {
+            1
+        } else {
+            (pending_cap / 2).max(1)
+        }
+    }
+
+    /// Whether an index waits for automatic upkeep.
+    pub(crate) fn has_wanted(&self) -> bool {
+        !self.is_manual() && self.any_wanted.load(Ordering::Acquire)
+    }
+
+    /// Whether the worker has been told to stop.
+    pub(crate) fn stopping(&self) -> bool {
+        self.stop.load(Ordering::Acquire)
+    }
+
+    /// Park the background worker until an index wants draining (`true`) or
+    /// the `Db` is going away (`false`).
+    pub(crate) fn wait_for_work(&self) -> bool {
+        let mut guard = self.wake_lock.lock().unwrap_or_else(|p| p.into_inner());
+        loop {
+            if self.stopping() {
+                return false;
+            }
+            if self.has_wanted() {
+                return true;
+            }
+            guard = self
+                .wake
+                .wait_timeout(guard, Duration::from_secs(1))
+                .unwrap_or_else(|p| p.into_inner())
+                .0;
+        }
+    }
+
+    fn shutdown(&self) {
+        self.stop.store(true, Ordering::Release);
+        drop(self.wake_lock.lock().unwrap_or_else(|p| p.into_inner()));
+        self.wake.notify_all();
     }
 
     /// Record an automatic drain failure so the index backs off for [`RETRY_AFTER`].
@@ -230,5 +300,84 @@ impl HnswDeferredState {
         map.get(&id)
             .filter(|e| e.initialized.load(Ordering::Acquire))
             .map(|e| e.approx_count())
+    }
+}
+
+type WorkerSpawner = Box<dyn Fn() -> std::io::Result<std::thread::JoinHandle<()>> + Send + Sync>;
+
+/// Owner of the background drain worker. One link is shared by every user
+/// handle (clone) of a `Db`; the worker's own `Db` clone carries a different,
+/// inert link, so the worker never keeps the user's link alive. Dropping the
+/// link (the last user handle) stops the worker between sub-batches, joins
+/// it, then drops the worker's `Db` clone, so the storage closes.
+pub(crate) struct HnswUpkeepLink {
+    state: Arc<HnswDeferredState>,
+    spawner: OnceLock<WorkerSpawner>,
+    worker: Mutex<Option<std::thread::JoinHandle<()>>>,
+}
+
+impl HnswUpkeepLink {
+    pub(crate) fn new(state: Arc<HnswDeferredState>) -> Self {
+        Self {
+            state,
+            spawner: OnceLock::new(),
+            worker: Mutex::new(None),
+        }
+    }
+
+    /// Install the function that starts the worker (once per `Db`).
+    pub(crate) fn install(&self, spawner: WorkerSpawner) {
+        if self.spawner.set(spawner).is_ok() {
+            self.state.background.store(true, Ordering::Release);
+        }
+    }
+
+    /// Make sure the worker runs. `false` when this `Db` has no worker (no
+    /// spawner installed, or the thread could not be started): the caller
+    /// then drains on its own thread.
+    pub(crate) fn ensure_worker(&self) -> bool {
+        let Some(spawner) = self.spawner.get() else {
+            return false;
+        };
+        let mut worker = self.worker.lock().unwrap_or_else(|p| p.into_inner());
+        if worker.as_ref().is_some_and(|h| !h.is_finished()) {
+            return true;
+        }
+        if self.state.stopping() {
+            return false;
+        }
+        match spawner() {
+            Ok(handle) => {
+                *worker = Some(handle);
+                true
+            }
+            Err(error) => {
+                log::warn!("hnsw.deferred_upkeep: background worker not started: {error}");
+                false
+            }
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn worker_running(&self) -> bool {
+        self.worker
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .as_ref()
+            .is_some_and(|h| !h.is_finished())
+    }
+}
+
+impl Drop for HnswUpkeepLink {
+    fn drop(&mut self) {
+        let handle = self
+            .worker
+            .get_mut()
+            .unwrap_or_else(|p| p.into_inner())
+            .take();
+        if let Some(handle) = handle {
+            self.state.shutdown();
+            let _ = handle.join();
+        }
     }
 }

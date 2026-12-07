@@ -593,8 +593,12 @@ fn deferred_txtime_as_of_and_reindex() {
 }
 
 #[test]
-fn deferred_auto_upkeep_triggers_at_half_cap() {
-    let db = DbInstance::new("mem", "", Default::default()).unwrap();
+fn deferred_caller_thread_upkeep_triggers_at_half_cap() {
+    // A `Db` built with `Db::new` has no background worker: automatic upkeep
+    // runs on the caller's thread after the script, from half the cap.
+    let inner = crate::Db::new(crate::storage::mem::MemStorage::default()).unwrap();
+    inner.initialize().unwrap();
+    let db = DbInstance::Mem(inner);
     // Automatic upkeep ON by default
     run(&db, ":create auto_t { id: Int => v: <F32; 4> }");
     run(

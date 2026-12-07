@@ -34,6 +34,7 @@ pub fn new_cozo_tikv(pd_endpoints: Vec<String>, optimistic: bool) -> Result<Db<T
         optimistic,
     })?;
     ret.initialize()?;
+    ret.enable_background_hnsw_upkeep();
     Ok(ret)
 }
 
