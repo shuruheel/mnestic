@@ -5,6 +5,30 @@ provenance and licensing.
 
 ## Unreleased
 
+### Added
+
+- **`::hnsw verify <relation>:<index>` checks a vector index for damage
+  without changing it** (#56). It reports what is wrong instead of stopping at
+  the first problem: one row per finding, with a stable code
+  (`hnsw.missing_vertex`, `hnsw.dangling_neighbour`, `hnsw.layer_gap`,
+  `hnsw.undecodable`, …), a severity, the layer and vertex concerned, a short
+  explanation, and the recommended action (`reindex` for everything it can
+  find today). A summary row comes first, with the index's size, its entry
+  point, how many vertices search cannot reach, how many rows were checked,
+  and the time taken; on a healthy index it is the only row and reads
+  `clean`. It finds the damage behind "Cannot find compound key for HNSW"
+  (cozodb/cozo#232), vectors that bulk imports left out of the index or
+  changed under it (cozodb/cozo#231), broken reverse edges that make the next
+  `:rm` fail or corrupt the graph, unreadable records, a manifest that does
+  not match the stored layout, and records it does not recognise.
+  `{ limit: N }` caps the findings returned (default 100; the summary still
+  counts all of them). The check runs on a read snapshot, takes no write locks,
+  works in read-only scripts, needs the same access as reading the index, and
+  stops with the usual error when the query's time or memory budget runs
+  out. Layout-1 indexes get a shorter check and a note that `::reindex`
+  upgrades them. From Rust, `DbInstance::verify_hnsw_index` returns the same
+  rows. Stale stored edge distances are not detected yet.
+
 ## 0.21.0 — 2026-12-06
 
 Write and read latency. New HNSW indexes use a packed adjacency layout (v2)

@@ -10,12 +10,13 @@
 //!
 //! Each test builds a small healthy index, damages it in one deterministic way
 //! (raw writes through `store_tx`, or the public `import_relations` bulk path,
-//! which does not maintain search indexes), and pins three things:
+//! which does not maintain search indexes), and pins:
 //!
 //! - what the pre-#56 verifier (`verify_hnsw_index_v2` / `_v1`) reports;
-//! - what the supplementary layout-v2 checks report
-//!   (`verify_hnsw_index_v2_supplementary`), and so what `verify_hnsw_index`
-//!   reports now;
+//! - what the phase-1 supplementary layout-v2 checks report
+//!   (`verify_hnsw_index_v2_supplementary`);
+//! - the finding codes `::hnsw verify pts:idx` reports, run as an immutable
+//!   script, with every stored byte unchanged by it (`expect_codes`);
 //! - what a user sees today: search, `:put`, `:rm`, a Datalog read of the
 //!   index relation, and whether `::reindex` heals it.
 //!
@@ -204,7 +205,7 @@ fn handles(tx: &SessionTx<'_>) -> Handles {
     (orig, idx, manifest, filter)
 }
 
-/// `verify_hnsw_index` as it stands (pre-#56 checks plus supplementary).
+/// `verify_hnsw_index`: the structured check, first error finding as `Err`.
 fn verify(db: &DbInstance) -> std::result::Result<HnswVerifyReport, String> {
     read(db, |tx| {
         let (orig, idx, manifest, filter) = handles(tx);
@@ -248,6 +249,85 @@ fn raw_dump(db: &DbInstance) -> Vec<(Vec<u8>, Vec<u8>)> {
             .collect::<Result<Vec<_>>>()
             .unwrap()
     })
+}
+
+// ------------------------------------------------------------ ::hnsw verify
+
+use super::integrity::code::*;
+use super::integrity::HNSW_VERIFY_COLUMNS;
+
+fn verify_script(db: &DbInstance, script: &str) -> std::result::Result<NamedRows, String> {
+    db.run_script(script, BTreeMap::new(), ScriptMutability::Immutable)
+        .map_err(|e| format!("{e:?}"))
+}
+
+/// `::hnsw verify pts:idx` as an immutable script. Asserts the output shape
+/// (fixed columns, summary row first) and that no stored byte changed.
+fn sysop_verify(db: &DbInstance) -> NamedRows {
+    let before = raw_dump(db);
+    let out = verify_script(db, "::hnsw verify pts:idx { limit: 10000 }").unwrap();
+    assert_eq!(raw_dump(db), before, "::hnsw verify mutated the store");
+    assert_eq!(out.headers, HNSW_VERIFY_COLUMNS.map(String::from).to_vec());
+    assert_eq!(out.rows[0][2], DataValue::from(SUMMARY));
+    assert!(out.rows[1..]
+        .iter()
+        .all(|r| r[2] != DataValue::from(SUMMARY)));
+    out
+}
+
+fn summary_stats(out: &NamedRows) -> serde_json::Value {
+    match &out.rows[0][8] {
+        DataValue::Json(j) => j.0.clone(),
+        other => panic!("summary stats is not JSON: {other:?}"),
+    }
+}
+
+/// `(severity, code)` of every finding row.
+fn findings(out: &NamedRows) -> BTreeSet<(String, String)> {
+    out.rows[1..]
+        .iter()
+        .map(|r| {
+            (
+                r[1].get_str().unwrap().to_string(),
+                r[2].get_str().unwrap().to_string(),
+            )
+        })
+        .collect()
+}
+
+/// `::hnsw verify` reports every code in `expected`, and no error-severity
+/// code outside it (warnings such as orphans may follow from the damage).
+fn expect_codes(db: &DbInstance, expected: &[&str]) {
+    let out = sysop_verify(db);
+    let got = findings(&out);
+    for c in expected {
+        assert!(
+            got.iter().any(|(_, g)| g == c),
+            "expected {c} from ::hnsw verify, got {got:?}"
+        );
+    }
+    for (sev, c) in &got {
+        assert!(
+            sev != "error" || expected.contains(&c.as_str()),
+            "unexpected error finding {c} (expected {expected:?}); all: {got:?}"
+        );
+    }
+    let stats = summary_stats(&out);
+    let errors = got.iter().filter(|(s, _)| s == "error").count();
+    assert_eq!(stats["status"] == "errors", errors > 0, "{stats}");
+}
+
+/// `::hnsw verify` reports no error or warning.
+fn expect_clean(db: &DbInstance) -> NamedRows {
+    let out = sysop_verify(db);
+    let got = findings(&out);
+    assert!(
+        got.iter().all(|(s, _)| s == "info"),
+        "expected a clean index, got {got:?}"
+    );
+    assert_eq!(summary_stats(&out)["status"], "clean");
+    assert_eq!(out.rows[0][6], DataValue::from("clean"));
+    out
 }
 
 // ------------------------------------------------------------ v2 graph view
@@ -535,6 +615,23 @@ fn healthy_index_verifies_clean_and_verification_is_read_only() {
             assert_eq!(rep.layer0_vertices, N as usize);
             assert_eq!(rep.bottom_layer_orphans, 0);
             assert_eq!(rep.unreachable_from_ep, 0);
+            let out = expect_clean(db);
+            let stats = summary_stats(&out);
+            assert_eq!(stats["layout_version"], layout);
+            assert_eq!(stats["layer0_vertices"], N);
+            assert_eq!(stats["base_rows_checked"], N);
+            assert_eq!(stats["unreachable"], 0);
+            assert_eq!(stats["orphans"], 0);
+            assert!(stats["entry_point"].is_array(), "{stats}");
+            let infos = findings(&out);
+            if layout == HNSW_LAYOUT_V1 {
+                assert_eq!(
+                    infos,
+                    BTreeSet::from([("info".to_string(), LIMITED_VERIFICATION.to_string())])
+                );
+            } else {
+                assert!(infos.is_empty(), "{infos:?}");
+            }
             if layout == HNSW_LAYOUT_V2 {
                 let supp = verify_supp(db).unwrap();
                 assert_eq!(supp.hashes_checked, N as usize);
@@ -559,19 +656,18 @@ fn d1_base_row_missing_from_index() {
             let v = vector(1000);
             import_put(db, &[(N, v.clone())]);
             if layout == HNSW_LAYOUT_V2 {
-                assert_err_contains(verify(db), "layer-0 vertex set");
+                assert_err_contains(verify_base(db), "layer-0 vertex set");
                 verify_supp(db).unwrap();
             } else {
                 let rep = verify_base(db).unwrap();
                 assert!(rep.bottom_layer_orphans >= 1 && rep.unreachable_from_ep >= 1);
             }
+            expect_codes(db, &[MISSING_VERTEX]);
             assert_ne!(knn(db, &v, 1).unwrap().first(), Some(&N));
             // An identical re-put is short-circuited (vectors and filter unchanged).
             put_rows(db, &[(N, v.clone())]).unwrap();
             assert_ne!(knn(db, &v, 1).unwrap().first(), Some(&N));
-            if layout == HNSW_LAYOUT_V2 {
-                assert_err_contains(verify(db), "layer-0 vertex set");
-            }
+            expect_codes(db, &[MISSING_VERTEX]);
             reindex_heals(db);
             assert_eq!(knn(db, &v, 1).unwrap().first(), Some(&N));
         });
@@ -597,13 +693,12 @@ fn d2_stale_vector_under_index() {
             }
             if layout == HNSW_LAYOUT_V2 {
                 assert_err_contains(verify_supp(db), "does not match the base row's vector");
-                assert_err_contains(verify(db), "does not match the base row's vector");
             }
+            // Both layouts: v1 vertex rows carry the vector hash too.
+            expect_codes(db, &[STALE_VECTOR]);
             knn(db, &v, 5).unwrap();
             put_rows(db, &[(target, v.clone())]).unwrap();
-            if layout == HNSW_LAYOUT_V2 {
-                assert_err_contains(verify(db), "does not match the base row's vector");
-            }
+            expect_codes(db, &[STALE_VECTOR]);
             reindex_heals(db);
         });
     }
@@ -621,7 +716,7 @@ fn d3_index_vertex_without_base_row() {
             import_delete(db, &[target]);
             let before = raw_dump(db);
             if layout == HNSW_LAYOUT_V2 {
-                let e = err_of(verify(db));
+                let e = err_of(verify_base(db));
                 assert!(
                     flat(&e).contains("layer-0 vertex set")
                         || flat(&e).contains("Cannot find compound key"),
@@ -633,6 +728,8 @@ fn d3_index_vertex_without_base_row() {
                 verify_base(db).unwrap();
             }
             assert_eq!(raw_dump(db), before, "verification mutated a damaged store");
+            // Both layouts: the vertex-without-row check scans the index side.
+            expect_codes(db, &[VERTEX_WITHOUT_ROW]);
             assert_err_contains(self_recall(db), "Cannot find compound key for HNSW");
             // A fresh insert usually searches through the dead vertex too.
             let put = put_rows(db, &[(N + 1, vector(N + 1))]);
@@ -661,7 +758,7 @@ fn d4_dangling_neighbour() {
         import_delete(db, &[target]);
         verify_base(db).unwrap();
         assert_err_contains(verify_supp(db), "dangling neighbour");
-        assert_err_contains(verify(db), "dangling neighbour");
+        expect_codes(db, &[DANGLING_NEIGHBOUR]);
         assert_err_contains(self_recall(db), "Cannot find compound key for HNSW v2");
         reindex_heals(db);
     });
@@ -677,7 +774,7 @@ fn d4b_dangling_neighbour_base_row_present() {
         let target = g.plain_vertex();
         drop_vertex_keep_in_edges(db, &g, target);
         assert_err_contains(verify_base(db), "layer-0 vertex set");
-        assert_err_contains(verify(db), "dangling neighbour");
+        expect_codes(db, &[DANGLING_NEIGHBOUR, MISSING_VERTEX]);
         assert_err_contains(self_recall(db), "missing OUT record on layer 0");
         reindex_heals(db);
     });
@@ -694,13 +791,14 @@ fn d5_missing_rev_row_turns_fatal_after_rm() {
         let target = g.plain_vertex();
         let src = g.in_neighbours(0, target)[0];
         write(db, |tx| del_rev(tx, g.idx_id, 0, target, src));
-        assert_err_contains(verify(db), "missing REV row");
+        assert_err_contains(verify_base(db), "missing REV row");
+        expect_codes(db, &[REV_MISSING]);
         let (hits, total) = self_recall(db).unwrap();
         assert_eq!(hits, total);
         rm_row(db, target).unwrap();
         let after = graph(db);
         assert!(after.out[&(0, src)].find_entry(&ck(target)).is_some());
-        assert_err_contains(verify(db), "dangling neighbour");
+        expect_codes(db, &[DANGLING_NEIGHBOUR]);
         assert_err_contains(self_recall(db), "Cannot find compound key for HNSW v2");
         reindex_heals(db);
     });
@@ -718,7 +816,8 @@ fn d6_extra_rev_row_blocks_rm() {
             .find(|id| *id != target && !preds.contains(id) && g.out.contains_key(&(0, *id)))
             .unwrap();
         write(db, |tx| put_rev(tx, g.idx_id, 0, target, stranger));
-        assert_err_contains(verify(db), "REV count");
+        assert_err_contains(verify_base(db), "REV count");
+        expect_codes(db, &[REV_EXTRA]);
         let (hits, total) = self_recall(db).unwrap();
         assert_eq!(hits, total);
         assert_err_contains(rm_row(db, target), "missing forward edge for REV");
@@ -768,7 +867,10 @@ fn d7_canary_damage_is_invisible_to_search() {
                 "wrong_level" => "Canary top_level",
                 _ => "missing Canary",
             };
-            assert_err_contains(verify(db), needle);
+            assert_err_contains(verify_base(db), needle);
+            // A warning: search never reads the canary.
+            expect_codes(db, &[CANARY_INVALID]);
+            verify(db).unwrap();
             let (hits, total) = self_recall(db).unwrap();
             assert_eq!(hits, total);
             put_rows(db, &[(N + 1, vector(N + 1))]).unwrap();
@@ -788,7 +890,8 @@ fn d8_undecodable_out_record() {
             let k = encode_out_key_raw(g.idx_id, 0, &ck(target));
             tx.store_tx.put(&k, &[0xFF, 0x00, 0x00]).unwrap();
         });
-        assert_err_contains(verify(db), "corrupt HNSW v2 vertex record");
+        assert_err_contains(verify_base(db), "corrupt HNSW v2 vertex record");
+        expect_codes(db, &[UNDECODABLE]);
         assert_err_contains(self_recall(db), "corrupt HNSW v2 vertex record");
         assert_err_contains(rm_row(db, target), "corrupt HNSW v2 vertex record");
         assert_err_contains(read_index_relation(db), "corrupt HNSW v2 vertex record");
@@ -809,7 +912,8 @@ fn d9_undecodable_canary_blocks_every_rm() {
                 .put(&encode_canary_key(g.idx_id), &[0xFF])
                 .unwrap();
         });
-        assert_err_contains(verify(db), "corrupt HNSW v2 canary record");
+        assert_err_contains(verify_base(db), "corrupt HNSW v2 canary record");
+        expect_codes(db, &[UNDECODABLE]);
         let (hits, total) = self_recall(db).unwrap();
         assert_eq!(hits, total);
         assert_err_contains(rm_row(db, target), "corrupt HNSW v2 canary record");
@@ -829,7 +933,9 @@ fn d10_undecodable_rev_key() {
         write(db, |tx| tx.store_tx.put(&k, &[]).unwrap());
         // The truncated key still "decodes" (the key decoder is lenient), so it
         // is caught only as a REV/OUT count mismatch, not as a decode error.
-        assert_err_contains(verify(db), "REV count");
+        assert_err_contains(verify_base(db), "REV count");
+        // The structured check validates the key bytes, so it names the cause.
+        expect_codes(db, &[UNDECODABLE]);
         let (hits, total) = self_recall(db).unwrap();
         assert_eq!(hits, total);
         reindex_heals(db);
@@ -862,7 +968,8 @@ fn d11_degree_over_cap() {
                 put_rev(tx, g.idx_id, 0, *id, src);
             }
         });
-        assert_err_contains(verify(db), "> cap");
+        assert_err_contains(verify_base(db), "> cap");
+        expect_codes(db, &[DEGREE_OVER_CAP]);
         let (hits, total) = self_recall(db).unwrap();
         assert_eq!(hits, total);
         reindex_heals(db);
@@ -884,7 +991,7 @@ fn d12_upper_layer_vertex_without_layer0_record() {
         clear_all_diverse_prefixes(db, &graph(db));
         verify_base(db).unwrap();
         assert_err_contains(verify_supp(db), "has no OUT record on layer 0");
-        assert_err_contains(verify(db), "has no OUT record on layer 0");
+        expect_codes(db, &[LAYER_GAP]);
         assert_err_contains(self_recall(db), "Cannot find compound key for HNSW v2");
         assert_err_contains(
             put_rows(db, &[(N + 1, vector(N + 1))]),
@@ -914,6 +1021,7 @@ fn d13_unreachable_vertex_reported_as_counts() {
         let rep = verify(db).unwrap();
         assert_eq!(rep.bottom_layer_orphans, 1);
         assert_eq!(rep.unreachable_from_ep, 1);
+        expect_codes(db, &[ORPHAN]);
         assert_ne!(knn(db, &vector(target), 1).unwrap().first(), Some(&target));
         reindex_heals(db);
     });
@@ -935,6 +1043,7 @@ fn d14_stale_edge_distances_undetected() {
         rec.clear_diverse_prefix();
         write(db, |tx| put_out(tx, g.idx_id, 0, src, &rec));
         verify(db).unwrap();
+        expect_clean(db);
         let (hits, total) = self_recall(db).unwrap();
         assert_eq!(hits, total);
     });
@@ -948,7 +1057,8 @@ fn d15_manifest_layout_mismatch() {
     // v2 records read as v1 rows: the v1 value decoder rejects them.
     for_each_backend(HNSW_LAYOUT_V2, |_, db| {
         set_manifest_layout(db, HNSW_LAYOUT_V1);
-        assert_err_contains(verify(db), "corrupt value blob");
+        assert_err_contains(verify_base(db), "corrupt value blob");
+        expect_codes(db, &[LAYOUT_MISMATCH]);
         assert_err_contains(self_recall(db), "corrupt value blob");
         assert_err_contains(read_index_relation(db), "corrupt value blob");
         // The help text points at `::repair_corrupt`, which would delete these
@@ -960,7 +1070,8 @@ fn d15_manifest_layout_mismatch() {
     // v1 rows read as v2 records.
     for_each_backend(HNSW_LAYOUT_V1, |_, db| {
         set_manifest_layout(db, HNSW_LAYOUT_V2);
-        assert_err_contains(verify(db), "corrupt HNSW v2 vertex record");
+        assert_err_contains(verify_base(db), "corrupt HNSW v2 vertex record");
+        expect_codes(db, &[LAYOUT_MISMATCH]);
         assert_err_contains(self_recall(db), "corrupt HNSW v2 vertex record");
         assert_err_contains(read_index_relation(db), "corrupt HNSW edge row");
         reindex_heals(db);
@@ -982,7 +1093,8 @@ fn d16_unknown_subspace_record() {
             k.encode_datavalue(&DataValue::from(1i64));
             tx.store_tx.put(&k, &[0xAB; 4]).unwrap();
         });
-        verify(db).unwrap();
+        verify_base(db).unwrap();
+        expect_codes(db, &[UNKNOWN_SUBSPACE]);
         let (hits, total) = self_recall(db).unwrap();
         assert_eq!(hits, total);
         assert_err_contains(
@@ -991,6 +1103,150 @@ fn d16_unknown_subspace_record() {
         );
         reindex_heals(db);
         read_index_relation(db).unwrap();
+    });
+}
+
+/// The `::hnsw verify` surface: result limit and truncation, options,
+/// missing relation or index, access level, mutable and imperative scripts,
+/// the Rust method, and the per-call time and memory budgets.
+#[test]
+fn hnsw_verify_sysop_surface() {
+    use crate::data::memcmp::MemCmpEncoder;
+    use crate::ScriptRunOptions;
+    for_each_backend(HNSW_LAYOUT_V2, |name, db| {
+        // Five records under an undefined tag: five error findings.
+        let g = graph(db);
+        write(db, |tx| {
+            for i in 1..=5i64 {
+                let mut k = g.idx_id.0.to_be_bytes().to_vec();
+                k.encode_datavalue(&DataValue::from(7i64));
+                k.encode_datavalue(&DataValue::from(i));
+                tx.store_tx.put(&k, &[0xAB; 4]).unwrap();
+            }
+        });
+        let all = sysop_verify(db);
+        assert_eq!(all.rows.len(), 6, "[{name}] summary + 5 findings");
+        assert!(all.rows[1..]
+            .iter()
+            .all(|r| r[2] == DataValue::from(UNKNOWN_SUBSPACE)
+                && r[1] == DataValue::from("error")
+                && r[7] == DataValue::from("inspect")
+                && r[0] == DataValue::from("pts:idx")));
+        assert_eq!(all.rows[0][7], DataValue::from("inspect"));
+
+        let two = verify_script(db, "::hnsw verify pts:idx { limit: $n }");
+        assert!(two.is_err(), "unbound parameter must fail");
+        let two = db
+            .run_script(
+                "::hnsw verify pts:idx { limit: $n }",
+                BTreeMap::from([("n".to_string(), DataValue::from(2))]),
+                ScriptMutability::Immutable,
+            )
+            .unwrap();
+        assert_eq!(two.rows.len(), 3);
+        let stats = summary_stats(&two);
+        assert_eq!(stats["findings_total"], 5);
+        assert_eq!(stats["findings_returned"], 2);
+        assert_eq!(stats["truncated"], true);
+        assert!(two.rows[0][6].get_str().unwrap().contains("showing 2 of 5"));
+
+        let zero = verify_script(db, "::hnsw verify pts:idx { limit: 0 }").unwrap();
+        assert_eq!(zero.rows.len(), 1);
+        assert_eq!(summary_stats(&zero)["errors"], 5);
+
+        // Default limit: 100.
+        let dflt = verify_script(db, "::hnsw verify pts:idx").unwrap();
+        assert_eq!(summary_stats(&dflt)["limit"], 100);
+
+        // The Rust method returns the same rows (elapsed time aside).
+        let via_method = db.verify_hnsw_index("pts", "idx", Some(10000)).unwrap();
+        assert_eq!(via_method.headers, all.headers);
+        assert_eq!(via_method.rows[1..], all.rows[1..]);
+
+        // A mutable script and an imperative block are read-only too.
+        let before = raw_dump(db);
+        let m = try_run(
+            db,
+            "::hnsw verify pts:idx { limit: 10000 }",
+            BTreeMap::new(),
+        )
+        .unwrap();
+        assert_eq!(m.rows[1..], all.rows[1..]);
+        let imp = verify_script(db, "{::hnsw verify pts:idx { limit: 10000 }}").unwrap();
+        assert_eq!(imp.rows[1..], all.rows[1..]);
+        assert_eq!(raw_dump(db), before);
+
+        // Bad option, negative limit, missing relation, missing index.
+        assert_err_contains(
+            verify_script(db, "::hnsw verify pts:idx { deep: true }"),
+            "Invalid option",
+        );
+        assert_err_contains(
+            verify_script(db, "::hnsw verify pts:idx { limit: -1 }"),
+            "Invalid limit",
+        );
+        assert_err_contains(
+            verify_script(db, "::hnsw verify nope:idx"),
+            "Cannot find requested stored relation 'nope'",
+        );
+        assert_err_contains(
+            verify_script(db, "::hnsw verify pts:nope"),
+            "Relation 'pts' has no HNSW index named 'nope'",
+        );
+        run(db, "::index create pts:by_v { v }");
+        assert_err_contains(
+            verify_script(db, "::hnsw verify pts:by_v"),
+            "Relation 'pts' has no HNSW index named 'by_v'",
+        );
+
+        // An empty index is clean.
+        run(
+            db,
+            &format!(":create empty {{ id: Int => v: <F32; {DIM}> }}"),
+        );
+        run(
+            db,
+            &format!("::hnsw create empty:idx {{ fields: [v], dim: {DIM}, m: 4, ef: 16 }}"),
+        );
+        let e = verify_script(db, "::hnsw verify empty:idx").unwrap();
+        assert_eq!(e.rows.len(), 1);
+        assert_eq!(e.rows[0][6], DataValue::from("clean"));
+        assert_eq!(summary_stats(&e)["top_layer"], serde_json::Value::Null);
+
+        // Access: allowed wherever reading the index is, refused on hidden.
+        run(db, "::access_level read_only pts");
+        verify_script(db, "::hnsw verify pts:idx").unwrap();
+        run(db, "::access_level hidden pts");
+        assert_err_contains(
+            verify_script(db, "::hnsw verify pts:idx"),
+            "Insufficient access level",
+        );
+        run(db, "::access_level normal pts");
+
+        let before = raw_dump(db);
+        // Budgets: an already-expired per-call timeout (1 ns rounds down to
+        // a deadline at the call's start) and a 1-byte memory limit abort it.
+        let opts = ScriptRunOptions::new().with_timeout(1e-9);
+        let e = db
+            .run_script_with_options(
+                "::hnsw verify pts:idx",
+                BTreeMap::new(),
+                ScriptMutability::Immutable,
+                opts,
+            )
+            .unwrap_err();
+        assert!(format!("{e:?}").contains("time budget"), "{e:?}");
+        let opts = ScriptRunOptions::new().with_mem_limit(1);
+        let e = db
+            .run_script_with_options(
+                "::hnsw verify pts:idx",
+                BTreeMap::new(),
+                ScriptMutability::Immutable,
+                opts,
+            )
+            .unwrap_err();
+        assert!(format!("{e:?}").contains("mem_budget_exceeded"), "{e:?}");
+        assert_eq!(raw_dump(db), before);
     });
 }
 

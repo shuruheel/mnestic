@@ -860,6 +860,27 @@ impl DbInstance {
             .map(|(k, v)| (k, v.into_json()))
             .collect())
     }
+    /// Dispatcher method. See [crate::Db::verify_hnsw_index].
+    pub fn verify_hnsw_index(
+        &self,
+        relation: &str,
+        index: &str,
+        limit: Option<usize>,
+    ) -> Result<NamedRows> {
+        match self {
+            DbInstance::Mem(db) => db.verify_hnsw_index(relation, index, limit),
+            #[cfg(feature = "storage-sqlite")]
+            DbInstance::Sqlite(db) => db.verify_hnsw_index(relation, index, limit),
+            #[cfg(feature = "storage-rocksdb")]
+            DbInstance::RocksDb(db) => db.verify_hnsw_index(relation, index, limit),
+            #[cfg(feature = "storage-new-rocksdb")]
+            DbInstance::NewRocksDb(db) => db.verify_hnsw_index(relation, index, limit),
+            #[cfg(feature = "storage-sled")]
+            DbInstance::Sled(db) => db.verify_hnsw_index(relation, index, limit),
+            #[cfg(feature = "storage-tikv")]
+            DbInstance::TiKv(db) => db.verify_hnsw_index(relation, index, limit),
+        }
+    }
     /// Dispatcher method. See [crate::Db::import_relations].
     pub fn import_relations(&self, data: BTreeMap<String, NamedRows>) -> Result<()> {
         match self {

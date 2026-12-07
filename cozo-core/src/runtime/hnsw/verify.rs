@@ -7,10 +7,20 @@
  */
 
 //! Dual-layout structural verifier for HNSW indexes (v1 and v2).
+//!
+//! The shipped check is [`SessionTx::hnsw_integrity_check`] (`integrity.rs`,
+//! behind `::hnsw verify`): structured findings, scan continues past damage.
+//! [`SessionTx::verify_hnsw_index`] wraps it for tests and returns the first
+//! error-severity finding as `Err`. The first-error verifiers below it
+//! (`verify_hnsw_index_v2`, `_v1`, `_v2_supplementary`) predate issue #56 and
+//! are kept, test-only, as the failure corpus's baseline.
 
 use super::layout_v2::{self, V2CanaryRecord, V2VertexRecord};
 use super::*;
 use std::collections::VecDeque;
+
+mod integrity;
+pub(crate) use integrity::sysop_poison;
 
 #[derive(Debug, Clone)]
 pub(crate) struct HnswVerifyReport {
@@ -24,8 +34,10 @@ pub(crate) struct HnswVerifyReport {
 }
 
 impl SessionTx<'_> {
-    /// Structurally verify an HNSW index on `orig` (supporting both layout v1
-    /// and layout v2). Returns an error on any structural invariant violation.
+    /// Structurally verify an HNSW index on `orig` (both layouts) with
+    /// [`Self::hnsw_integrity_check`]. Returns the first error-severity
+    /// finding as an error; warnings (orphans, unreachable vertices, canary,
+    /// degree cap) only show up in the counts.
     #[allow(dead_code)]
     pub(crate) fn verify_hnsw_index(
         &self,
@@ -34,21 +46,41 @@ impl SessionTx<'_> {
         manifest: &HnswIndexManifest,
         filter: Option<&Vec<Bytecode>>,
     ) -> Result<HnswVerifyReport> {
-        let is_v2 = manifest.is_layout_v2()?;
-        if is_v2 {
-            self.verify_hnsw_index_v2_supplementary(
-                orig,
-                idx,
-                manifest,
-                filter,
-                &FxHashSet::default(),
-            )?;
-            self.verify_hnsw_index_v2(orig, idx, manifest, filter)
-        } else {
-            self.verify_hnsw_index_v1(orig, idx, manifest, filter)
+        let rep = self.hnsw_integrity_check(
+            orig,
+            idx,
+            manifest,
+            filter,
+            &FxHashSet::default(),
+            usize::MAX,
+            &crate::runtime::db::Poison::default(),
+        )?;
+        if let Some(f) = rep
+            .findings
+            .iter()
+            .find(|f| f.severity == integrity::Severity::Error)
+        {
+            bail!(
+                "HNSW verify: {} (layer {:?}, vertex {:?}, other {:?}): {}",
+                f.code,
+                f.layer,
+                f.vertex,
+                f.other,
+                f.detail
+            );
         }
+        Ok(HnswVerifyReport {
+            layout_version: rep.layout_version,
+            layer0_vertices: rep.layer0_vertices,
+            total_out_edges: rep.edges,
+            top_level: rep.top_layer,
+            unreachable_from_ep: rep.unreachable,
+            bottom_layer_orphans: rep.orphans,
+            diverse_prefix_checked: rep.diverse_prefix_checked,
+        })
     }
 
+    #[cfg(test)]
     fn expected_base_vectors(
         &self,
         orig: &RelationHandle,
@@ -84,6 +116,7 @@ impl SessionTx<'_> {
         Ok(expected)
     }
 
+    #[cfg(test)]
     fn verify_hnsw_index_v2(
         &self,
         orig: &RelationHandle,
@@ -315,6 +348,7 @@ impl SessionTx<'_> {
         })
     }
 
+    #[cfg(test)]
     fn verify_hnsw_index_v1(
         &self,
         orig: &RelationHandle,
@@ -410,6 +444,7 @@ impl SessionTx<'_> {
 }
 
 /// Counts from [`SessionTx::verify_hnsw_index_v2_supplementary`].
+#[cfg(test)]
 #[derive(Debug, Clone, Default)]
 pub(crate) struct HnswV2SupplementaryReport {
     /// `OUT` records seen, over all layers.
@@ -422,6 +457,7 @@ pub(crate) struct HnswV2SupplementaryReport {
     pub(crate) hashes_exempt: usize,
 }
 
+#[cfg(test)]
 impl SessionTx<'_> {
     /// Layout-v2 invariants that [`Self::verify_hnsw_index_v2`] does not check
     /// (issue #56 phase 1; see `docs/specs/hnsw-integrity-verification.md`).

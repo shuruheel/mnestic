@@ -371,3 +371,75 @@ impl DataValue {
 }
 
 impl<T: Write> MemCmpEncoder for T {}
+
+/// Byte length of the first memcmp-encoded value in `bs`, or `None` when the
+/// bytes are not a well-formed encoding. Never panics, unlike
+/// [`DataValue::decode_from_key`]; a value it accepts decodes without
+/// panicking. Used to check possibly damaged keys before decoding them
+/// (mnestic fork, HNSW integrity check).
+pub(crate) fn checked_key_value_len(bs: &[u8]) -> Option<usize> {
+    fn group_len(data: &[u8]) -> Option<usize> {
+        let mut offset = 0;
+        loop {
+            let chunk = data.get(offset..offset + ENC_GROUP_SIZE + 1)?;
+            offset += ENC_GROUP_SIZE + 1;
+            let (&marker, bytes) = chunk.split_last()?;
+            let pad_size = ENC_MARKER.checked_sub(marker)? as usize;
+            if pad_size == 0 {
+                continue;
+            }
+            if pad_size > ENC_GROUP_SIZE
+                || bytes[ENC_GROUP_SIZE - pad_size..].iter().any(|b| *b != 0)
+            {
+                return None;
+            }
+            return Some(offset);
+        }
+    }
+    let (tag, rest) = bs.split_first()?;
+    let body = match *tag {
+        NULL_TAG | FALSE_TAG | TRUE_TAG | BOT_TAG => 0,
+        NUM_TAG => match *rest.get(8)? {
+            IS_FLOAT | IS_EXACT_INT => 9,
+            IS_APPROX_INT => (rest.len() >= 17).then_some(17)?,
+            _ => return None,
+        },
+        STR_TAG | BYTES_TAG => group_len(rest)?,
+        JSON_TAG | REGEX_TAG => {
+            let n = group_len(rest)?;
+            let (bytes, _) = decode_bytes(&rest[..n]);
+            let ok = if *tag == JSON_TAG {
+                serde_json::from_slice::<serde_json::Value>(&bytes).is_ok()
+            } else {
+                std::str::from_utf8(&bytes).is_ok_and(|s| Regex::from_str(s).is_ok())
+            };
+            if !ok {
+                return None;
+            }
+            n
+        }
+        UUID_TAG => (rest.len() >= 16).then_some(16)?,
+        LIST_TAG | SET_TAG => {
+            let mut n = 0;
+            loop {
+                if *rest.get(n)? == INIT_TAG {
+                    break n + 1;
+                }
+                n += checked_key_value_len(&rest[n..])?;
+            }
+        }
+        VLD_TAG => (rest.len() >= 9).then_some(9)?,
+        VEC_TAG => {
+            let width = match *rest.first()? {
+                VEC_F32 => 4,
+                VEC_F64 => 8,
+                _ => return None,
+            };
+            let len = BigEndian::read_u64(rest.get(1..9)?) as usize;
+            let n = len.checked_mul(width)?.checked_add(9)?;
+            (rest.len() >= n).then_some(n)?
+        }
+        _ => return None,
+    };
+    Some(1 + body)
+}

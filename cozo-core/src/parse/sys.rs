@@ -59,6 +59,15 @@ pub enum SysOp {
     /// Rebuild a relation's HNSW/FTS/LSH indexes in place from their stored
     /// manifests (mnestic fork, 0.12.1). See `runtime/reindex.rs`.
     Reindex(Symbol),
+    /// `::hnsw verify <relation>:<index> { limit: N }` (mnestic fork, issue
+    /// #56): read-only integrity check of one HNSW index; one row per finding
+    /// plus a summary row. See `runtime/hnsw/verify/integrity.rs`.
+    VerifyVectorIndex {
+        relation: Symbol,
+        index: Symbol,
+        /// Most findings returned; the summary row still counts all of them.
+        limit: usize,
+    },
     /// mnestic fork, bitemporality step 5: full belief timeline of the given
     /// keys of a tt-stamped relation — (relation, keys, limit, offset)
     TtHistory(Symbol, Vec<Vec<DataValue>>, Option<usize>, Option<usize>),
@@ -104,6 +113,9 @@ pub(crate) struct StoredQueryParam {
     pub(crate) typing: Option<NullableColType>,
     pub(crate) default: Option<DataValue>,
 }
+
+/// Default `limit` of `::hnsw verify` (findings returned; mnestic fork).
+pub(crate) const HNSW_VERIFY_DEFAULT_LIMIT: usize = 100;
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct FtsIndexConfig {
@@ -876,6 +888,37 @@ pub(crate) fn parse_sys(
                         Symbol::new(rel.as_str(), rel.extract_span()),
                         Symbol::new(name.as_str(), name.extract_span()),
                     )
+                }
+                Rule::index_verify => {
+                    let mut inner = inner.into_inner();
+                    let rel = inner.next().unwrap();
+                    let name = inner.next().unwrap();
+                    let mut limit = HNSW_VERIFY_DEFAULT_LIMIT;
+                    for opt_pair in inner {
+                        let mut opt_inner = opt_pair.into_inner();
+                        let opt_name = opt_inner.next().unwrap();
+                        let opt_val = opt_inner.next().unwrap();
+                        let opt_val_str = opt_val.as_str();
+                        match opt_name.as_str() {
+                            "limit" => {
+                                let v = build_expr(opt_val, param_pool)?
+                                    .eval_to_const()?
+                                    .get_int()
+                                    .ok_or_else(|| miette!("Invalid limit: {}", opt_val_str))?;
+                                ensure!(v >= 0, "Invalid limit: {} (must not be negative)", v);
+                                limit = v as usize;
+                            }
+                            other => bail!(
+                                "Invalid option for `::hnsw verify`: {} (supported: limit)",
+                                other
+                            ),
+                        }
+                    }
+                    SysOp::VerifyVectorIndex {
+                        relation: Symbol::new(rel.as_str(), rel.extract_span()),
+                        index: Symbol::new(name.as_str(), name.extract_span()),
+                        limit,
+                    }
                 }
                 r => unreachable!("{:?}", r),
             }
