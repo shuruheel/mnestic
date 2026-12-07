@@ -105,11 +105,6 @@ impl VecSlab {
     }
 }
 
-/// How many vertices of a component that cannot reach the entry point
-/// `repair_connectivity` tries as the tail of a new link before giving up.
-/// A bound on pathological cases only: the first vertex nearly always has room.
-const MAX_BACKWARD_SOURCES: usize = 256;
-
 /// Atomically decrement `a` if it is at least `min` (and above zero);
 /// returns whether it did.
 fn decrement_if_at_least(a: &AtomicU32, min: u32) -> bool {
@@ -125,17 +120,63 @@ fn decrement_if_at_least(a: &AtomicU32, min: u32) -> bool {
     }
 }
 
-/// In-links per vertex on one layer (CSR): the sources of links into `x`
-/// are `sources[offsets[x]..offsets[x + 1]]`.
-struct ReverseAdjacency {
+/// In-links per vertex on one layer (CSR over the layer's vertices): the
+/// sources of links into `x` are `sources[offsets[k]..offsets[k + 1]]`,
+/// where `k = local[x]` is `x`'s position among the layer's vertices.
+struct ReverseAdjacency<'a> {
+    local: &'a [u32],
     offsets: Vec<usize>,
     sources: Vec<u32>,
 }
 
-impl ReverseAdjacency {
+impl ReverseAdjacency<'_> {
     fn sources(&self, x: u32) -> &[u32] {
-        let x = x as usize;
-        &self.sources[self.offsets[x]..self.offsets[x + 1]]
+        let k = self.local[x as usize] as usize;
+        &self.sources[self.offsets[k]..self.offsets[k + 1]]
+    }
+}
+
+/// Per-vertex state of `repair_connectivity`, sized to the whole graph once
+/// and reset per layer only where the layer touched it, so a layer costs
+/// time in proportion to its own vertices.
+struct RepairScratch {
+    fwd: Vec<bool>,
+    bwd: Vec<bool>,
+    /// Tails known to have no room and no detour-backed link to spare.
+    saturated: Vec<bool>,
+    /// Position of each vertex among its layer's (`ReverseAdjacency`).
+    local: Vec<u32>,
+    /// Tarjan state (`cut_off_components`); `UNSEEN` when not yet visited.
+    index: Vec<u32>,
+    low: Vec<u32>,
+    on_stack: Vec<bool>,
+}
+
+const UNSEEN: u32 = u32::MAX;
+
+impl RepairScratch {
+    fn new(n: usize) -> Self {
+        Self {
+            fwd: vec![false; n],
+            bwd: vec![false; n],
+            saturated: vec![false; n],
+            local: vec![0; n],
+            index: vec![UNSEEN; n],
+            low: vec![0; n],
+            on_stack: vec![false; n],
+        }
+    }
+
+    /// Clear what a layer over `members` set (`local` and `low` need no
+    /// reset; `on_stack` is clear once `cut_off_components` returns).
+    fn reset(&mut self, members: &[u32]) {
+        for &v in members {
+            let v = v as usize;
+            self.fwd[v] = false;
+            self.bwd[v] = false;
+            self.saturated[v] = false;
+            self.index[v] = UNSEEN;
+        }
     }
 }
 
@@ -681,34 +722,47 @@ impl FlatHnswBuilder {
             .collect()
     }
 
-    /// In-links of every vertex on layer `depth`, as one flat array. Repairs
-    /// that add links afterwards need not update it: a new link always ends
-    /// at a vertex the backward walk has already marked.
-    fn reverse_adjacency(&self, depth: usize) -> ReverseAdjacency {
-        let n = self.levels.len();
-        let mut offsets = vec![0usize; n + 1];
-        let lists: Vec<_> = self.towers.iter().map(|t| t.lock().unwrap()).collect();
+    /// In-links of every vertex on layer `depth` (`members`, its vertices),
+    /// as one flat array. Repairs that add links afterwards need not update
+    /// it: a new link always ends at a vertex the backward walk has already
+    /// marked.
+    fn reverse_adjacency<'a>(
+        &self,
+        depth: usize,
+        members: &[u32],
+        local: &'a mut [u32],
+    ) -> ReverseAdjacency<'a> {
+        for (k, &v) in members.iter().enumerate() {
+            local[v as usize] = k as u32;
+        }
+        let len = members.len();
+        let mut offsets = vec![0usize; len + 1];
+        let lists: Vec<_> = members
+            .iter()
+            .map(|&v| self.towers[v as usize].lock().unwrap())
+            .collect();
         for tower in &lists {
-            if let Some(list) = tower.get(depth) {
-                for &(j, _) in list {
-                    offsets[j as usize + 1] += 1;
-                }
+            for &(j, _) in &tower[depth] {
+                offsets[local[j as usize] as usize + 1] += 1;
             }
         }
-        for i in 0..n {
-            offsets[i + 1] += offsets[i];
+        for k in 0..len {
+            offsets[k + 1] += offsets[k];
         }
         let mut fill = offsets.clone();
-        let mut sources = vec![0u32; offsets[n]];
-        for (i, tower) in lists.iter().enumerate() {
-            if let Some(list) = tower.get(depth) {
-                for &(j, _) in list {
-                    sources[fill[j as usize]] = i as u32;
-                    fill[j as usize] += 1;
-                }
+        let mut sources = vec![0u32; offsets[len]];
+        for (tower, &v) in lists.iter().zip(members) {
+            for &(j, _) in &tower[depth] {
+                let t = local[j as usize] as usize;
+                sources[fill[t]] = v;
+                fill[t] += 1;
             }
         }
-        ReverseAdjacency { offsets, sources }
+        ReverseAdjacency {
+            local,
+            offsets,
+            sources,
+        }
     }
 
     /// Mark everything reachable from `from` on layer `depth` (following
@@ -718,7 +772,7 @@ impl FlatHnswBuilder {
         &self,
         from: u32,
         depth: usize,
-        rev: Option<&ReverseAdjacency>,
+        rev: Option<&ReverseAdjacency<'_>>,
         seen: &mut [bool],
         stack: &mut Vec<u32>,
         mut fresh: Option<&mut Vec<u32>>,
@@ -755,24 +809,88 @@ impl FlatHnswBuilder {
         }
     }
 
-    /// Up to `limit` vertices reachable from `from` on layer `depth`
-    /// (`from` first), in breadth-first order.
-    fn reachable_prefix(&self, from: u32, depth: usize, limit: usize) -> Vec<u32> {
-        let mut out = vec![from];
-        let mut seen: FxHashSet<u32> = FxHashSet::default();
-        seen.insert(from);
-        let mut k = 0;
-        while k < out.len() && out.len() < limit {
-            let x = out[k];
-            k += 1;
-            let tower = self.towers[x as usize].lock().unwrap();
-            for &(y, _) in &tower[depth] {
-                if out.len() < limit && seen.insert(y) {
-                    out.push(y);
+    /// Strongly connected components of the vertices of layer `depth`
+    /// (`members`) that cannot reach the entry point (`!s.bwd`), in Tarjan's
+    /// order: a component comes after every component it reaches, so sinks
+    /// come first. Such a vertex links only to others of its kind (a link to
+    /// one that reaches the entry point would make it reach it too). Linear
+    /// in the layer's vertices and links.
+    fn cut_off_components(
+        &self,
+        depth: usize,
+        members: &[u32],
+        s: &mut RepairScratch,
+    ) -> Vec<Vec<u32>> {
+        let RepairScratch {
+            bwd,
+            index,
+            low,
+            on_stack,
+            ..
+        } = s;
+        let mut stack: Vec<u32> = vec![];
+        // (vertex, position of the next out-link to follow)
+        let mut frames: Vec<(u32, usize)> = vec![];
+        let mut next = 0u32;
+        let mut comps = vec![];
+        let out_link = |v: u32, i: usize| {
+            self.towers[v as usize].lock().unwrap()[depth]
+                .get(i)
+                .map(|e| e.0)
+        };
+        for &root in members {
+            let root = root as usize;
+            if bwd[root] || index[root] != UNSEEN {
+                continue;
+            }
+            index[root] = next;
+            low[root] = next;
+            next += 1;
+            stack.push(root as u32);
+            on_stack[root] = true;
+            frames.push((root as u32, 0));
+            while let Some(&(v, i)) = frames.last() {
+                let vi = v as usize;
+                match out_link(v, i) {
+                    Some(w) => {
+                        frames.last_mut().unwrap().1 += 1;
+                        let wi = w as usize;
+                        if bwd[wi] {
+                            continue;
+                        }
+                        if index[wi] == UNSEEN {
+                            index[wi] = next;
+                            low[wi] = next;
+                            next += 1;
+                            stack.push(w);
+                            on_stack[wi] = true;
+                            frames.push((w, 0));
+                        } else if on_stack[wi] {
+                            low[vi] = low[vi].min(index[wi]);
+                        }
+                    }
+                    None => {
+                        frames.pop();
+                        if let Some(&(p, _)) = frames.last() {
+                            low[p as usize] = low[p as usize].min(low[vi]);
+                        }
+                        if low[vi] == index[vi] {
+                            let mut comp = vec![];
+                            loop {
+                                let w = stack.pop().expect("v is on the stack");
+                                on_stack[w as usize] = false;
+                                comp.push(w);
+                                if w == v {
+                                    break;
+                                }
+                            }
+                            comps.push(comp);
+                        }
+                    }
                 }
             }
         }
-        out
+        comps
     }
 
     /// Add `from -> to` on layer `depth` without exceeding `cap` and without
@@ -812,13 +930,26 @@ impl FlatHnswBuilder {
         }
     }
 
-    /// Link partners for `u` on layer `depth`, nearest first: a beam search
-    /// from the entry point at `ef_construction`, so every result is
-    /// reachable from it on this layer.
-    fn link_candidates(&self, u: u32, ep: u32, depth: usize, bufs: &mut SearchBuffers) -> Vec<u32> {
+    /// Link partners for `u` on layer `depth`, nearest first: a greedy
+    /// descent from the entry point (on layer `top`) through the layers above,
+    /// then a beam search at `ef_construction` on this one, as an insertion
+    /// does. The cost does not grow with the layer the way a beam search
+    /// started at the entry point does. Results need not be reachable from
+    /// the entry point; callers filter.
+    fn link_candidates(
+        &self,
+        u: u32,
+        (ep, top): (u32, i64),
+        depth: usize,
+        bufs: &mut SearchBuffers,
+    ) -> Vec<u32> {
+        let level = -(depth as i64);
         bufs.found.clear();
         bufs.found.push(ep, OrderedFloat(self.dist(u, ep)));
-        self.search_level(u, self.ef_construction.max(1), -(depth as i64), bufs);
+        for upper in top..level {
+            self.search_level(u, 1, upper, bufs);
+        }
+        self.search_level(u, self.ef_construction.max(1), level, bufs);
         let mut cands: Vec<(u32, f64)> = bufs
             .found
             .iter()
@@ -845,10 +976,12 @@ impl FlatHnswBuilder {
     /// Every edge added respects the degree cap, and every edge replaced has
     /// a 2-hop detour, so a repair never undoes another. A link fails when
     /// every candidate tail is at its cap with no detour-backed link to
-    /// spare. Such a tail is remembered for the rest of the layer, which
-    /// keeps the pass near-linear when many links fail. Failures are common
-    /// on upper layers at `m = 2` (cap 2) and on upper layers over many
-    /// identical vectors, where they cost descent quality only. On layer 0
+    /// spare. Such a tail is remembered for the rest of the layer, so each
+    /// vertex fails as a tail at most once per layer and the pass stays
+    /// linear when many links fail. Layers are repaired top first, so the
+    /// descent that picks link partners runs over repaired layers. Failures
+    /// are common on upper layers at `m = 2` (cap 2) and on upper layers over
+    /// many identical vectors, where they cost descent quality only. On layer 0
     /// (cap `2m`) the tests have not seen one, but a saturated structure with
     /// no detours (e.g. a complete bipartite block at the cap) would defeat
     /// it. Returns the edges added and the links attempted.
@@ -856,20 +989,26 @@ impl FlatHnswBuilder {
         let Some((ep, top)) = *self.entry.read().unwrap() else {
             return (0, 0);
         };
-        let n = self.levels.len();
+        let max_depth = depth_of(top);
+        // members[d]: the vertices on layer `d`, in id order.
+        let mut members: Vec<Vec<u32>> = vec![vec![]; max_depth + 1];
+        for (i, &level) in self.levels.iter().enumerate() {
+            for layer in &mut members[..=depth_of(level).min(max_depth)] {
+                layer.push(i as u32);
+            }
+        }
+        let mut s = RepairScratch::new(self.levels.len());
         let mut bufs = SearchBuffers::default();
         let mut stack = vec![];
         let mut fresh = vec![];
         let mut added = 0;
         let attempts = std::cell::Cell::new(0usize);
-        for depth in 0..=depth_of(top) {
+        for depth in (0..=max_depth).rev() {
             let cap = if depth == 0 { self.m_max0 } else { self.m_max };
-            let on_layer = |i: usize| depth_of(self.levels[i]) >= depth;
-            // Tails known to have no room and no detour-backed link to spare.
-            // Whether a tail can take a link does not depend on the link's
-            // head, so one failure rules it out for the layer (conservatively:
-            // a later repair could give it a detour).
-            let mut saturated = vec![false; n];
+            let members = &members[depth];
+            // `s.saturated`: whether a tail can take a link does not depend
+            // on the link's head, so one failure rules it out for the layer
+            // (conservatively: a later repair could give it a detour).
             let try_tail = |from: u32, to: u32, saturated: &mut [bool]| {
                 if saturated[from as usize] {
                     return false;
@@ -884,71 +1023,76 @@ impl FlatHnswBuilder {
 
             // Forward: link each unreachable vertex from the nearest reachable
             // vertex that can take a link, else from any that can.
-            let mut fwd = vec![false; n];
-            self.mark_reachable(ep, depth, None, &mut fwd, &mut stack, Some(&mut fresh));
+            self.mark_reachable(ep, depth, None, &mut s.fwd, &mut stack, Some(&mut fresh));
             // Reachable tails not yet known to be saturated: the fallback,
             // consumed front to back, so each tail fails at most once.
             let mut usable: std::collections::VecDeque<u32> = fresh.drain(..).collect();
-            for u in 0..n {
-                if !on_layer(u) || fwd[u] {
+            for &u in members {
+                if s.fwd[u as usize] {
                     continue;
                 }
-                let u = u as u32;
                 if usable.is_empty() {
                     // Every reachable vertex is saturated: nothing can link u.
                     continue;
                 }
                 let mut linked = self
-                    .link_candidates(u, ep, depth, &mut bufs)
+                    .link_candidates(u, (ep, top), depth, &mut bufs)
                     .into_iter()
-                    .any(|r| fwd[r as usize] && try_tail(r, u, &mut saturated));
+                    .any(|r| s.fwd[r as usize] && try_tail(r, u, &mut s.saturated));
                 while !linked {
                     let Some(&r) = usable.front() else {
                         break;
                     };
-                    if try_tail(r, u, &mut saturated) {
+                    if try_tail(r, u, &mut s.saturated) {
                         linked = true;
                     } else {
                         usable.pop_front();
                     }
                 }
                 if linked {
-                    self.mark_reachable(u, depth, None, &mut fwd, &mut stack, Some(&mut fresh));
+                    self.mark_reachable(u, depth, None, &mut s.fwd, &mut stack, Some(&mut fresh));
                     usable.extend(fresh.drain(..));
                     added += 1;
                 }
             }
 
-            // Backward: link each vertex that cannot reach the entry point to
-            // the nearest one that can (else to the entry point itself). Its
-            // own list may be full of links it cannot spare; then any vertex
-            // it reaches (none of which reach the entry point either) can
-            // carry the link instead.
-            let rev = self.reverse_adjacency(depth);
-            let mut bwd = vec![false; n];
-            self.mark_reachable(ep, depth, Some(&rev), &mut bwd, &mut stack, None);
-            for u in 0..n {
-                if !on_layer(u) || bwd[u] {
-                    continue;
-                }
-                let u = u as u32;
-                let sources = self.reachable_prefix(u, depth, MAX_BACKWARD_SOURCES);
-                if sources.iter().all(|&x| saturated[x as usize]) {
-                    continue;
-                }
-                let target = self
-                    .link_candidates(u, ep, depth, &mut bufs)
-                    .into_iter()
-                    .find(|&r| bwd[r as usize])
-                    .unwrap_or(ep);
-                if let Some(x) = sources
-                    .into_iter()
-                    .find(|&x| try_tail(x, target, &mut saturated))
-                {
-                    self.mark_reachable(x, depth, Some(&rev), &mut bwd, &mut stack, None);
-                    added += 1;
+            // Backward: the vertices that cannot reach the entry point each
+            // reach a sink among their strongly connected components. Visit
+            // the components sinks first; give each one not yet fixed by a
+            // component it reaches a link from one of its own vertices to the
+            // vertex nearest that one that reaches the entry point (else to
+            // the entry point itself). By the time a component is visited,
+            // every component it reaches has had each of its vertices tried
+            // as a tail, so its own are the only ones left.
+            let mut local = std::mem::take(&mut s.local);
+            {
+                let rev = self.reverse_adjacency(depth, members, &mut local);
+                self.mark_reachable(ep, depth, Some(&rev), &mut s.bwd, &mut stack, None);
+                for comp in self.cut_off_components(depth, members, &mut s) {
+                    // A link from one vertex of a component lets all of it
+                    // reach the entry point, so `bwd` is uniform within one.
+                    if s.bwd[comp[0] as usize] {
+                        continue;
+                    }
+                    let Some(&first) = comp.iter().find(|&&x| !s.saturated[x as usize]) else {
+                        continue;
+                    };
+                    let target = self
+                        .link_candidates(first, (ep, top), depth, &mut bufs)
+                        .into_iter()
+                        .find(|&r| s.bwd[r as usize])
+                        .unwrap_or(ep);
+                    if let Some(x) = comp
+                        .into_iter()
+                        .find(|&x| try_tail(x, target, &mut s.saturated))
+                    {
+                        self.mark_reachable(x, depth, Some(&rev), &mut s.bwd, &mut stack, None);
+                        added += 1;
+                    }
                 }
             }
+            s.local = local;
+            s.reset(members);
         }
         (added, attempts.get())
     }
@@ -1228,9 +1372,15 @@ mod tests {
     /// Repair-pass scaling on the inputs that used to make it quadratic:
     /// random vectors at `m = 2` (upper-layer repairs fail) and identical
     /// vectors at `m = 16` (every list saturates). Prints insertion and
-    /// repair time and what stays unreachable; fails if repair time grows
-    /// more than 8x for 4x the vectors (linear is 4x, quadratic 16x). Run in
-    /// release with `--ignored --nocapture`.
+    /// repair time and what stays unreachable. Fails if, over any 4x step in
+    /// the vectors, repair time grows 8x or more and also at least twice as
+    /// fast as insertion time (linear is 4x, quadratic 16x). Insertion is the
+    /// yardstick because a larger graph also makes every memory access
+    /// slower: on a loaded 12-core host insertion itself grew 6-7x from 40,000
+    /// to 160,000 vectors. Each time is the best of two builds, floored at
+    /// 20 ms, since one build's repair at 10,000-40,000 vectors takes only
+    /// milliseconds and a load spike can double it. Run in release with
+    /// `--ignored --nocapture`.
     #[test]
     #[ignore]
     fn probe_repair_scaling() {
@@ -1243,28 +1393,42 @@ mod tests {
         ] {
             let man = manifest(m, 8, HnswDistance::L2);
             let mut repair = vec![];
-            for n in [10_000usize, 40_000] {
-                let vecs = if identical {
-                    vec![vec![0.5f32; 8]; n]
-                } else {
-                    random_vecs(&mut rng, n, 8)
-                };
-                let start = std::time::Instant::now();
-                let g = build(&man, &vecs, threads);
-                let total = start.elapsed();
-                let layers = connectivity(&g);
-                eprintln!(
-                    "{label} n={n}: insert {:.2}s repair {:.2}s ({} edges, {} attempts); per \
-                     layer (top first) (vertices, unreachable, cannot reach ep): {layers:?}",
-                    (total - g.repair_elapsed).as_secs_f64(),
-                    g.repair_elapsed.as_secs_f64(),
-                    g.repaired_edges,
-                    g.repair_attempts,
-                );
-                repair.push(g.repair_elapsed.as_secs_f64().max(0.01));
+            let mut insert = vec![];
+            for n in [10_000usize, 40_000, 160_000] {
+                let (mut best_repair, mut best_insert) = (f64::MAX, f64::MAX);
+                for _ in 0..2 {
+                    let vecs = if identical {
+                        vec![vec![0.5f32; 8]; n]
+                    } else {
+                        random_vecs(&mut rng, n, 8)
+                    };
+                    let start = std::time::Instant::now();
+                    let g = build(&man, &vecs, threads);
+                    let total = start.elapsed();
+                    let layers = connectivity(&g);
+                    eprintln!(
+                        "{label} n={n}: insert {:.2}s repair {:.3}s ({} edges, {} attempts); \
+                         per layer (top first) (vertices, unreachable, cannot reach ep): \
+                         {layers:?}",
+                        (total - g.repair_elapsed).as_secs_f64(),
+                        g.repair_elapsed.as_secs_f64(),
+                        g.repaired_edges,
+                        g.repair_attempts,
+                    );
+                    best_repair = best_repair.min(g.repair_elapsed.as_secs_f64());
+                    best_insert = best_insert.min((total - g.repair_elapsed).as_secs_f64());
+                }
+                repair.push(best_repair.max(0.02));
+                insert.push(best_insert.max(0.02));
             }
-            if repair[1] / repair[0] >= 8.0 {
-                failures.push(format!("{label}: {:.1}x", repair[1] / repair[0]));
+            for k in 1..repair.len() {
+                let grew = repair[k] / repair[k - 1];
+                let build_grew = insert[k] / insert[k - 1];
+                if grew >= 8.0 && grew >= 2.0 * build_grew {
+                    failures.push(format!(
+                        "{label} step {k}: repair {grew:.1}x, insertion {build_grew:.1}x"
+                    ));
+                }
             }
         }
         assert!(

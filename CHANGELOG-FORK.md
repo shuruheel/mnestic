@@ -57,8 +57,12 @@ provenance and licensing.
   3.44 s → 3.79 s, recall@10 at `ef: 128` 0.573 → 0.626. Upper-layer
   repairs often fail at `m: 2` (degree cap 2) and over many identical
   vectors; that costs descent quality, not layer-0 reachability. A tail that
-  cannot take a link is skipped for the rest of its layer, so the pass stays
-  near-linear when repairs fail en masse. `runtime/hnsw_build.rs`; guarded by
+  cannot take a link is skipped for the rest of its layer, vertices that
+  cannot reach the entry point are handled per strongly connected component
+  (sinks first), and each layer costs time in proportion to its own vertices,
+  so the pass stays linear when repairs fail en masse (random vectors at
+  `m: 2`: 0.26 s of repair for 160,000 vectors against 6.8 s of insertion).
+  `runtime/hnsw_build.rs`; guarded by
   `hnsw_build::tests::bulk_build_is_strongly_connected_at_small_m`,
   `hnsw_build::tests::repair_work_is_linear` and
   `hnsw::verify::tests::bulk_build_reaches_every_row_at_small_m`.
