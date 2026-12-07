@@ -867,7 +867,7 @@ mod tests {
             assert_eq!(r1_after.unreachable_from_ep, 0);
         }
 
-        // Verify unknown layout_version = 3 fails loudly on read, write, and reindex.
+        // Verify an unknown layout_version (4: 3 is a deferred v2 index on disk) fails loudly on read, write, and reindex.
         let db = DbInstance::new("mem", "", "").unwrap();
         run(&db, ":create bad { id: Int => v: <F32; 4> }");
         {
@@ -878,7 +878,7 @@ mod tests {
                  distance: L2, ef_construction: 16 }",
             );
         }
-        // Mutate persisted manifest to layout_version = 3 directly.
+        // Mutate persisted manifest to layout_version = 4 directly.
         if let DbInstance::Mem(inner) = &db {
             use crate::data::tuple::TupleT;
             use crate::runtime::relation::RelationId;
@@ -887,7 +887,7 @@ mod tests {
 
             let mut tx = inner.transact_write().unwrap();
             let mut rel = tx.get_relation("bad", true).unwrap();
-            rel.hnsw_indices.get_mut("idx").unwrap().1.layout_version = 3;
+            rel.hnsw_indices.get_mut("idx").unwrap().1.layout_version = 4;
             let k = vec![DataValue::from("bad")].encode_as_key(RelationId::SYSTEM);
             let mut v = vec![];
             rel.serialize(&mut Serializer::new(&mut v).with_struct_map())
@@ -904,7 +904,7 @@ mod tests {
             .unwrap_err();
         assert!(read_err
             .to_string()
-            .contains("unsupported HNSW layout version 3"));
+            .contains("unsupported HNSW layout version 4"));
 
         let write_err = db
             .run_script(
@@ -914,7 +914,7 @@ mod tests {
             )
             .unwrap_err();
         assert!(
-            format!("{write_err:?}").contains("unsupported HNSW layout version 3"),
+            format!("{write_err:?}").contains("unsupported HNSW layout version 4"),
             "unexpected write_err: {write_err:?}"
         );
 
@@ -927,7 +927,7 @@ mod tests {
             .unwrap_err();
         assert!(reindex_err
             .to_string()
-            .contains("unsupported HNSW layout version 3"));
+            .contains("unsupported HNSW layout version 4"));
     }
 
     #[test]

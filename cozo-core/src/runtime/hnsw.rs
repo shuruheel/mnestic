@@ -32,6 +32,9 @@ use std::collections::BTreeMap;
 
 pub(crate) const HNSW_LAYOUT_V1: u8 = 1;
 pub(crate) const HNSW_LAYOUT_V2: u8 = 2;
+/// On-disk layout number of a layout-v2 index with deferred maintenance.
+/// Never seen in memory: see [`HnswIndexManifest`].
+pub(crate) const HNSW_LAYOUT_V2_DEFERRED: u8 = 3;
 
 fn default_hnsw_layout_v1() -> u8 {
     HNSW_LAYOUT_V1
@@ -108,7 +111,13 @@ pub(crate) fn default_new_hnsw_layout_version() -> u8 {
     explicit_new_hnsw_layout_version().unwrap_or(HNSW_LAYOUT_V2)
 }
 
+/// In memory a deferred index is a layout-v2 index (`layout_version == 2`,
+/// `deferred_maintenance == true`). On disk it is written as layout
+/// [`HNSW_LAYOUT_V2_DEFERRED`] so that an engine without deferred
+/// maintenance (0.21.0 and earlier, which refuse any layout above 2) fails
+/// loudly instead of reading the index without its PENDING records.
 #[derive(Debug, Clone, PartialEq, serde_derive::Serialize, serde_derive::Deserialize)]
+#[serde(into = "HnswIndexManifestRepr", from = "HnswIndexManifestRepr")]
 pub(crate) struct HnswIndexManifest {
     pub(crate) base_relation: SmartString<LazyCompact>,
     pub(crate) index_name: SmartString<LazyCompact>,
@@ -140,6 +149,102 @@ pub(crate) struct HnswIndexManifest {
     /// MUST stay trailing after `deferred_maintenance` (persisted-struct rule).
     #[serde(default)]
     pub(crate) pending_cap: u32,
+}
+
+/// The persisted form of [`HnswIndexManifest`]: the same fields in the same
+/// order (so the encoding is unchanged for every non-deferred index), with a
+/// deferred index's layout written as [`HNSW_LAYOUT_V2_DEFERRED`].
+#[derive(serde_derive::Serialize, serde_derive::Deserialize)]
+struct HnswIndexManifestRepr {
+    pub(crate) base_relation: SmartString<LazyCompact>,
+    pub(crate) index_name: SmartString<LazyCompact>,
+    pub(crate) vec_dim: usize,
+    pub(crate) dtype: VecElementType,
+    pub(crate) vec_fields: Vec<usize>,
+    pub(crate) distance: HnswDistance,
+    pub(crate) ef_construction: usize,
+    pub(crate) m_neighbours: usize,
+    pub(crate) m_max: usize,
+    pub(crate) m_max0: usize,
+    pub(crate) level_multiplier: f64,
+    pub(crate) index_filter: Option<String>,
+    pub(crate) extend_candidates: bool,
+    pub(crate) keep_pruned_connections: bool,
+    /// On-disk graph layout version (1 = per-edge rows, 2 = packed vertex + exact REV rows).
+    ///
+    /// MUST stay the LAST field: legacy pre-`with_struct_map` catalogs serialize
+    /// structs as positional MessagePack arrays, where `#[serde(default)]` only
+    /// rescues a missing trailing element (see `RelationHandle::tt_gc_floor`).
+    #[serde(default = "default_hnsw_layout_v1")]
+    pub(crate) layout_version: u8,
+    /// Opt-in deferred HNSW maintenance (W4 / D6). Off by default.
+    /// MUST stay trailing after `layout_version` (persisted-struct rule).
+    #[serde(default)]
+    pub(crate) deferred_maintenance: bool,
+    /// Maximum pending base-row records before writers fall back synchronously.
+    /// Ignored (treated as 0) when `deferred_maintenance == false`.
+    /// MUST stay trailing after `deferred_maintenance` (persisted-struct rule).
+    #[serde(default)]
+    pub(crate) pending_cap: u32,
+}
+
+impl From<HnswIndexManifest> for HnswIndexManifestRepr {
+    fn from(m: HnswIndexManifest) -> Self {
+        let layout_version = if m.deferred_maintenance && m.layout_version == HNSW_LAYOUT_V2 {
+            HNSW_LAYOUT_V2_DEFERRED
+        } else {
+            m.layout_version
+        };
+        HnswIndexManifestRepr {
+            base_relation: m.base_relation,
+            index_name: m.index_name,
+            vec_dim: m.vec_dim,
+            dtype: m.dtype,
+            vec_fields: m.vec_fields,
+            distance: m.distance,
+            ef_construction: m.ef_construction,
+            m_neighbours: m.m_neighbours,
+            m_max: m.m_max,
+            m_max0: m.m_max0,
+            level_multiplier: m.level_multiplier,
+            index_filter: m.index_filter,
+            extend_candidates: m.extend_candidates,
+            keep_pruned_connections: m.keep_pruned_connections,
+            layout_version,
+            deferred_maintenance: m.deferred_maintenance,
+            pending_cap: m.pending_cap,
+        }
+    }
+}
+
+impl From<HnswIndexManifestRepr> for HnswIndexManifest {
+    fn from(r: HnswIndexManifestRepr) -> Self {
+        let (layout_version, deferred_maintenance) =
+            if r.layout_version == HNSW_LAYOUT_V2_DEFERRED {
+                (HNSW_LAYOUT_V2, true)
+            } else {
+                (r.layout_version, r.deferred_maintenance)
+            };
+        HnswIndexManifest {
+            base_relation: r.base_relation,
+            index_name: r.index_name,
+            vec_dim: r.vec_dim,
+            dtype: r.dtype,
+            vec_fields: r.vec_fields,
+            distance: r.distance,
+            ef_construction: r.ef_construction,
+            m_neighbours: r.m_neighbours,
+            m_max: r.m_max,
+            m_max0: r.m_max0,
+            level_multiplier: r.level_multiplier,
+            index_filter: r.index_filter,
+            extend_candidates: r.extend_candidates,
+            keep_pruned_connections: r.keep_pruned_connections,
+            layout_version,
+            deferred_maintenance,
+            pending_cap: r.pending_cap,
+        }
+    }
 }
 
 impl HnswIndexManifest {

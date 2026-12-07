@@ -9,7 +9,9 @@
 //! Acceptance tests for Mnestic W4 (D6: Optional Deferred HNSW Maintenance).
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::sync::{Arc, Barrier};
+use std::sync::Arc;
+#[cfg(feature = "storage-rocksdb")]
+use std::sync::Barrier;
 
 use rand::rngs::StdRng;
 use rand::{Rng, SeedableRng};
@@ -772,4 +774,325 @@ fn deferred_rocksdb_reopen_and_concurrent_writers_plain_and_txtime() {
     assert_eq!(rep_tt.pending_records, 0);
     assert_eq!(rep_tt.layer0_vertices, 60);
     assert_eq!(rep_tt.bottom_layer_orphans, 0);
+}
+
+// ---- review: drain lock-order inversion on single-writer backends ----
+fn review_tt_drain_deadlock_on(engine: &str, path: &str) {
+    use std::sync::mpsc;
+    let db = Arc::new(DbInstance::new(engine, path, Default::default()).unwrap());
+    db.set_hnsw_deferred_upkeep(false);
+    run(&db, ":create dl { id: Int, tt: TxTime => v: <F32; 4> }");
+    run(
+        &db,
+        "::hnsw create dl:idx { dim: 4, dtype: F32, fields: [v], distance: L2, m: 8, ef_construction: 20, deferred_maintenance: true, pending_cap: 64 }",
+    );
+    let (done_tx, done_rx) = mpsc::channel::<&'static str>();
+    let progress = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    for t in 0..2i64 {
+        let db_c = db.clone();
+        let d = done_tx.clone();
+        let pr = progress.clone();
+        std::thread::spawn(move || {
+            let mut rng = StdRng::seed_from_u64(7 + t as u64);
+            for i in 0..3000i64 {
+                let mut p = BTreeMap::new();
+                p.insert("id".to_string(), DataValue::from(t * 1000 + (i % 20)));
+                p.insert("v".to_string(), vec_dv(&rand_vec(&mut rng, 4)));
+                db_c.run_script(
+                    "?[id, v] <- [[$id, vec($v)]] :put dl { id => v }",
+                    p,
+                    ScriptMutability::Mutable,
+                )
+                .unwrap();
+                pr.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            }
+            let _ = d.send("writer");
+        });
+    }
+    {
+        let db_c = db.clone();
+        let d = done_tx.clone();
+        std::thread::spawn(move || {
+            for _ in 0..3000 {
+                if std::env::var("REVIEW_NO_DRAIN").is_ok() {
+                    continue;
+                }
+                db_c.drain_hnsw_pending(Some(8)).unwrap();
+            }
+            let _ = d.send("drainer");
+        });
+    }
+    for _ in 0..3 {
+        let who = match done_rx.recv_timeout(std::time::Duration::from_secs(30)) {
+            Ok(w) => w,
+            Err(_) => {
+                let a = progress.load(std::sync::atomic::Ordering::Relaxed);
+                std::thread::sleep(std::time::Duration::from_secs(10));
+                let b = progress.load(std::sync::atomic::Ordering::Relaxed);
+                panic!("deadlock: writer commits stuck at {a} -> {b} over 10 s (of 6000)");
+            }
+        };
+        eprintln!("{who} finished");
+    }
+}
+
+#[test]
+fn review_tt_drain_deadlock_mem() {
+    review_tt_drain_deadlock_on("mem", "");
+}
+
+#[test]
+fn review_tt_drain_deadlock_sqlite() {
+    let dir = tempfile::tempdir().unwrap();
+    let p = dir.path().join("db.sqlite");
+    review_tt_drain_deadlock_on("sqlite", p.to_str().unwrap());
+}
+
+#[cfg(feature = "storage-rocksdb")]
+#[test]
+fn review_rocks_single_writer_vs_drain() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let dir = tempfile::tempdir().unwrap();
+    let db = Arc::new(
+        DbInstance::new("rocksdb", dir.path().to_str().unwrap(), Default::default()).unwrap(),
+    );
+    db.set_hnsw_deferred_upkeep(false);
+    run(&db, ":create sw { id: Int => v: <F32; 8> }");
+    run(
+        &db,
+        "::hnsw create sw:idx { dim: 8, dtype: F32, fields: [v], distance: Cosine, m: 8, ef_construction: 20, deferred_maintenance: true, pending_cap: 64 }",
+    );
+    // seed a graph
+    let mut rng = StdRng::seed_from_u64(1);
+    for id in 0..200i64 {
+        let mut p = BTreeMap::new();
+        p.insert("id".to_string(), DataValue::from(id));
+        p.insert("v".to_string(), vec_dv(&rand_vec(&mut rng, 8)));
+        run_params(&db, "?[id, v] <- [[$id, vec($v)]] :put sw { id => v }", p);
+    }
+    db.drain_hnsw_pending(None).unwrap();
+    let stop = Arc::new(AtomicBool::new(false));
+    let writer = {
+        let db_c = db.clone();
+        let stop = stop.clone();
+        std::thread::spawn(move || {
+            let mut rng = StdRng::seed_from_u64(2);
+            let mut errs: Vec<String> = vec![];
+            for i in 0..3000i64 {
+                let id = rng.gen_range(0..200i64);
+                let res = if i % 4 == 3 {
+                    db_c.run_script(
+                        &format!("?[id] <- [[{id}]] :rm sw {{ id }}"),
+                        Default::default(),
+                        ScriptMutability::Mutable,
+                    )
+                } else {
+                    let mut p = BTreeMap::new();
+                    p.insert("id".to_string(), DataValue::from(id));
+                    p.insert("v".to_string(), vec_dv(&rand_vec(&mut rng, 8)));
+                    db_c.run_script(
+                        "?[id, v] <- [[$id, vec($v)]] :put sw { id => v }",
+                        p,
+                        ScriptMutability::Mutable,
+                    )
+                };
+                if let Err(e) = res {
+                    errs.push(format!("{e:?}"));
+                }
+            }
+            stop.store(true, Ordering::Release);
+            errs
+        })
+    };
+    let drainer = {
+        let db_c = db.clone();
+        let stop = stop.clone();
+        std::thread::spawn(move || {
+            let mut errs: Vec<String> = vec![];
+            let mut n = 0usize;
+            while !stop.load(Ordering::Acquire) {
+                match db_c.drain_hnsw_pending(Some(16)) {
+                    Ok(k) => n += k,
+                    Err(e) => errs.push(format!("{e:?}")),
+                }
+            }
+            (n, errs)
+        })
+    };
+    let werrs = writer.join().unwrap();
+    let (drained, derrs) = drainer.join().unwrap();
+    eprintln!(
+        "single writer errors: {} (of 3000), drained {drained}, drain errors {}",
+        werrs.len(),
+        derrs.len()
+    );
+    eprintln!(
+        "writer errs: busy {} timeout {} other {}",
+        werrs.iter().filter(|e| e.contains("Busy")).count(),
+        werrs.iter().filter(|e| e.contains("TimedOut")).count(),
+        werrs
+            .iter()
+            .filter(|e| !e.contains("Busy") && !e.contains("TimedOut"))
+            .count()
+    );
+    if let Some(e) = werrs.first() {
+        eprintln!("first writer error: {}", &e[..e.len().min(400)]);
+    }
+    if let Some(e) = derrs.first() {
+        eprintln!("first drain error: {}", &e[..e.len().min(400)]);
+    }
+    let approx = index_approx_pending(&db, "sw", "idx");
+    let on_disk = verify_index(&db, "sw", "idx").pending_records;
+    eprintln!("approx_pending {approx:?} on-disk pending {on_disk}");
+    db.drain_hnsw_pending(None).unwrap();
+    let rep = verify_index(&db, "sw", "idx");
+    eprintln!(
+        "after full drain: pending {} approx {:?}",
+        rep.pending_records,
+        index_approx_pending(&db, "sw", "idx")
+    );
+    assert!(
+        werrs.is_empty(),
+        "a lone writer failed {} times because of the drain",
+        werrs.len()
+    );
+    assert!(
+        derrs.is_empty(),
+        "drain failed with non-conflict errors {} times",
+        derrs.len()
+    );
+}
+
+// ---- review: a pending row whose vector equals its graph vertex is never re-linked ----
+fn review_orphan_case(deferred: bool) -> (HnswVerifyReport, Vec<i64>, usize) {
+    let db = DbInstance::new("mem", "", Default::default()).unwrap();
+    db.set_hnsw_deferred_upkeep(false);
+    run(&db, ":create og { id: Int => v: <F32; 8> }");
+    let opts = if deferred {
+        ", deferred_maintenance: true, pending_cap: 512"
+    } else {
+        ""
+    };
+    run(
+        &db,
+        &format!("::hnsw create og:idx {{ dim: 8, dtype: F32, fields: [v], distance: L2, m: 4, ef_construction: 16{opts} }}"),
+    );
+    let mut rng = StdRng::seed_from_u64(42);
+    let mut vecs = vec![];
+    for id in 0..80i64 {
+        let v = rand_vec(&mut rng, 8);
+        let mut p = BTreeMap::new();
+        p.insert("id".to_string(), DataValue::from(id));
+        p.insert("v".to_string(), vec_dv(&v));
+        run_params(&db, "?[id, v] <- [[$id, vec($v)]] :put og { id => v }", p);
+        vecs.push(v);
+    }
+    db.drain_hnsw_pending(None).unwrap();
+    let u = 7i64;
+    let ins = run(
+        &db,
+        &format!("?[fr] := *og:idx{{layer: 0, fr_id: fr, to_id: to}}, to == {u}, fr != {u}"),
+    );
+    let in_nbrs: Vec<i64> = ins.rows.iter().map(|r| r[0].get_int().unwrap()).collect();
+    // u: v -> v' -> v (net: same vector, but a PENDING Upsert under deferred maintenance)
+    for v in [rand_vec(&mut rng, 8), vecs[u as usize].clone()] {
+        let mut p = BTreeMap::new();
+        p.insert("id".to_string(), DataValue::from(u));
+        p.insert("v".to_string(), vec_dv(&v));
+        run_params(&db, "?[id, v] <- [[$id, vec($v)]] :put og { id => v }", p);
+    }
+    for x in &in_nbrs {
+        run(&db, &format!("?[id] <- [[{x}]] :rm og {{ id }}"));
+    }
+    db.drain_hnsw_pending(None).unwrap();
+    let rep = verify_index(&db, "og", "idx");
+    let ins_after = run(
+        &db,
+        &format!("?[fr] := *og:idx{{layer: 0, fr_id: fr, to_id: to}}, to == {u}, fr != {u}"),
+    );
+    let found = knn_ids(&db, "og", "idx", &vecs[u as usize], 1, 8);
+    (rep, found, ins_after.rows.len())
+}
+
+#[test]
+#[ignore = "red until the suppressed-vertex redesign lands (W4 review finding)"]
+fn review_pending_same_vector_orphan() {
+    let (rep_sync, found_sync, in_sync) = review_orphan_case(false);
+    let (rep_def, found_def, in_def) = review_orphan_case(true);
+    eprintln!(
+        "sync: orphans {} unreachable {} in-degree(u) {in_sync} self-search {found_sync:?}",
+        rep_sync.bottom_layer_orphans, rep_sync.unreachable_from_ep
+    );
+    eprintln!(
+        "deferred: orphans {} unreachable {} in-degree(u) {in_def} self-search {found_def:?}",
+        rep_def.bottom_layer_orphans, rep_def.unreachable_from_ep
+    );
+    assert_eq!(rep_def.bottom_layer_orphans, rep_sync.bottom_layer_orphans);
+    assert_eq!(found_def, vec![7]);
+}
+
+/// A deferred index is persisted as layout 3. Engines without deferred
+/// maintenance refuse it loudly (0.21.0 rejects any layout above 2: "unsupported
+/// HNSW layout version 3; upgrade mnestic") instead of reading the graph without
+/// its PENDING records. It reads back as a deferred layout-v2 index, and a
+/// non-deferred manifest keeps layout 2 on disk.
+#[test]
+fn deferred_manifest_persists_as_layout_3() {
+    use rmp_serde::Serializer;
+    use serde::Serialize;
+
+    #[derive(serde_derive::Deserialize)]
+    struct OnDisk {
+        layout_version: u8,
+        deferred_maintenance: bool,
+    }
+    let on_disk = |m: &crate::runtime::hnsw::HnswIndexManifest| -> OnDisk {
+        let mut buf = vec![];
+        m.serialize(&mut Serializer::new(&mut buf).with_struct_map())
+            .unwrap();
+        rmp_serde::from_slice(&buf).unwrap()
+    };
+
+    let db = DbInstance::new("mem", "", Default::default()).unwrap();
+    run(&db, ":create t { id: Int => v: <F32; 4> }");
+    run(
+        &db,
+        "::hnsw create t:d { dim: 4, dtype: F32, fields: [v], distance: L2, m: 8, ef_construction: 20, deferred_maintenance: true }",
+    );
+    run(
+        &db,
+        "::hnsw create t:p { dim: 4, dtype: F32, fields: [v], distance: L2, m: 8, ef_construction: 20 }",
+    );
+    // Both manifests were read back from the stored catalog.
+    let d = index_manifest(&db, "t", "d");
+    assert_eq!(d.layout_version, HNSW_LAYOUT_V2);
+    assert!(d.deferred_maintenance);
+    assert_eq!(
+        d.pending_cap,
+        crate::runtime::hnsw::HNSW_DEFAULT_PENDING_CAP
+    );
+    let p = index_manifest(&db, "t", "p");
+    assert_eq!(p.layout_version, HNSW_LAYOUT_V2);
+    assert!(!p.deferred_maintenance);
+
+    let d_disk = on_disk(&d);
+    assert_eq!(d_disk.layout_version, 3);
+    assert!(d_disk.deferred_maintenance);
+    assert_eq!(on_disk(&p).layout_version, HNSW_LAYOUT_V2);
+
+    // `::indices` reports the in-memory layout and the deferred settings.
+    let rows = run(&db, "::indices t");
+    let d_row = rows
+        .rows
+        .iter()
+        .find(|r| r[0] == DataValue::from("d"))
+        .unwrap();
+    match &d_row[3] {
+        DataValue::Json(j) => {
+            assert_eq!(j.0["layout_version"], 2);
+            assert_eq!(j.0["deferred_maintenance"], true);
+            assert_eq!(j.0["pending_cap"], 512);
+        }
+        other => panic!("expected json, got {other:?}"),
+    }
 }

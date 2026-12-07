@@ -1377,7 +1377,8 @@ mod tests {
         assert_eq!(m_map.layout_version, HNSW_LAYOUT_V1);
         assert!(!m_map.is_layout_v2().unwrap());
 
-        // 3) Version 2 & unknown version 3
+        // 3) Version 2 & in-memory version 3 (3 exists only on disk, for a
+        //    deferred v2 index; see `HnswIndexManifest`)
         let mut m_v2 = m_map.clone();
         m_v2.layout_version = HNSW_LAYOUT_V2;
         assert!(m_v2.is_layout_v2().unwrap());

@@ -300,7 +300,7 @@ fn main() {
     let replace_stmt: usize = opt("replace_stmt").map_or(10, |s| s.parse().unwrap());
     let n_queries: usize = opt("queries").map_or(200, |s| s.parse().unwrap());
     let paths: Vec<&str> = opt("paths").unwrap_or("inc,tt,bulk").split(',').collect();
-    let deferred: bool = opt("deferred").map_or(false, |s| s == "true" || s == "1");
+    let deferred: bool = opt("deferred").is_some_and(|s| s == "true" || s == "1");
     let pending_cap: Option<u32> = opt("pending_cap").map(|s| s.parse().unwrap());
     println!(
         "n={n} dim={dim} seed={seed} m={m} ef_construction={efc} engine={engine} \

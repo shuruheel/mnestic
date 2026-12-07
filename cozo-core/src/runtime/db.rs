@@ -1510,7 +1510,7 @@ impl<'s, S: Storage<'s>> Db<S> {
             return Ok(0);
         };
 
-        let is_tt = {
+        let (is_tt, base_name) = {
             let tx = self.transact()?;
             let Some((base_handle, _, manifest)) = tx.resolve_deferred_hnsw_index(target_idx_id)?
             else {
@@ -1519,8 +1519,12 @@ impl<'s, S: Storage<'s>> Db<S> {
             if !manifest.deferred_maintenance {
                 return Ok(0);
             }
-            base_handle.is_tt_only()
+            (base_handle.is_tt_only(), base_handle.name.clone())
         };
+        let base_lock = self
+            .obtain_relation_locks(iter::once(&base_name))
+            .pop()
+            .unwrap();
 
         let mut drained_total = 0usize;
         let max_total = budget.unwrap_or(usize::MAX);
@@ -1529,9 +1533,15 @@ impl<'s, S: Storage<'s>> Db<S> {
             let remaining = max_total - drained_total;
             if is_tt {
                 let sub_batch_limit = DRAIN_BATCH_SIZE_TT.min(remaining);
-                // Major #6: Exact lock ordering `tt_commit_queue` -> `tt_commit_lock`,
-                // open `transact_write()` AFTER holding `tt_commit_lock`, drop `tx`
-                // BEFORE unlocking, and call `invalidate_all()` only after commit.
+                // Lock order matches a writing script: writer admission, then the
+                // base relation (exclusive, so writers of this relation wait one
+                // sub-batch instead of failing on a conflict), then
+                // `tt_commit_queue` -> `tt_commit_lock`; open `transact_write()`
+                // AFTER holding `tt_commit_lock` (on mem/SQLite it takes the
+                // store-wide write lock), drop `tx` BEFORE unlocking, and call
+                // `invalidate_all()` only after commit.
+                let _admission = self.admit_writer(true, &Poison::default())?;
+                let _rel_guard = base_lock.write_with_poison(&Poison::default())?;
                 let _turn = self.tt_commit_queue.write_with_poison(&Poison::default())?;
                 let _lock = self
                     .tt_commit_lock
@@ -1565,6 +1575,9 @@ impl<'s, S: Storage<'s>> Db<S> {
                 }
             } else {
                 let sub_batch_limit = DRAIN_BATCH_SIZE.min(remaining);
+                // Same admission and relation lock as the transaction-time branch.
+                let _admission = self.admit_writer(true, &Poison::default())?;
+                let _rel_guard = base_lock.write_with_poison(&Poison::default())?;
                 let mut tx = self.transact_write()?;
                 let Some((base_handle, idx_handle, manifest)) =
                     tx.resolve_deferred_hnsw_index(target_idx_id)?
@@ -5376,6 +5389,8 @@ impl<'s, S: Storage<'s>> Db<S> {
                     "extend_candidates": manifest.extend_candidates,
                     "keep_pruned_connections": manifest.keep_pruned_connections,
                     "layout_version": manifest.normalized_layout_version(),
+                    "deferred_maintenance": manifest.deferred_maintenance,
+                    "pending_cap": manifest.pending_cap,
                 }),
             ]);
         }
