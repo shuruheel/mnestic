@@ -443,6 +443,16 @@ mod tests {
                 tx.verify_hnsw_index(&orig, idx_handle, manifest, filters.get(idx))
                     .unwrap()
             }
+            #[cfg(feature = "storage-sqlite")]
+            DbInstance::Sqlite(inner) => {
+                let tx = inner.transact().unwrap();
+                let orig = tx.get_relation(rel, false).unwrap();
+                let (idx_handle, manifest) = orig.hnsw_indices.get(idx).unwrap();
+                let filters = SessionTx::make_hnsw_filters(&orig).unwrap();
+                tx.verify_hnsw_index(&orig, idx_handle, manifest, filters.get(idx))
+                    .unwrap()
+            }
+            #[allow(unreachable_patterns)]
             _ => panic!("unsupported backend in verify_index"),
         }
     }
@@ -933,5 +943,74 @@ mod tests {
         let rep = verify_index(&db, "g", "idx");
         assert_eq!(rep.layer0_vertices, 2);
         assert_eq!(rep.bottom_layer_orphans, 0);
+    }
+
+    /// Regression (bulk build reachability): `::hnsw create` over existing
+    /// rows and `::reindex` use the flat bulk builder, which through 0.21.0
+    /// had no path-preserving shrink, so at small `m` some rows became
+    /// unreachable from the entry point and no search could return them (at
+    /// m = 2 on 48 rows, most builds). Every rebuild must verify with zero
+    /// unreachable vertices and full self-recall at a beam wider than the
+    /// index, on both layouts. SQLite, so stored-relation paths are exercised.
+    #[cfg(feature = "storage-sqlite")]
+    #[test]
+    fn bulk_build_reaches_every_row_at_small_m() {
+        const N: i64 = 48;
+        const DIM: usize = 8;
+        let mut rng = StdRng::seed_from_u64(0xb01d);
+        for layout in [HNSW_LAYOUT_V1, HNSW_LAYOUT_V2] {
+            for m in [2usize, 4] {
+                let dir = tempfile::tempdir().unwrap();
+                let path = dir.path().join("bulk.db");
+                let db = DbInstance::new("sqlite", path.to_str().unwrap(), "").unwrap();
+                run(
+                    &db,
+                    &format!(":create pts {{ id: Int => v: <F32; {DIM}> }}"),
+                );
+                let rows: Vec<DataValue> = (0..N)
+                    .map(|id| {
+                        DataValue::List(vec![DataValue::from(id), gen_unit_vec(&mut rng, DIM)])
+                    })
+                    .collect();
+                let params = BTreeMap::from([("rows".to_string(), DataValue::List(rows))]);
+                run_params(&db, "?[id, v] <- $rows :put pts { id => v }", params);
+                let create = format!(
+                    "::hnsw create pts:idx {{ fields: [v], dim: {DIM}, m: {m}, dtype: F32, \
+                     distance: L2, ef_construction: 32, layout: {layout} }}"
+                );
+                let all = run(&db, "?[id, v] := *pts{id, v}");
+                for round in 0..15 {
+                    // v1 can only be bulk-built by `::hnsw create`: `::reindex`
+                    // upgrades to v2.
+                    if round == 0 || layout == HNSW_LAYOUT_V1 {
+                        if round > 0 {
+                            run(&db, "::hnsw drop pts:idx");
+                        }
+                        run(&db, &create);
+                    } else {
+                        run(&db, "::reindex pts");
+                    }
+                    let ctx = format!("layout {layout} m {m} round {round}");
+                    let rep = verify_index(&db, "pts", "idx");
+                    assert_eq!(rep.layout_version, layout, "{ctx}");
+                    assert_eq!(rep.layer0_vertices, N as usize, "{ctx}");
+                    assert_eq!(rep.unreachable_from_ep, 0, "{ctx}");
+                    assert_eq!(rep.bottom_layer_orphans, 0, "{ctx}");
+                    let mut missed = vec![];
+                    for row in &all.rows {
+                        let params = BTreeMap::from([("q".to_string(), row[1].clone())]);
+                        let hit = run_params(
+                            &db,
+                            "?[id] := ~pts:idx{id | query: $q, k: 1, ef: 64}",
+                            params,
+                        );
+                        if hit.rows.first().map(|r| &r[0]) != Some(&row[0]) {
+                            missed.push(row[0].clone());
+                        }
+                    }
+                    assert!(missed.is_empty(), "{ctx}: self-search missed {missed:?}");
+                }
+            }
+        }
     }
 }

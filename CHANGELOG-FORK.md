@@ -5,6 +5,32 @@ provenance and licensing.
 
 ## Unreleased
 
+### Fixed
+
+- **A bulk-built HNSW index could leave rows that no search returns.**
+  `::hnsw create` over existing rows, `::reindex`, and the transaction-time
+  index build construct the graph with the flat in-RAM builder, whose
+  neighbour shrink dropped every link the diversity heuristic rejected, even a
+  vertex's last way in. The incremental path never did (path-preserving
+  shrink and an orphan guard), so `::reindex`, the documented recovery path,
+  was the one that could lose rows. Both layouts were affected. On 48 random
+  8-dim vectors, layer-0 vertices were unreachable from the entry point after
+  ~5% of builds at `m: 4` and ~65% at `m: 2`; parallel builds were worse at
+  every `m` (55 of 200 builds of 2,000 vectors at `m: 16` and 8 threads). The
+  builder now removes a rejected link only while a 2-hop detour or another
+  link into its target survives, and a final pass links any vertex that is
+  unreachable from the entry point, or cannot reach it, through a
+  cap-respecting edge. Layer 0 of every bulk build is strongly connected, so a
+  search with `ef` at least the row count returns every row. On `hnsw_ab`
+  (100,000 clustered 384-dim vectors, `ef_construction: 50`, RocksDB, mean of
+  4 runs over 2 seeds): `m: 16` build 6.40 s → 6.75 s (+5.5%, 0.08 s of it
+  the connectivity pass), recall@10 unchanged within noise; `m: 4` build
+  3.44 s → 3.79 s, recall@10 at `ef: 128` 0.573 → 0.626. Upper layers at
+  `m: 2` (degree cap 2) can still miss a repair, which affects descent
+  quality, not reachability. `runtime/hnsw_build.rs`; guarded by
+  `hnsw_build::tests::bulk_build_is_strongly_connected_at_small_m` and
+  `hnsw::verify::tests::bulk_build_reaches_every_row_at_small_m`.
+
 ## 0.21.0 — 2026-12-06
 
 Write and read latency. New HNSW indexes use a packed adjacency layout (v2)
