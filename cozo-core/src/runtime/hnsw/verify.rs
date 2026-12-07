@@ -7,10 +7,20 @@
  */
 
 //! Dual-layout structural verifier for HNSW indexes (v1 and v2).
+//!
+//! The shipped check is [`SessionTx::hnsw_integrity_check`] (`integrity.rs`,
+//! behind `::hnsw verify`): structured findings, scan continues past damage.
+//! [`SessionTx::verify_hnsw_index`] wraps it for tests and returns the first
+//! error-severity finding as `Err`. The first-error verifiers below it
+//! (`verify_hnsw_index_v2`, `_v1`, `_v2_supplementary`) predate issue #56 and
+//! are kept, test-only, as the failure corpus's baseline.
 
 use super::layout_v2::{self, V2CanaryRecord, V2VertexRecord};
 use super::*;
 use std::collections::VecDeque;
+
+mod integrity;
+pub(crate) use integrity::sysop_poison;
 
 #[derive(Debug, Clone)]
 pub(crate) struct HnswVerifyReport {
@@ -24,8 +34,10 @@ pub(crate) struct HnswVerifyReport {
 }
 
 impl SessionTx<'_> {
-    /// Structurally verify an HNSW index on `orig` (supporting both layout v1
-    /// and layout v2). Returns an error on any structural invariant violation.
+    /// Structurally verify an HNSW index on `orig` (both layouts) with
+    /// [`Self::hnsw_integrity_check`]. Returns the first error-severity
+    /// finding as an error; warnings (orphans, unreachable vertices, canary,
+    /// degree cap) only show up in the counts.
     #[allow(dead_code)]
     pub(crate) fn verify_hnsw_index(
         &self,
@@ -34,14 +46,41 @@ impl SessionTx<'_> {
         manifest: &HnswIndexManifest,
         filter: Option<&Vec<Bytecode>>,
     ) -> Result<HnswVerifyReport> {
-        let is_v2 = manifest.is_layout_v2()?;
-        if is_v2 {
-            self.verify_hnsw_index_v2(orig, idx, manifest, filter)
-        } else {
-            self.verify_hnsw_index_v1(orig, idx, manifest, filter)
+        let rep = self.hnsw_integrity_check(
+            orig,
+            idx,
+            manifest,
+            filter,
+            &FxHashSet::default(),
+            usize::MAX,
+            &crate::runtime::db::Poison::default(),
+        )?;
+        if let Some(f) = rep
+            .findings
+            .iter()
+            .find(|f| f.severity == integrity::Severity::Error)
+        {
+            bail!(
+                "HNSW verify: {} (layer {:?}, vertex {:?}, other {:?}): {}",
+                f.code,
+                f.layer,
+                f.vertex,
+                f.other,
+                f.detail
+            );
         }
+        Ok(HnswVerifyReport {
+            layout_version: rep.layout_version,
+            layer0_vertices: rep.layer0_vertices,
+            total_out_edges: rep.edges,
+            top_level: rep.top_layer,
+            unreachable_from_ep: rep.unreachable,
+            bottom_layer_orphans: rep.orphans,
+            diverse_prefix_checked: rep.diverse_prefix_checked,
+        })
     }
 
+    #[cfg(test)]
     fn expected_base_vectors(
         &self,
         orig: &RelationHandle,
@@ -77,6 +116,7 @@ impl SessionTx<'_> {
         Ok(expected)
     }
 
+    #[cfg(test)]
     fn verify_hnsw_index_v2(
         &self,
         orig: &RelationHandle,
@@ -308,6 +348,7 @@ impl SessionTx<'_> {
         })
     }
 
+    #[cfg(test)]
     fn verify_hnsw_index_v1(
         &self,
         orig: &RelationHandle,
@@ -401,6 +442,163 @@ impl SessionTx<'_> {
         })
     }
 }
+
+/// Counts from [`SessionTx::verify_hnsw_index_v2_supplementary`].
+#[cfg(test)]
+#[derive(Debug, Clone, Default)]
+pub(crate) struct HnswV2SupplementaryReport {
+    /// `OUT` records seen, over all layers.
+    pub(crate) out_records: usize,
+    /// Neighbour entries whose destination vertex was looked up.
+    pub(crate) edges_checked: usize,
+    /// Layer-0 vertices whose `vec_hash` was compared with the base row.
+    pub(crate) hashes_checked: usize,
+    /// Layer-0 vertices skipped by the base-row hash check (`exempt_tuple_keys`).
+    pub(crate) hashes_exempt: usize,
+}
+
+#[cfg(test)]
+impl SessionTx<'_> {
+    /// Layout-v2 invariants that [`Self::verify_hnsw_index_v2`] does not check
+    /// (issue #56 phase 1; see `docs/specs/hnsw-integrity-verification.md`).
+    /// Returns an error on the first violation, like the main verifier:
+    ///
+    /// 1. every `OUT` neighbour entry names a vertex that has its own `OUT`
+    ///    record on the same layer (no dangling neighbour);
+    /// 2. a vertex on layer `L < 0` also has an `OUT` record on layer `L + 1`,
+    ///    so each vertex occupies a contiguous run of layers ending at 0;
+    /// 3. every `OUT` record of a vertex carries the same `vec_hash`, and on
+    ///    layer 0 it equals the hash of the vector the base row holds now.
+    ///
+    /// `exempt_tuple_keys` (raw memcmp tuple-key bytes) skips the base-row half
+    /// of check 3 for rows whose graph state may legitimately lag the base
+    /// relation (deferred-maintenance `PENDING` rows). Checks 1 and 2 and the
+    /// cross-layer half of check 3 apply to every vertex.
+    ///
+    /// Read-only. Two sequential scans of the `OUT` subspace and one of the
+    /// base relation; memory is one entry (key bytes and 32-byte hash) per
+    /// `OUT` record.
+    pub(crate) fn verify_hnsw_index_v2_supplementary(
+        &self,
+        orig: &RelationHandle,
+        idx: &RelationHandle,
+        manifest: &HnswIndexManifest,
+        filter: Option<&Vec<Bytecode>>,
+        exempt_tuple_keys: &FxHashSet<Vec<u8>>,
+    ) -> Result<HnswV2SupplementaryReport> {
+        let key_len = orig.index_key_len();
+        let mut report = HnswV2SupplementaryReport::default();
+        let (out_lo, out_hi) = layout_v2::encode_out_range_bounds(idx.id);
+
+        // Pass 1: every (layer, vertex) and its vec_hash.
+        let mut vertices: FxHashMap<(i64, Vec<u8>), [u8; 32]> = FxHashMap::default();
+        self.idx_range_visit(idx, &out_lo, &out_hi, &mut |k, v| {
+            let (layer, raw_ck) = layout_v2::split_out_key(k)?;
+            let vec_hash = V2VertexRecord::decode_vec_hash(v)?;
+            vertices.insert((layer, raw_ck.to_vec()), vec_hash);
+            report.out_records += 1;
+            Ok(true)
+        })?;
+
+        // Checks 2 and 3 (cross-layer half).
+        for ((layer, raw_ck), vec_hash) in &vertices {
+            if *layer == 0 {
+                continue;
+            }
+            let above = (layer + 1, raw_ck.clone());
+            if !vertices.contains_key(&above) {
+                bail!(
+                    "HNSW v2 verify: vertex {:?} on layer {} has no OUT record on layer {}",
+                    layout_v2::decode_compound_key(raw_ck, key_len)?,
+                    layer,
+                    layer + 1
+                );
+            }
+            let l0_hash = vertices.get(&(0, raw_ck.clone()));
+            if l0_hash.is_some_and(|h| h != vec_hash) {
+                bail!(
+                    "HNSW v2 verify: vertex {:?} has a different vec_hash on layer {} than on layer 0",
+                    layout_v2::decode_compound_key(raw_ck, key_len)?,
+                    layer
+                );
+            }
+        }
+
+        // Pass 2, check 1: every neighbour entry names an existing vertex.
+        let mut dangling: Option<(i64, Vec<u8>, Vec<u8>)> = None;
+        self.idx_range_visit(idx, &out_lo, &out_hi, &mut |k, v| {
+            let (layer, raw_src) = layout_v2::split_out_key(k)?;
+            let rec = V2VertexRecord::decode(v)?;
+            for e in rec.entries {
+                report.edges_checked += 1;
+                if !vertices.contains_key(&(layer, e.key_bytes.clone())) {
+                    dangling = Some((layer, raw_src.to_vec(), e.key_bytes));
+                    return Ok(false);
+                }
+            }
+            Ok(true)
+        })?;
+        if let Some((layer, src, dst)) = dangling {
+            bail!(
+                "HNSW v2 verify: dangling neighbour on layer {}: {:?} -> {:?} (no OUT record for the destination)",
+                layer,
+                layout_v2::decode_compound_key(&src, key_len)?,
+                layout_v2::decode_compound_key(&dst, key_len)?
+            );
+        }
+
+        // Check 3 (base half): layer-0 vec_hash equals the base row's vector.
+        let mut stack = Vec::new();
+        for row in orig.scan_current(self) {
+            let tuple = row?;
+            if let Some(code) = filter {
+                if !eval_bytecode_pred(code, &tuple, &mut stack, Default::default())? {
+                    continue;
+                }
+            }
+            let mut base_vecs: Vec<(usize, i32, &Vector)> = Vec::new();
+            for &field in &manifest.vec_fields {
+                match tuple.get(field) {
+                    Some(DataValue::Vec(v)) => base_vecs.push((field, -1, v)),
+                    Some(DataValue::List(l)) => {
+                        for (sidx, el) in l.iter().enumerate() {
+                            if let DataValue::Vec(v) = el {
+                                base_vecs.push((field, sidx as i32, v));
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            for (field, sub, vec) in base_vecs {
+                let ck: CompoundKey = (tuple[..key_len].to_vec(), field, sub);
+                let (raw_ck, tlen) = layout_v2::encode_compound_key(&ck)?;
+                // Presence is checked by `verify_hnsw_index_v2` (layer-0 set equality).
+                let Some(stored) = vertices.get(&(0, raw_ck.clone())) else {
+                    continue;
+                };
+                if !exempt_tuple_keys.is_empty()
+                    && exempt_tuple_keys.contains(&raw_ck[..tlen as usize])
+                {
+                    report.hashes_exempt += 1;
+                    continue;
+                }
+                let base_hash = vec.get_hash();
+                if stored.as_slice() != base_hash.as_ref() {
+                    bail!(
+                        "HNSW v2 verify: vertex {:?} vec_hash does not match the base row's vector",
+                        ck
+                    );
+                }
+                report.hashes_checked += 1;
+            }
+        }
+        Ok(report)
+    }
+}
+
+#[cfg(all(test, feature = "storage-sqlite"))]
+mod corpus;
 
 #[cfg(test)]
 mod tests {
