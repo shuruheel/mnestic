@@ -388,3 +388,51 @@ fn parallel_build_recall_agreement() {
         "parallel flat build recall too low: {recall:.3} ({hits}/{total})"
     );
 }
+
+/// Probe (ignored): 5050 points on a line (x = id), `m: 16`,
+/// `ef_construction: 50`, self-search at k = 1, ef = 80, over
+/// `MNESTIC_LINE_PROBE_BUILDS` builds (default 10) with the default thread
+/// count. Ordered, collinear data inserted concurrently is the parallel
+/// builder's worst case. Prints total misses; run under CPU load with
+/// `--release --ignored --nocapture`.
+#[test]
+#[ignore]
+fn line_self_search_probe() {
+    let builds: usize = std::env::var("MNESTIC_LINE_PROBE_BUILDS")
+        .ok()
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(10);
+    let (mut missed, mut bad_builds) = (0usize, 0usize);
+    for _ in 0..builds {
+        let dir = tempfile::tempdir().unwrap();
+        let db =
+            DbInstance::new("sqlite", dir.path().join("line.db").to_str().unwrap(), "").unwrap();
+        run(&db, ":create pts { id: Int => emb: <F32; 2> }");
+        let rows: Vec<String> = (0..5050).map(|i| format!("[{i},[{i}.0,0.0]]")).collect();
+        run(
+            &db,
+            &format!(
+                "?[id, emb] <- [{}] :put pts {{ id => emb }}",
+                rows.join(",")
+            ),
+        );
+        run(
+            &db,
+            "::hnsw create pts:idx { dim: 2, m: 16, dtype: F32, fields: [emb], distance: L2, ef_construction: 50 }",
+        );
+        let res = run(
+            &db,
+            "?[id, hit] := *pts{id, emb}, ~pts:idx{ id: hit | query: emb, k: 1, ef: 80 }",
+        );
+        let found: std::collections::HashSet<i64> = res
+            .rows
+            .iter()
+            .filter(|r| r[0] == r[1])
+            .map(|r| r[0].get_int().unwrap())
+            .collect();
+        let m = 5050 - found.len();
+        missed += m;
+        bad_builds += usize::from(m > 0);
+    }
+    eprintln!("[line probe] {bad_builds}/{builds} builds missed rows, {missed} self-search misses");
+}

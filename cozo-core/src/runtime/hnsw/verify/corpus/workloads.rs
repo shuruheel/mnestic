@@ -12,8 +12,11 @@
 //! `Validity` and transaction-time relations, concurrent writers and builds
 //! during writes; plus its options, budgets and summary action (the damage
 //! cases the review found are D17–D19 in the parent module). Orphan and
-//! unreachable warnings are tolerated: an undamaged index can have them
-//! (design doc F1). Runs on SQLite and RocksDB.
+//! unreachable warnings are tolerated after incremental maintenance: an
+//! undamaged index can have them (design doc F1). A fresh bulk build
+//! (`::hnsw create` over existing rows, `::reindex`) must have none: the bulk
+//! builder links every layer-0 vertex (`hnsw_build.rs`,
+//! `repair_connectivity`). Runs on SQLite and RocksDB.
 
 use super::*;
 
@@ -89,6 +92,16 @@ fn serious(f: &[Finding]) -> Vec<Finding> {
         .collect()
 }
 
+/// Everything but the v1 info finding: what a freshly bulk-built index may
+/// report (orphan and unreachable included, which the builder now prevents
+/// on layer 0).
+fn after_bulk_build(f: &[Finding]) -> Vec<Finding> {
+    f.iter()
+        .filter(|x| x.1 != "hnsw.limited_verification")
+        .cloned()
+        .collect()
+}
+
 fn vparam(v: &[f32], f64v: bool) -> DataValue {
     if f64v {
         DataValue::Vec(Vector::F64(ndarray::Array1::from(
@@ -137,14 +150,25 @@ fn random_workload(fx: &Fixture, cfg: &Cfg, seed: u64) -> Vec<(String, Vec<Findi
         let params = BTreeMap::from([("rows".to_string(), DataValue::List(rows))]);
         try_run(db, "?[id] <- $rows :rm w { id }", params).unwrap();
     };
+    let mut bad = vec![];
     if cfg.bulk_first {
         let rows = (0..150).map(|i| (i, rng.vec(dim, cfg.coarse))).collect();
         put(rows);
         run(db, &idx);
+        let (st, f) = vfy(db, "w:idx");
+        let s = after_bulk_build(&f);
+        if !s.is_empty() {
+            bad.push((
+                format!(
+                    "{} {} seed={seed} after bulk build status={st}",
+                    fx.name, cfg.name
+                ),
+                s,
+            ));
+        }
     } else {
         run(db, &idx);
     }
-    let mut bad = vec![];
     for round in 0..12 {
         // batch put (new + replace)
         let n = 1 + rng.below(40) as usize;
@@ -184,7 +208,7 @@ fn random_workload(fx: &Fixture, cfg: &Cfg, seed: u64) -> Vec<(String, Vec<Findi
     if cfg.layout == 2 {
         run(db, "::reindex w");
         let (st, f) = vfy(db, "w:idx");
-        let s = serious(&f);
+        let s = after_bulk_build(&f);
         if !s.is_empty() {
             bad.push((
                 format!(
@@ -331,7 +355,8 @@ fn random_workloads_report_no_errors() {
 }
 
 /// Measurement, not a gate: orphan/unreachable warnings on undamaged
-/// indexes, incremental and after `::reindex`.
+/// indexes, incremental and after `::reindex` (the latter now always zero;
+/// gated in `random_workloads_report_no_errors`).
 #[test]
 #[ignore]
 fn warning_rate_on_healthy_indexes() {
@@ -807,6 +832,14 @@ fn delete_heavy_workloads_report_no_errors() {
             try_run(db, "?[id, v] <- $rows :put w { id => v }", params).unwrap();
             if bulk {
                 run(db, &idx);
+                let (st, f) = vfy(db, "w:idx");
+                let s = after_bulk_build(&f);
+                if !s.is_empty() {
+                    bad.push((
+                        format!("{} {dist} coarse={coarse} after bulk build {st}", fx.name),
+                        s,
+                    ));
+                }
             }
             let mut ids: Vec<i64> = (0..500).collect();
             for i in (1..ids.len()).rev() {
