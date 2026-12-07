@@ -24,3 +24,8 @@ debug = true
 
 [profile.dev.package."mnestic-rocks"]
 opt-level = 3
+# A named package override replaces a `[profile.dev.package."*"]` override
+# rather than merging with it, so state the debug level here: without it the
+# RocksDB static library carries ~600 MB of debug info into every linked
+# test binary.
+debug = false
