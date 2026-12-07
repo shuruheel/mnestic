@@ -31,6 +31,8 @@ pub(crate) struct HnswVerifyReport {
     pub(crate) unreachable_from_ep: usize,
     pub(crate) bottom_layer_orphans: usize,
     pub(crate) diverse_prefix_checked: usize,
+    /// Deferred-maintenance `PENDING` records.
+    pub(crate) pending_records: usize,
 }
 
 impl SessionTx<'_> {
@@ -77,6 +79,7 @@ impl SessionTx<'_> {
             unreachable_from_ep: rep.unreachable,
             bottom_layer_orphans: rep.orphans,
             diverse_prefix_checked: rep.diverse_prefix_checked,
+            pending_records: rep.pending_records,
         })
     }
 
@@ -338,6 +341,7 @@ impl SessionTx<'_> {
         }
 
         Ok(HnswVerifyReport {
+            pending_records: 0,
             layout_version: HNSW_LAYOUT_V2,
             layer0_vertices: l0.len(),
             total_out_edges,
@@ -432,6 +436,7 @@ impl SessionTx<'_> {
         }
 
         Ok(HnswVerifyReport {
+            pending_records: 0,
             layout_version: HNSW_LAYOUT_V1,
             layer0_vertices: l0_adj.len(),
             total_out_edges,

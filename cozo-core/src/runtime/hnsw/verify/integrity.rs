@@ -16,7 +16,10 @@
 //!
 //! Layout v2 is checked in one ordered scan of the index's key range (`OUT`
 //! records sort before the canary, the canary before `REV` rows, `REV` rows
-//! before any undefined tag), followed by one scan of the base relation.
+//! before deferred-maintenance `PENDING` records, those before any undefined
+//! tag), followed by one scan of the base relation. `PENDING` records are
+//! read first in a short scan of their own, because the graph checks need to
+//! know which rows are pending.
 //! Memory is one map entry per `OUT` record plus its neighbour keys, charged to
 //! the query memory budget when one is set. Layout v1 gets a reduced check
 //! (one finding says so); `::reindex` upgrades it to v2.
@@ -100,6 +103,11 @@ pub(crate) mod code {
     pub(crate) const ORPHAN: &str = "hnsw.orphan";
     pub(crate) const UNREACHABLE: &str = "hnsw.unreachable";
     pub(crate) const LIMITED_VERIFICATION: &str = "hnsw.limited_verification";
+    pub(crate) const PENDING_IN_GRAPH: &str = "hnsw.pending_in_graph";
+    pub(crate) const PENDING_STALE: &str = "hnsw.pending_stale";
+    pub(crate) const PENDING_WITHOUT_ROW: &str = "hnsw.pending_without_row";
+    pub(crate) const PENDING_UNEXPECTED: &str = "hnsw.pending_unexpected";
+    pub(crate) const PENDING_OVER_CAP: &str = "hnsw.pending_over_cap";
 }
 
 // Finding details shared by both layouts.
@@ -120,7 +128,8 @@ fn classify(c: &'static str) -> (Severity, Action) {
     use code::*;
     match c {
         MISSING_VERTEX | STALE_VECTOR | VERTEX_WITHOUT_ROW | DANGLING_NEIGHBOUR | LAYER_GAP
-        | REV_MISSING | REV_EXTRA | UNDECODABLE | LAYOUT_MISMATCH => {
+        | REV_MISSING | REV_EXTRA | UNDECODABLE | LAYOUT_MISMATCH | PENDING_IN_GRAPH
+        | PENDING_STALE | PENDING_WITHOUT_ROW | PENDING_UNEXPECTED => {
             (Severity::Error, Action::Reindex)
         }
         UNKNOWN_SUBSPACE => (Severity::Error, Action::Inspect),
@@ -129,7 +138,8 @@ fn classify(c: &'static str) -> (Severity, Action) {
         | MALFORMED_ADJACENCY
         | DIVERSE_PREFIX_INVALID
         | ORPHAN
-        | UNREACHABLE => (Severity::Warning, Action::Reindex),
+        | UNREACHABLE
+        | PENDING_OVER_CAP => (Severity::Warning, Action::Reindex),
         LIMITED_VERIFICATION => (Severity::Info, Action::Reindex),
         _ => (Severity::Info, Action::None),
     }
@@ -174,6 +184,8 @@ pub(crate) struct HnswIntegrityReport {
     pub(crate) orphans: usize,
     pub(crate) base_rows_checked: usize,
     pub(crate) index_records_checked: usize,
+    /// Deferred-maintenance `PENDING` records (rows not in the graph yet).
+    pub(crate) pending_records: usize,
     pub(crate) diverse_prefix_checked: usize,
     /// The findings returned: the most severe first, at most `limit`.
     pub(crate) findings: Vec<HnswFinding>,
@@ -229,6 +241,7 @@ impl HnswIntegrityReport {
             "orphans": self.orphans,
             "base_rows_checked": self.base_rows_checked,
             "index_records_checked": self.index_records_checked,
+            "pending_records": self.pending_records,
             "diverse_prefix_checked": self.diverse_prefix_checked,
             "errors": self.errors,
             "warnings": self.warnings,
@@ -275,6 +288,9 @@ impl HnswIntegrityReport {
 enum VRef<'a> {
     Raw(&'a [u8]),
     Ck(&'a CompoundKey),
+    /// Raw tuple-key bytes of a base row (`PENDING` findings): reported as
+    /// `[key, null, null]`.
+    Row(&'a [u8]),
 }
 
 /// Bounded finding collector: keeps the `limit` first findings in output
@@ -364,6 +380,17 @@ impl<'p> Collector<'p> {
                     .map(|(b, _)| b)
                     .unwrap_or_default(),
             ),
+            VRef::Row(raw) => match checked_values_len(raw, self.key_len) {
+                Some(n) if n == raw.len() => (
+                    DataValue::List(vec![
+                        DataValue::List(decode_values_from_key_bytes(raw, self.key_len)),
+                        DataValue::Null,
+                        DataValue::Null,
+                    ]),
+                    raw.to_vec(),
+                ),
+                _ => (DataValue::Bytes(raw.to_vec()), raw.to_vec()),
+            },
         }
     }
 
@@ -590,6 +617,7 @@ fn empty_report(layout_version: u8) -> HnswIntegrityReport {
         orphans: 0,
         base_rows_checked: 0,
         index_records_checked: 0,
+        pending_records: 0,
         diverse_prefix_checked: 0,
         findings: vec![],
         findings_total: 0,
@@ -780,6 +808,23 @@ impl SessionTx<'_> {
     ) -> Result<HnswIntegrityReport> {
         let key_len = orig.index_key_len();
         let mut rep = empty_report(HNSW_LAYOUT_V2);
+        // Deferred maintenance (spec `hnsw-deferred-maintenance.md` §2): a row
+        // is in the graph, in PENDING, or neither. Pending rows are exempt from
+        // the base-parity checks; their records are checked against the base
+        // relation below.
+        let pending = self.hnsw_integrity_pending(orig, idx, col)?;
+        rep.pending_records = pending.len();
+        let merged_exempt;
+        let exempt = if manifest.deferred_maintenance && !pending.is_empty() {
+            merged_exempt = exempt
+                .iter()
+                .cloned()
+                .chain(pending.keys().cloned())
+                .collect::<FxHashSet<Vec<u8>>>();
+            &merged_exempt
+        } else {
+            exempt
+        };
         let mut layers: BTreeMap<i64, FxHashMap<Vec<u8>, V2Vertex>> = BTreeMap::new();
         let mut first_out: Option<(i64, Vec<u8>)> = None;
         let mut canary = Canary::Absent;
@@ -1018,6 +1063,8 @@ impl SessionTx<'_> {
                         );
                     }
                 }
+                // ---- PENDING(tuple key): read by `hnsw_integrity_pending`.
+                Some((t, _)) if t == layout_v2::V2_PENDING_TAG => {}
                 // ---- a defined tag with a malformed key: an OUT key with no
                 // vertex part, or a canary-tag key with trailing bytes.
                 Some((t, _)) if t <= layout_v2::V2_CANARY_TAG => {
@@ -1239,6 +1286,8 @@ impl SessionTx<'_> {
             layers.remove(&0);
         }
 
+        self.hnsw_integrity_pending_checks(orig, manifest, &pending, &layers, col)?;
+
         // Reachability (W1).
         let (orphans, unreachable) = reachability_findings(
             col,
@@ -1249,6 +1298,165 @@ impl SessionTx<'_> {
         rep.orphans = orphans;
         rep.unreachable = unreachable;
         Ok(rep)
+    }
+
+    /// Read every `PENDING` record of the index: raw tuple key to record, or
+    /// to `None` when the value does not decode. Undecodable keys and values
+    /// are reported here.
+    #[allow(clippy::type_complexity)]
+    fn hnsw_integrity_pending(
+        &self,
+        orig: &RelationHandle,
+        idx: &RelationHandle,
+        col: &mut Collector<'_>,
+    ) -> Result<BTreeMap<Vec<u8>, Option<layout_v2::V2PendingRecord>>> {
+        let key_len = orig.index_key_len();
+        let manifest = orig
+            .hnsw_indices
+            .values()
+            .find(|(h, _)| h.id == idx.id)
+            .map(|(_, m)| (m.dtype, m.vec_dim));
+        let mut out = BTreeMap::new();
+        let (lo, hi) = layout_v2::encode_all_pending_bounds(idx.id);
+        self.idx_range_visit(idx, &lo, &hi, &mut |k, v| {
+            col.tick()?;
+            let raw = match layout_v2::split_pending_key(k) {
+                Ok(raw) if checked_values_len(raw, key_len) == Some(raw.len()) => raw,
+                _ => {
+                    col.add(
+                        code::UNDECODABLE,
+                        None,
+                        None,
+                        None,
+                        "PENDING key does not decode to a base-row key".to_string(),
+                    );
+                    return Ok(true);
+                }
+            };
+            let rec = match manifest
+                .ok_or_else(|| miette!("index manifest not found"))
+                .and_then(|(dtype, dim)| layout_v2::V2PendingRecord::decode(v, dtype, dim))
+            {
+                Ok(rec) => Some(rec),
+                Err(e) => {
+                    col.add(
+                        code::UNDECODABLE,
+                        None,
+                        Some(VRef::Row(raw)),
+                        None,
+                        format!("PENDING record does not decode: {e}"),
+                    );
+                    None
+                }
+            };
+            col.charge(raw.len() + v.len() + 64);
+            out.insert(raw.to_vec(), rec);
+            Ok(true)
+        })?;
+        Ok(out)
+    }
+
+    /// `PENDING` findings: records on an index without deferred maintenance,
+    /// more records than `pending_cap`, a row both in the graph and pending,
+    /// and records that disagree with their base row. Only what the stored
+    /// state decides is checked: the index filter is not re-evaluated (it may
+    /// depend on the time), so a pending row whose filter fails now is not a
+    /// finding.
+    fn hnsw_integrity_pending_checks(
+        &self,
+        orig: &RelationHandle,
+        manifest: &HnswIndexManifest,
+        pending: &BTreeMap<Vec<u8>, Option<layout_v2::V2PendingRecord>>,
+        layers: &BTreeMap<i64, FxHashMap<Vec<u8>, V2Vertex>>,
+        col: &mut Collector<'_>,
+    ) -> Result<()> {
+        if pending.is_empty() {
+            return Ok(());
+        }
+        if !manifest.deferred_maintenance {
+            for raw in pending.keys() {
+                col.add(
+                    code::PENDING_UNEXPECTED,
+                    None,
+                    Some(VRef::Row(raw)),
+                    None,
+                    "PENDING record on an index without deferred maintenance; searches ignore it"
+                        .to_string(),
+                );
+            }
+            return Ok(());
+        }
+        if pending.len() > manifest.pending_cap as usize {
+            col.add(
+                code::PENDING_OVER_CAP,
+                None,
+                None,
+                None,
+                format!(
+                    "{} PENDING records exceed pending_cap {}; searches scan them all",
+                    pending.len(),
+                    manifest.pending_cap
+                ),
+            );
+        }
+        let key_len = orig.index_key_len();
+        let mut reported: FxHashSet<&[u8]> = FxHashSet::default();
+        for (&layer, adj) in layers {
+            for raw in adj.keys() {
+                col.tick()?;
+                let Some(tlen) = checked_values_len(raw, key_len) else {
+                    continue;
+                };
+                if pending.contains_key(&raw[..tlen]) && reported.insert(raw.as_slice()) {
+                    col.add(
+                        code::PENDING_IN_GRAPH,
+                        Some(layer),
+                        Some(VRef::Raw(raw)),
+                        None,
+                        "row has a graph vertex and a PENDING record; search can return it \
+                         twice or with an old vector"
+                            .to_string(),
+                    );
+                }
+            }
+        }
+        for (raw, rec) in pending {
+            col.tick()?;
+            let Some(rec) = rec else { continue };
+            let tuple_key = decode_values_from_key_bytes(raw, key_len);
+            let Some(row) = orig.get_current(self, &tuple_key)? else {
+                col.add(
+                    code::PENDING_WITHOUT_ROW,
+                    None,
+                    Some(VRef::Row(raw)),
+                    None,
+                    "PENDING record for a row that no longer exists; search returns a row it \
+                     cannot read"
+                        .to_string(),
+                );
+                continue;
+            };
+            let key = |e: &layout_v2::V2PendingEntry| (e.field, e.sub_idx);
+            let mut stored: Vec<&layout_v2::V2PendingEntry> = rec.entries.iter().collect();
+            stored.sort_by_key(|e| key(e));
+            let mut actual = Self::extract_hnsw_pending_entries(manifest, &row);
+            actual.sort_by_key(key);
+            if stored.len() != actual.len() || stored.iter().zip(&actual).any(|(a, b)| *a != b) {
+                col.add(
+                    code::PENDING_STALE,
+                    None,
+                    Some(VRef::Row(raw)),
+                    None,
+                    format!(
+                        "PENDING record holds {} vector(s) that differ from the base row's {}; \
+                         search scores the record's",
+                        stored.len(),
+                        actual.len()
+                    ),
+                );
+            }
+        }
+        Ok(())
     }
 
     fn hnsw_integrity_v1(
