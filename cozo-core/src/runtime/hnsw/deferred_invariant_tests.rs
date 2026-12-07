@@ -825,3 +825,105 @@ fn rocksdb_concurrent_writers_and_drain() {
     assert_eq!(rep.layer0_vertices, live.len());
     assert_self_recall(&db, "many", "idx", &live, "4 writers drained");
 }
+
+fn search_ids(db: &DbInstance, rel: &str, q: &str) -> Result<Vec<i64>, String> {
+    db.run_script(
+        &format!("?[id, d] := ~{rel}:idx{{id | query: {q}, k: 5, ef: 16, bind_distance: d}} :order d, id"),
+        Default::default(),
+        ScriptMutability::Immutable,
+    )
+    .map(|r| r.rows.iter().map(|r| r[0].get_int().unwrap()).collect())
+    .map_err(|e| format!("{e:?}"))
+}
+
+/// A time-dependent `index_filter`: rows indexed while `exp > now()` held are
+/// deleted (plain) or replaced and retracted (transaction-time) after it
+/// stopped holding. What is removed must follow what is stored, not the
+/// filter's current value (reviewer probes `probe_time_dependent_filter_*`).
+#[test]
+fn time_dependent_filter_delete_and_replace() {
+    for (name, db, _dir) in engines() {
+        db.set_hnsw_deferred_upkeep(false);
+        let mut cases = vec![];
+        for tt in [false, true] {
+            for drain in [false, true] {
+                let rel = format!("tf{}{}", tt as u8, drain as u8);
+                let key = if tt { "id: Int, tt: TxTime" } else { "id: Int" };
+                run(
+                    &db,
+                    &format!(":create {rel} {{ {key} => v: <F32; 4>, exp: Float }}"),
+                );
+                run(
+                    &db,
+                    &format!("::hnsw create {rel}:idx {{ dim: 4, dtype: F32, fields: [v], distance: L2, m: 4, ef_construction: 16, filter: exp > now(), deferred_maintenance: true, pending_cap: 8 }}"),
+                );
+                run(
+                    &db,
+                    &format!("?[id, v, exp] <- [[1, vec([1.0,0.0,0.0,0.0]), now() + 0.5], [2, vec([0.0,1.0,0.0,0.0]), now() + 1000.0], [3, vec([0.0,0.0,1.0,0.0]), now() + 0.5]] :put {rel} {{ id => v, exp }}"),
+                );
+                if drain {
+                    db.drain_hnsw_pending(None).unwrap();
+                }
+                cases.push((rel, tt, drain));
+            }
+        }
+        std::thread::sleep(std::time::Duration::from_millis(700));
+        for (rel, tt, drain) in cases {
+            let what = format!("{name} tt={tt} drain={drain}");
+            // Row 1 is deleted; row 3 is re-embedded with a renewed expiry.
+            run(&db, &format!("?[id] <- [[1]] :rm {rel} {{ id }}"));
+            run(
+                &db,
+                &format!("?[id, v, exp] <- [[3, vec([0.0,0.0,0.0,1.0]), now() + 1000.0]] :put {rel} {{ id => v, exp }}"),
+            );
+            // Every remaining row passes the filter now, so the verifier's
+            // expected set is exact.
+            let rep = check(&db, &rel, "idx", &what);
+            assert_eq!(rep.layer0_vertices + rep.pending_records, 2, "{what}");
+            assert_eq!(
+                search_ids(&db, &rel, "vec([1.0,0.0,0.0,0.0])"),
+                Ok(vec![2, 3]),
+                "{what}"
+            );
+            assert_eq!(
+                search_ids(&db, &rel, "vec([0.0,0.0,0.0,1.0])").map(|v| v[0]),
+                Ok(3),
+                "{what}"
+            );
+            db.drain_hnsw_pending(None).unwrap();
+            let rep = check_connected(&db, &rel, "idx", &format!("{what} drained"));
+            assert_eq!((rep.layer0_vertices, rep.pending_records), (2, 0), "{what}");
+        }
+    }
+}
+
+/// A list field with more than 65,535 sub-vectors defers like any other row
+/// (the PENDING record counts vectors in a u32; reviewer probe
+/// `probe_many_subvectors`).
+#[test]
+fn more_than_u16_max_sub_vectors() {
+    for (name, db, _dir) in engines() {
+        db.set_hnsw_deferred_upkeep(false);
+        run(&db, ":create mv { id: Int => vs: [<F32; 1>] }");
+        run(
+            &db,
+            "::hnsw create mv:idx { dim: 1, dtype: F32, fields: [vs], distance: L2, m: 4, ef_construction: 8, deferred_maintenance: true, pending_cap: 8 }",
+        );
+        let list: Vec<DataValue> = (0..65_537)
+            .map(|i| DataValue::List(vec![DataValue::from((i % 7) as f64)]))
+            .collect();
+        let mut p = BTreeMap::new();
+        p.insert("vs".to_string(), DataValue::List(list));
+        db.run_script(
+            "?[id, vs] <- [[1, $vs]] :put mv { id => vs }",
+            p,
+            ScriptMutability::Mutable,
+        )
+        .unwrap_or_else(|e| panic!("{name}: {e:?}"));
+        let rep = check(&db, "mv", "idx", name);
+        assert_eq!((rep.layer0_vertices, rep.pending_records), (0, 1), "{name}");
+        assert_eq!(search_ids(&db, "mv", "vec([3.0])").map(|v| v[0]), Ok(1));
+        run(&db, "?[id] <- [[1]] :rm mv { id }");
+        assert_eq!(check(&db, "mv", "idx", name).pending_records, 0);
+    }
+}

@@ -72,17 +72,17 @@ Layout v2 splits the index relation by a leading tag: `OUT` (layer ≤ 0), canar
 Little-endian, fixed header then entries:
 
 ```text
-0   1  version   0x01
+0   1  version   0x02 (0x01, with u16 counts, was pre-release and is now corruption)
 1   1  op        0x01 (the only value; 0x02 was a pre-release delete record and is now corruption)
 2   1  dtype     0x00 F32, 0x01 F64 (must match the manifest)
 3   1  reserved  0
-4   2  vec_count u16, >= 1
-6   2  vec_dim   u16 (must match the manifest)
-8   8  commit_tt i64 (0 on plain relations; diagnostics only)
-16  …  vec_count entries: field u16, sub_idx i32 (-1 for a single vector), vec_dim raw elements
+4   4  vec_count u32, >= 1 (a list field may hold more than 65,535 vectors)
+8   4  vec_dim   u32 (must match the manifest)
+12  8  commit_tt i64 (0 on plain relations; diagnostics only)
+20  …  vec_count entries: field u16, sub_idx i32 (-1 for a single vector), vec_dim raw elements
 ```
 
-Encode checks every narrowing conversion; decode checks version, op, reserved byte, dtype, dimension, `vec_count >= 1` and the exact length, and fails loudly on any mismatch. A 384-dim F32 row with one vector is 1,558 bytes.
+Encode checks every narrowing conversion; decode checks version, op, reserved byte, dtype, dimension, `vec_count >= 1` and the exact length, and fails loudly on any mismatch. A 384-dim F32 row with one vector is 1,562 bytes.
 
 ## 5. Write path
 
@@ -99,8 +99,7 @@ For a changed base row `K` (old row `old`, new row `new`), with `entries` = the 
 | PENDING | overwrite the record (no new slot) | delete the record; its slot is released when the transaction commits |
 
 - **Unchanged vectors and filter outcome:** nothing to do (`K` stays where it is, and a PENDING record still matches the row).
-- **`:rm` of a row that failed `index_filter`:** nothing to do (it was never indexed).
-- `K` is "PENDING" when its record exists in the transaction's view; otherwise any graph vertices are found by the layer-0 prefix scan the removal already does (a no-op when there are none).
+- **Where `K` is comes from storage, never from the filter.** `K` is "PENDING" when its record exists in the transaction's view; otherwise any graph vertices are found by the layer-0 prefix scan the removal does (a no-op when there are none). `index_filter` is evaluated only on the new row, to decide whether to add it. Re-evaluating it on the old row would be wrong for a time-dependent filter (`exp > now()`): a row written while the filter held and deleted or replaced after it stopped holding would leave its PENDING record or graph vertex behind. So a `:rm` of a row that never passed the filter costs one lookup and one empty prefix scan, and takes no slot.
 - Several writes to one key in a statement or transaction each see the previous one's effect (the record is keyed by the base key), so insert → replace → delete leaves nothing behind.
 - Every deferred write is bracketed by `hnsw_mutations_incomplete`, like synchronous maintenance; PENDING is written in the same storage transaction as the base row.
 
@@ -112,7 +111,7 @@ For a changed base row `K` (old row `old`, new row `new`), with `entries` = the 
 
 `stamp_pending_tt_writes` writes the whole commit's new rows before index maintenance, so the base relation no longer holds the old vector of a neighbour that the same commit changes. `maintain_tt_hnsw_deferred` therefore works per index on the whole batch, as the synchronous path does:
 
-1. classify each changed key (graph, PENDING, neither) and compute its entries;
+1. classify each changed key by what is stored (PENDING record or not) and compute its entries from the new row;
 2. seed one vector cache with the old rows of every graph key in the batch, remove all their graph vertices, then evict those old rows;
 3. write, overwrite or delete PENDING records, or insert synchronously at the cap, reading current rows.
 
@@ -144,6 +143,8 @@ A search inside a transaction reads that transaction's own PENDING records and g
 ### 7.1 Scheduling
 
 No background threads (same pattern as D8's persisted full-text totals). After a script, a multi-statement commit, a governed-transaction commit or a hybrid search, `maintain_hnsw_pending` drains each index marked for upkeep by up to `max(pending_cap / 2, 1)` rows, outside any caller transaction, with a thread-local re-entrancy guard. A failed automatic drain is logged and backs off for 30 s; it never fails the caller. Hosts can turn automatic upkeep off (`Db::set_hnsw_deferred_upkeep(false)`) and call `Db::drain_hnsw_pending(max_rows)` themselves.
+
+For a multi-statement transaction the automatic drain runs on the transaction's worker thread after the commit has been reported, so `MultiTransaction::commit()` can return while that drain is still running. Results never depend on it (pending rows are searched exactly), but the pending count and the graph can still change for a moment after `commit()` returns, and the drain holds the relation's lock for each sub-batch. Code that inspects the index right after a commit (tests, diagnostics) should turn automatic upkeep off or drain explicitly.
 
 ### 7.2 One sub-batch
 

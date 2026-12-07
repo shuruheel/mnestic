@@ -1519,27 +1519,22 @@ impl SessionTx<'_> {
         )
     }
 
-    /// Live-write entrypoint for HNSW deletes on plain relations. A row that
-    /// failed `index_filter` was never indexed, so it costs nothing.
-    #[allow(clippy::too_many_arguments)]
+    /// Live-write entrypoint for HNSW deletes on plain relations. What is
+    /// removed is decided by what is stored (a PENDING record, graph
+    /// vertices), never by re-evaluating `index_filter` on the old row: a
+    /// filter such as `exp > now()` can have held when the row was written
+    /// and fail now. A row with neither costs one lookup and one empty scan.
     pub(crate) fn hnsw_remove_deferred_or_sync(
         &mut self,
         manifest: &HnswIndexManifest,
         orig_table: &RelationHandle,
         idx_table: &RelationHandle,
-        filter: Option<&Vec<Bytecode>>,
-        stack: &mut Vec<DataValue>,
         old_row: &[DataValue],
     ) -> Result<()> {
         if !manifest.deferred_maintenance {
             return self.hnsw_remove(manifest, orig_table, idx_table, old_row);
         }
         manifest.validate_deferred_config()?;
-        if let Some(code) = filter {
-            if !eval_bytecode_pred(code, old_row, stack, Default::default())? {
-                return Ok(());
-            }
-        }
         let tuple_key = &old_row[..orig_table.index_key_len()];
         let mut cache = VectorCache::new(manifest.distance);
         self.hnsw_deferred_write(
@@ -1731,7 +1726,9 @@ impl SessionTx<'_> {
     ) -> Result<()> {
         manifest.validate_deferred_config()?;
         let key_len = orig_table.index_key_len();
-        // (old row if it was indexed, new entries, tuple key)
+        // (old row, new entries, tuple key). Whether the old row is in the
+        // graph or in PENDING is read from storage below, not from the filter
+        // (which may be time-dependent).
         let mut items: Vec<(
             Option<&Tuple>,
             Vec<layout_v2::V2PendingEntry>,
@@ -1754,22 +1751,11 @@ impl SessionTx<'_> {
                     continue;
                 }
             }
-            let old_indexed = match (old, filter) {
-                (None, _) => None,
-                (Some(o), None) => Some(*o),
-                (Some(o), Some(code)) => {
-                    if eval_bytecode_pred(code, o, stack, Default::default())? {
-                        Some(*o)
-                    } else {
-                        None
-                    }
-                }
-            };
             let entries = match new {
                 Some(row) => Self::hnsw_deferred_entries(manifest, filter, stack, row)?,
                 None => vec![],
             };
-            if old_indexed.is_none() && entries.is_empty() {
+            if old.is_none() && entries.is_empty() {
                 continue;
             }
             let tuple_key = match (new, old) {
@@ -1777,7 +1763,7 @@ impl SessionTx<'_> {
                 (None, Some(row)) => row[..key_len].to_vec(),
                 (None, None) => continue,
             };
-            items.push((old_indexed, entries, tuple_key));
+            items.push((*old, entries, tuple_key));
         }
         if items.is_empty() {
             return Ok(());
@@ -1788,9 +1774,9 @@ impl SessionTx<'_> {
         self.hnsw_mutations_incomplete += 1;
         let result = (|| -> Result<()> {
             let mut pending = Vec::with_capacity(items.len());
-            for (old, _, tuple_key) in &items {
+            for (_, _, tuple_key) in &items {
                 let raw = layout_v2::encode_tuple_key(tuple_key);
-                let is_pending = old.is_some() && self.hnsw_pending_exists(idx_table, &raw)?;
+                let is_pending = self.hnsw_pending_exists(idx_table, &raw)?;
                 pending.push((raw, is_pending));
             }
             // 1. Remove every graph vertex of the batch's graph keys, with the

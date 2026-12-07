@@ -2204,11 +2204,6 @@ impl<'a> SessionTx<'a> {
         let has_fts_indices = !relation_store.fts_indices.is_empty();
         let has_lsh_indices = !relation_store.lsh_indices.is_empty();
         let fts_processors = self.make_fts_lsh_processors(relation_store)?;
-        let hnsw_filters = if has_hnsw_indices {
-            Self::make_hnsw_filters(relation_store)?
-        } else {
-            BTreeMap::new()
-        };
         let mut new_tuples: Vec<DataValue> = vec![];
         let mut old_tuples: Vec<DataValue> = vec![];
         let mut stack = vec![];
@@ -2253,14 +2248,11 @@ impl<'a> SessionTx<'a> {
                         }
                     }
                     if has_hnsw_indices {
-                        for (name, (idx_handle, manifest)) in relation_store.hnsw_indices.iter() {
-                            let filter = hnsw_filters.get(name);
+                        for (idx_handle, manifest) in relation_store.hnsw_indices.values() {
                             self.hnsw_remove_deferred_or_sync(
                                 manifest,
                                 relation_store,
                                 idx_handle,
-                                filter,
-                                &mut stack,
                                 &tup,
                             )?;
                         }

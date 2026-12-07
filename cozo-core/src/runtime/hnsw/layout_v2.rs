@@ -38,14 +38,16 @@ pub(crate) const V2_CANARY_TAG: i64 = 1;
 pub(crate) const V2_REV_TAG: i64 = 2;
 pub(crate) const V2_PENDING_TAG: i64 = 3;
 
-pub(crate) const V2_PENDING_VERSION: u8 = 0x01;
+/// 0x02 since 2026-12-07: `vec_count` and `vec_dim` widened to u32 (0x01
+/// had u16 fields; it was never released and now decodes as corruption).
+pub(crate) const V2_PENDING_VERSION: u8 = 0x02;
 /// The only record kind: the row's current indexed vectors. (Op byte 0x02,
 /// a pending delete, existed before the 2026-12-07 redesign and was never
 /// released; it now decodes as corruption.)
 pub(crate) const V2_PENDING_OP_UPSERT: u8 = 0x01;
 pub(crate) const V2_PENDING_DTYPE_F32: u8 = 0x00;
 pub(crate) const V2_PENDING_DTYPE_F64: u8 = 0x01;
-pub(crate) const V2_PENDING_HEADER_LEN: usize = 16;
+pub(crate) const V2_PENDING_HEADER_LEN: usize = 20;
 pub(crate) const V2_PENDING_ENTRY_HEADER_LEN: usize = 6;
 
 /// Encode a `CompoundKey = (tuple_key, field, sub_idx)` into raw memcmp bytes
@@ -821,9 +823,9 @@ impl<'a> V2PendingBorrowed<'a> {
                 reserved
             );
         }
-        let vec_count = u16::from_le_bytes([buf[4], buf[5]]) as usize;
-        let vec_dim = u16::from_le_bytes([buf[6], buf[7]]) as usize;
-        let commit_tt = i64::from_le_bytes(buf[8..16].try_into().unwrap());
+        let vec_count = u32::from_le_bytes(buf[4..8].try_into().unwrap()) as usize;
+        let vec_dim = u32::from_le_bytes(buf[8..12].try_into().unwrap()) as usize;
+        let commit_tt = i64::from_le_bytes(buf[12..20].try_into().unwrap());
 
         match op {
             V2_PENDING_OP_UPSERT => {
@@ -943,14 +945,14 @@ impl V2PendingRecord {
         if entries.is_empty() {
             bail!("HNSW pending record must contain at least one vector");
         }
-        let vec_count_u16 = u16::try_from(entries.len()).map_err(|_| {
+        let vec_count_u32 = u32::try_from(entries.len()).map_err(|_| {
             miette!(
-                "HNSW pending record vec_count {} exceeds u16::MAX",
+                "HNSW pending record vec_count {} exceeds u32::MAX",
                 entries.len()
             )
         })?;
-        let vec_dim_u16 = u16::try_from(vec_dim)
-            .map_err(|_| miette!("HNSW pending record vec_dim {} exceeds u16::MAX", vec_dim))?;
+        let vec_dim_u32 = u32::try_from(vec_dim)
+            .map_err(|_| miette!("HNSW pending record vec_dim {} exceeds u32::MAX", vec_dim))?;
         let elem_size = match dtype {
             VecElementType::F32 => 4usize,
             VecElementType::F64 => 8usize,
@@ -962,8 +964,8 @@ impl V2PendingRecord {
         buf.push(V2_PENDING_OP_UPSERT);
         buf.push(dtype_byte);
         buf.push(0);
-        buf.extend_from_slice(&vec_count_u16.to_le_bytes());
-        buf.extend_from_slice(&vec_dim_u16.to_le_bytes());
+        buf.extend_from_slice(&vec_count_u32.to_le_bytes());
+        buf.extend_from_slice(&vec_dim_u32.to_le_bytes());
         buf.extend_from_slice(&self.commit_tt.to_le_bytes());
 
         for entry in entries {
@@ -1430,7 +1432,7 @@ mod tests {
             ],
         };
         let encoded_f32 = rec_f32.encode(VecElementType::F32, 3).unwrap();
-        assert_eq!(encoded_f32.len(), 16 + 2 * (6 + 3 * 4));
+        assert_eq!(encoded_f32.len(), 20 + 2 * (6 + 3 * 4));
         let decoded_f32 = V2PendingRecord::decode(&encoded_f32, VecElementType::F32, 3).unwrap();
         assert_eq!(rec_f32, decoded_f32);
 
@@ -1444,7 +1446,7 @@ mod tests {
             }],
         };
         let encoded_f64 = rec_f64.encode(VecElementType::F64, 2).unwrap();
-        assert_eq!(encoded_f64.len(), 16 + (6 + 2 * 8));
+        assert_eq!(encoded_f64.len(), 20 + (6 + 2 * 8));
         assert_eq!(
             V2PendingRecord::decode(&encoded_f64, VecElementType::F64, 2).unwrap(),
             rec_f64
@@ -1458,10 +1460,13 @@ mod tests {
         assert!(empty.encode(VecElementType::F32, 3).is_err());
 
         // Strict corruption checks
-        assert!(V2PendingRecord::decode(&encoded_f32[..15], VecElementType::F32, 3).is_err());
-        let mut bad = encoded_f32.clone();
-        bad[0] = 0x02; // bad version
-        assert!(V2PendingRecord::decode(&bad, VecElementType::F32, 3).is_err());
+        assert!(V2PendingRecord::decode(&encoded_f32[..19], VecElementType::F32, 3).is_err());
+        for version in [0x01u8, 0x03] {
+            // 0x01 was the pre-release layout with u16 counts.
+            let mut bad = encoded_f32.clone();
+            bad[0] = version;
+            assert!(V2PendingRecord::decode(&bad, VecElementType::F32, 3).is_err());
+        }
         for op in [0x02u8, 0x03] {
             // 0x02 was the pre-release delete record; it is not produced or read.
             let mut bad = encoded_f32.clone();
@@ -1479,10 +1484,25 @@ mod tests {
         let mut bad = encoded_f32.clone();
         bad.push(0);
         assert!(V2PendingRecord::decode(&bad, VecElementType::F32, 3).is_err());
-        // A header-only record (the old delete layout)
-        let mut header_only = encoded_f32[..16].to_vec();
-        header_only[4] = 0;
-        header_only[5] = 0;
+        // A header-only record (no vectors)
+        let mut header_only = encoded_f32[..20].to_vec();
+        header_only[4..8].copy_from_slice(&0u32.to_le_bytes());
         assert!(V2PendingRecord::decode(&header_only, VecElementType::F32, 3).is_err());
+        // A count past u16::MAX round-trips (65,536 one-dim vectors).
+        let many = V2PendingRecord {
+            commit_tt: 0,
+            entries: (0..65_536)
+                .map(|i| V2PendingEntry {
+                    field: 1,
+                    sub_idx: i,
+                    vec: Vector::F32(Array1::from_vec(vec![i as f32])),
+                })
+                .collect(),
+        };
+        let encoded = many.encode(VecElementType::F32, 1).unwrap();
+        assert_eq!(
+            V2PendingRecord::decode(&encoded, VecElementType::F32, 1).unwrap(),
+            many
+        );
     }
 }

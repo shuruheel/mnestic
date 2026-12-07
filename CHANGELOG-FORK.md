@@ -43,7 +43,9 @@ provenance and licensing.
   - The list is folded into the graph after scripts and transactions commit,
     in short transactions of 64 rows (32 on transaction-time relations), once
     it reaches half the cap. `Db::set_hnsw_deferred_upkeep(false)` turns this
-    off; `Db::drain_hnsw_pending(max_rows)` drains on your schedule.
+    off; `Db::drain_hnsw_pending(max_rows)` drains on your schedule. After
+    a multi-statement transaction the drain runs on its worker thread once
+    the commit is reported, so `commit()` can return before it finishes.
   - Only inserts are deferred. Deleting a row that is in the graph, or a row
     leaving the index's `filter`, removes it synchronously (the cost of a
     delete today). Replacing a row's vectors removes the old vectors
