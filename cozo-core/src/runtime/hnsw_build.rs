@@ -1174,6 +1174,8 @@ mod tests {
             extend_candidates: false,
             keep_pruned_connections: false,
             layout_version: crate::runtime::hnsw::HNSW_LAYOUT_V2,
+            deferred_maintenance: false,
+            pending_cap: 0,
         }
     }
 

@@ -945,10 +945,16 @@ fn upkeep_link(db: &DbInstance) -> std::sync::Arc<crate::runtime::hnsw::deferred
 /// Wait (up to 60 s) until the index has no PENDING record.
 fn wait_drained(db: &DbInstance, rel: &str) -> HnswVerifyReport {
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+    // While the worker drains, a snapshot's PENDING count and the counter
+    // (read just after) can straddle a committed sub-batch, so poll only the
+    // on-disk count and compare the counter once the drain has finished.
     loop {
-        let rep = check(db, rel, "idx", "waiting for the background drain");
-        if rep.pending_records == 0 || std::time::Instant::now() > deadline {
-            return rep;
+        let (rep, _) = verify_raw(db, rel, "idx");
+        let pending = rep
+            .unwrap_or_else(|e| panic!("waiting for the background drain: verify failed: {e:?}"))
+            .pending_records;
+        if pending == 0 || std::time::Instant::now() > deadline {
+            return check(db, rel, "idx", "after the background drain");
         }
         std::thread::sleep(std::time::Duration::from_millis(10));
     }
