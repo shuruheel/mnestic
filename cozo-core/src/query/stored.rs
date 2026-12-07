@@ -598,7 +598,6 @@ impl<'a> SessionTx<'a> {
                     stack,
                     old,
                     new_kv,
-                    0,
                     Some(vec_cache),
                 )?;
             } else {
@@ -610,7 +609,6 @@ impl<'a> SessionTx<'a> {
                     stack,
                     old,
                     new_kv,
-                    0,
                     None,
                 )?;
             }
@@ -656,7 +654,6 @@ impl<'a> SessionTx<'a> {
                 stack,
                 old,
                 new_kv,
-                0,
                 None,
             )?;
         }
@@ -680,7 +677,6 @@ impl<'a> SessionTx<'a> {
                 stack,
                 None,
                 new_kv,
-                0,
                 None,
             )?;
         }
@@ -2266,7 +2262,6 @@ impl<'a> SessionTx<'a> {
                                 filter,
                                 &mut stack,
                                 &tup,
-                                0,
                             )?;
                         }
                     }

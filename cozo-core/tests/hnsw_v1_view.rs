@@ -376,8 +376,8 @@ fn deferred_index_reads_the_graph_and_skips_pending_records() {
         assert_eq!(layout_of(db, "pts"), 2);
         check_view(db, "pts:idx", &["g", "id"], n);
 
-        // With upkeep off these writes stay PENDING: the view keeps showing
-        // the graph as it stands, never a PENDING record.
+        // With upkeep off the inserts stay PENDING and the view never shows a
+        // PENDING record; the deletes of graph rows are synchronous.
         let more: Vec<String> = (n as i64..n as i64 + 10)
             .map(|i| format!("[{}, 'p{i}', {}]", i % 3, vec_lit(i, 4)))
             .collect();
@@ -389,7 +389,7 @@ fn deferred_index_reads_the_graph_and_skips_pending_records() {
             ),
         );
         run(db, "?[g, id] <- [[0, 'p0'], [1, 'p1']] :rm pts {g, id}");
-        check_view(db, "pts:idx", &["g", "id"], n);
+        check_view(db, "pts:idx", &["g", "id"], n - 2);
         let pending_new = run(
             db,
             &format!(
@@ -416,7 +416,7 @@ fn deferred_index_reads_the_graph_and_skips_pending_records() {
             "{ids:?}"
         );
 
-        assert_eq!(db.drain_hnsw_pending(None).unwrap(), 12);
+        assert_eq!(db.drain_hnsw_pending(None).unwrap(), 10);
         check_view(db, "pts:idx", &["g", "id"], n + 10 - 2);
     });
 }

@@ -219,12 +219,12 @@ impl From<HnswIndexManifest> for HnswIndexManifestRepr {
 
 impl From<HnswIndexManifestRepr> for HnswIndexManifest {
     fn from(r: HnswIndexManifestRepr) -> Self {
-        let (layout_version, deferred_maintenance) =
-            if r.layout_version == HNSW_LAYOUT_V2_DEFERRED {
-                (HNSW_LAYOUT_V2, true)
-            } else {
-                (r.layout_version, r.deferred_maintenance)
-            };
+        let (layout_version, deferred_maintenance) = if r.layout_version == HNSW_LAYOUT_V2_DEFERRED
+        {
+            (HNSW_LAYOUT_V2, true)
+        } else {
+            (r.layout_version, r.deferred_maintenance)
+        };
         HnswIndexManifest {
             base_relation: r.base_relation,
             index_name: r.index_name,
@@ -319,6 +319,10 @@ impl HnswIndexManifest {
 }
 
 pub(crate) mod deferred;
+#[cfg(test)]
+mod deferred_invariant_tests;
+#[cfg(test)]
+mod deferred_review_tests;
 #[cfg(test)]
 mod deferred_tests;
 pub(crate) mod kernels;
@@ -1550,7 +1554,7 @@ impl SessionTx<'_> {
     ) -> Result<()> {
         if manifest.is_layout_v2()? {
             return self.hnsw_put_vector_v2(
-                tuple, q, idx, subidx, manifest, orig_table, idx_table, vec_cache, presearch, None,
+                tuple, q, idx, subidx, manifest, orig_table, idx_table, vec_cache, presearch,
             );
         }
         let tuple_key = &tuple[..orig_table.index_key_len()];
@@ -2328,45 +2332,24 @@ impl SessionTx<'_> {
         idx_table: &RelationHandle,
         found_nn: &mut PriorityQueue<(Vec<u8>, u16), OrderedFloat<f64>>,
         vec_cache: &mut VectorCache<'_, '_>,
-        suppressed_base_keys: Option<&FxHashSet<Vec<u8>>>,
-        seed_suppressed: Option<Vec<u8>>,
     ) -> Result<()> {
         let _search = timer(Counter::HnswSearch, Counter::HnswSearchNs);
         let q_norm_sq = vec_cache.vec_norm_sq(q);
         let mut visited: FxHashSet<Vec<u8>> = FxHashSet::default();
         let mut candidates: PriorityQueue<Vec<u8>, Reverse<OrderedFloat<f64>>> =
             PriorityQueue::new();
-        let mut suppressed_expand: std::collections::VecDeque<Vec<u8>> =
-            std::collections::VecDeque::new();
 
         for ((item, _tlen), dist) in found_nn.iter() {
             visited.insert(item.clone());
             candidates.push(item.clone(), Reverse(*dist));
         }
-        if let Some(ep) = seed_suppressed {
-            if visited.insert(ep.clone()) {
-                suppressed_expand.push_back(ep);
-            }
-        }
 
         let mut unvisited: Vec<(Vec<u8>, u16)> = Vec::new();
-        loop {
-            let candidate = if let Some(supp) = suppressed_expand.pop_front() {
-                supp
-            } else if let Some((candidate, Reverse(OrderedFloat(candidate_dist)))) = candidates.pop()
-            {
-                if found_nn.len() >= ef {
-                    if let Some((_, OrderedFloat(furthest_dist))) = found_nn.peek() {
-                        if distance_is_farther(candidate_dist, *furthest_dist) {
-                            break;
-                        }
-                    }
-                }
-                candidate
-            } else {
+        while let Some((candidate, Reverse(OrderedFloat(candidate_dist)))) = candidates.pop() {
+            let (_, OrderedFloat(furthest_dist)) = found_nn.peek().unwrap();
+            if distance_is_farther(candidate_dist, *furthest_dist) {
                 break;
-            };
-
+            }
             count(Counter::HnswAdjScan, 1);
             let out_key = layout_v2::encode_out_key_raw(idx_table.id, cur_level, &candidate);
             let Some(val_bytes) = self.idx_get(idx_table, &out_key)? else {
@@ -2378,17 +2361,7 @@ impl SessionTx<'_> {
             let record = layout_v2::V2VertexRecord::decode(&val_bytes)?;
             unvisited.clear();
             for entry in record.entries {
-                if visited.contains(entry.key_bytes.as_slice()) {
-                    continue;
-                }
-                let is_suppressed = suppressed_base_keys.is_some_and(|s| {
-                    s.contains(&entry.key_bytes[..entry.tuple_key_len as usize])
-                });
-                if is_suppressed {
-                    if visited.insert(entry.key_bytes.clone()) {
-                        suppressed_expand.push_back(entry.key_bytes);
-                    }
-                } else {
+                if !visited.contains(entry.key_bytes.as_slice()) {
                     unvisited.push((entry.key_bytes, entry.tuple_key_len));
                 }
             }
@@ -2397,21 +2370,21 @@ impl SessionTx<'_> {
             }
             vec_cache.ensure_raw_keys(&unvisited, orig_table, self)?;
             for (nb_bytes, nb_tlen) in unvisited.drain(..) {
-                if !visited.insert(nb_bytes.clone()) {
+                if visited.contains(nb_bytes.as_slice()) {
                     continue;
                 }
                 let neighbour_dist = vec_cache.v_dist_raw_with_norm(q, q_norm_sq, &nb_bytes);
-                let should_insert = found_nn.len() < ef
-                    || found_nn
-                        .peek()
-                        .is_none_or(|(_, OrderedFloat(f))| distance_is_closer(neighbour_dist, *f));
-                if should_insert {
+                let (_, OrderedFloat(candidate_furthest_dist)) = found_nn.peek().unwrap();
+                if found_nn.len() < ef
+                    || distance_is_closer(neighbour_dist, *candidate_furthest_dist)
+                {
                     candidates.push(nb_bytes.clone(), Reverse(OrderedFloat(neighbour_dist)));
-                    found_nn.push((nb_bytes, nb_tlen), OrderedFloat(neighbour_dist));
+                    found_nn.push((nb_bytes.clone(), nb_tlen), OrderedFloat(neighbour_dist));
                     if found_nn.len() > ef {
                         found_nn.pop();
                     }
                 }
+                visited.insert(nb_bytes);
             }
         }
 
@@ -3181,7 +3154,6 @@ impl SessionTx<'_> {
                 pre_removals,
                 no_concurrent_mutations,
                 touched_neighbours,
-                None,
             );
         }
         let mut prefix = vec![DataValue::from(0)];
@@ -3254,7 +3226,6 @@ impl SessionTx<'_> {
                 pre_removals,
                 no_concurrent_mutations,
                 touched_neighbours,
-                None,
             );
         }
         let compound_key = (tuple_key.to_vec(), idx, subidx);
@@ -3423,6 +3394,86 @@ impl SessionTx<'_> {
 
         Ok(())
     }
+
+    /// Exact scan of a deferred index's PENDING records (spec §4.2): every
+    /// inline vector is scored with the fused kernels. Unfiltered queries keep
+    /// the `k` nearest; with a query filter every candidate within `radius` is
+    /// kept (at most `pending_cap` rows) so the filter cannot starve them.
+    fn hnsw_pending_knn(
+        &self,
+        q: &Vector,
+        config: &HnswSearch,
+        unfiltered: bool,
+        vec_cache: &VectorCache<'_, '_>,
+    ) -> Result<Vec<(CompoundKey, f64)>> {
+        let (pend_lo, pend_hi) = layout_v2::encode_all_pending_bounds(config.idx_handle.id);
+        let q_norm_sq = vec_cache.vec_norm_sq(q);
+        let q_f32 = match q {
+            Vector::F32(a) => Some(a.to_vec()),
+            Vector::F64(_) => None,
+        };
+        let q_f64 = match q {
+            Vector::F64(a) => Some(a.to_vec()),
+            Vector::F32(_) => None,
+        };
+        let dim = config.manifest.vec_dim;
+        let mut scratch_f32 = vec![0.0f32; q_f32.as_ref().map_or(0, |_| dim)];
+        let mut scratch_f64 = vec![0.0f64; q_f64.as_ref().map_or(0, |_| dim)];
+        let mut pending_heap: PriorityQueue<(Vec<u8>, usize, i32), OrderedFloat<f64>> =
+            PriorityQueue::new();
+        let mut pending_all: Vec<((Vec<u8>, usize, i32), f64)> = Vec::new();
+
+        self.idx_range_visit(&config.idx_handle, &pend_lo, &pend_hi, &mut |k, v| {
+            let raw_tk = layout_v2::split_pending_key(k)?;
+            let rec = layout_v2::V2PendingBorrowed::decode(v, config.manifest.dtype, dim)?;
+            for (field, sub_idx, raw_vec) in rec.iter_entries() {
+                let dist = if let Some(qs) = &q_f32 {
+                    layout_v2::copy_le_bytes_to_f32(raw_vec, &mut scratch_f32);
+                    vec_cache.dist_f32_slice_with_norm(qs, q_norm_sq, &scratch_f32)
+                } else {
+                    let qs = q_f64.as_ref().unwrap();
+                    layout_v2::copy_le_bytes_to_f64(raw_vec, &mut scratch_f64);
+                    vec_cache.dist_f64_slice_with_norm(qs, q_norm_sq, &scratch_f64)
+                };
+                if let Some(r) = config.radius {
+                    if dist > r {
+                        continue;
+                    }
+                }
+                if !unfiltered {
+                    pending_all.push(((raw_tk.to_vec(), field, sub_idx), dist));
+                } else if pending_heap.len() < config.k
+                    || pending_heap
+                        .peek()
+                        .is_none_or(|(_, OrderedFloat(f))| distance_is_closer(dist, *f))
+                {
+                    pending_heap.push((raw_tk.to_vec(), field, sub_idx), OrderedFloat(dist));
+                    if pending_heap.len() > config.k {
+                        pending_heap.pop();
+                    }
+                }
+            }
+            Ok(true)
+        })?;
+
+        let key_len = config.base_handle.index_key_len();
+        let candidates: Vec<((Vec<u8>, usize, i32), f64)> = if unfiltered {
+            pending_heap
+                .into_iter()
+                .map(|(key, OrderedFloat(dist))| (key, dist))
+                .collect()
+        } else {
+            pending_all
+        };
+        candidates
+            .into_iter()
+            .map(|((raw_tk, field, sub_idx), dist)| {
+                let tk = layout_v2::decode_tuple_key(&raw_tk, key_len)?;
+                Ok(((tk, field, sub_idx), dist))
+            })
+            .collect()
+    }
+
     pub(crate) fn hnsw_knn(
         &self,
         q: Vector,
@@ -3463,116 +3514,18 @@ impl SessionTx<'_> {
                 .expect("as-of exact scan either succeeds or returns an error"));
         }
 
-        let mut pending_selected: Vec<(CompoundKey, f64)> = Vec::new();
+        // Deferred maintenance: rows in PENDING are not in the graph (spec
+        // §4.2), so the exact PENDING scan and the graph search are disjoint.
+        let pending_selected = if is_v2 && config.manifest.deferred_maintenance {
+            self.hnsw_pending_knn(&q, config, filter_bytecode.is_none(), &vec_cache)?
+        } else {
+            Vec::new()
+        };
         let mut found_nn: PriorityQueue<CompoundKey, OrderedFloat<f64>> = if is_v2 {
-            // Step 1 (W4): When deferred_maintenance is enabled, scan PENDING in
-            // one sequential range visit, scoring inline vectors with W1's fused
-            // kernels and collecting suppressed base keys.
-            let mut suppressed_base_keys: FxHashSet<Vec<u8>> = FxHashSet::default();
-            if config.manifest.deferred_maintenance {
-                let (pend_lo, pend_hi) = layout_v2::encode_all_pending_bounds(config.idx_handle.id);
-                let q_norm_sq = vec_cache.vec_norm_sq(&q);
-                let q_f32 = match &q {
-                    Vector::F32(a) => Some(a.as_slice().map(|s| s.to_vec()).unwrap_or_else(|| a.to_vec())),
-                    Vector::F64(_) => None,
-                };
-                let q_f64 = match &q {
-                    Vector::F64(a) => Some(a.as_slice().map(|s| s.to_vec()).unwrap_or_else(|| a.to_vec())),
-                    Vector::F32(_) => None,
-                };
-                let mut scratch_f32: Vec<f32> = if q_f32.is_some() {
-                    vec![0.0f32; config.manifest.vec_dim]
-                } else {
-                    Vec::new()
-                };
-                let mut scratch_f64: Vec<f64> = if q_f64.is_some() {
-                    vec![0.0f64; config.manifest.vec_dim]
-                } else {
-                    Vec::new()
-                };
-                let unfiltered = filter_bytecode.is_none();
-                let mut pending_heap: PriorityQueue<(Vec<u8>, usize, i32), OrderedFloat<f64>> =
-                    PriorityQueue::new();
-                let mut pending_all: Vec<(Vec<u8>, usize, i32, f64)> = Vec::new();
-
-                self.idx_range_visit(&config.idx_handle, &pend_lo, &pend_hi, &mut |k, v| {
-                    let raw_tk = layout_v2::split_pending_key(k)?;
-                    suppressed_base_keys.insert(raw_tk.to_vec());
-                    let borrowed = layout_v2::V2PendingBorrowed::decode(
-                        v,
-                        config.manifest.dtype,
-                        config.manifest.vec_dim,
-                    )?;
-                    if matches!(borrowed, layout_v2::V2PendingBorrowed::Upsert { .. }) {
-                        for (field, sub_idx, raw_vec) in borrowed.iter_upsert_entries() {
-                            let dist = if let Some(ref qs) = q_f32 {
-                                layout_v2::copy_le_bytes_to_f32(raw_vec, &mut scratch_f32);
-                                vec_cache.dist_f32_slice_with_norm(qs, q_norm_sq, &scratch_f32)
-                            } else {
-                                let qs = q_f64.as_ref().unwrap();
-                                layout_v2::copy_le_bytes_to_f64(raw_vec, &mut scratch_f64);
-                                vec_cache.dist_f64_slice_with_norm(qs, q_norm_sq, &scratch_f64)
-                            };
-                            if let Some(r) = config.radius {
-                                if dist > r {
-                                    continue;
-                                }
-                            }
-                            if unfiltered {
-                                if pending_heap.len() < config.k
-                                    || pending_heap.peek().is_none_or(|(_, OrderedFloat(f))| {
-                                        distance_is_closer(dist, *f)
-                                    })
-                                {
-                                    pending_heap.push(
-                                        (raw_tk.to_vec(), field, sub_idx),
-                                        OrderedFloat(dist),
-                                    );
-                                    if pending_heap.len() > config.k {
-                                        pending_heap.pop();
-                                    }
-                                }
-                            } else {
-                                pending_all.push((raw_tk.to_vec(), field, sub_idx, dist));
-                            }
-                        }
-                    }
-                    Ok(true)
-                })?;
-
-                let key_len = config.base_handle.index_key_len();
-                if unfiltered {
-                    pending_selected.reserve(pending_heap.len());
-                    for ((raw_tk, field, sub_idx), OrderedFloat(dist)) in pending_heap.into_iter() {
-                        let tk = layout_v2::decode_tuple_key(&raw_tk, key_len)?;
-                        pending_selected.push(((tk, field, sub_idx), dist));
-                    }
-                } else {
-                    pending_selected.reserve(pending_all.len());
-                    for (raw_tk, field, sub_idx, dist) in pending_all {
-                        let tk = layout_v2::decode_tuple_key(&raw_tk, key_len)?;
-                        pending_selected.push(((tk, field, sub_idx), dist));
-                    }
-                }
-            }
-
-            let suppressed_opt = if suppressed_base_keys.is_empty() {
-                None
-            } else {
-                Some(&suppressed_base_keys)
-            };
-
-            // Step 2: Suppressed-aware HNSW v2 graph search.
-            // Bypass all early-return sites whenever `!pending_selected.is_empty()`.
-            if let Some((bottom_level, ep_bytes, ep_tlen, _ep_key)) =
-                self.hnsw_find_entry_point_v2(&config.base_handle, &config.idx_handle)?
-            {
-                let ep_is_suppressed = suppressed_opt
-                    .is_some_and(|s| s.contains(&ep_bytes[..ep_tlen as usize]));
-                let mut raw_nn = PriorityQueue::new();
-                let mut carry_seed_suppressed = if ep_is_suppressed {
-                    Some(ep_bytes)
-                } else {
+            match self.hnsw_find_entry_point_v2(&config.base_handle, &config.idx_handle)? {
+                None if pending_selected.is_empty() => return Ok(vec![]),
+                None => PriorityQueue::new(),
+                Some((bottom_level, ep_bytes, ep_tlen, _ep_key)) => {
                     vec_cache.ensure_raw_keys(
                         &[(ep_bytes.clone(), ep_tlen)],
                         &config.base_handle,
@@ -3580,55 +3533,41 @@ impl SessionTx<'_> {
                     )?;
                     let q_norm_sq = vec_cache.vec_norm_sq(&q);
                     let ep_distance = vec_cache.v_dist_raw_with_norm(&q, q_norm_sq, &ep_bytes);
+                    let mut raw_nn = PriorityQueue::new();
                     raw_nn.push((ep_bytes, ep_tlen), OrderedFloat(ep_distance));
-                    None
-                };
-                for current_level in bottom_level..0 {
+                    for current_level in bottom_level..0 {
+                        self.hnsw_search_level_v2(
+                            &q,
+                            1,
+                            current_level,
+                            &config.base_handle,
+                            &config.idx_handle,
+                            &mut raw_nn,
+                            &mut vec_cache,
+                        )?;
+                    }
                     self.hnsw_search_level_v2(
                         &q,
-                        1,
-                        current_level,
+                        config.ef,
+                        0,
                         &config.base_handle,
                         &config.idx_handle,
                         &mut raw_nn,
                         &mut vec_cache,
-                        suppressed_opt,
-                        carry_seed_suppressed.clone(),
                     )?;
-                    if !raw_nn.is_empty() {
-                        carry_seed_suppressed = None;
+                    if config.filter.is_none() {
+                        while raw_nn.len() > config.k {
+                            raw_nn.pop();
+                        }
                     }
-                }
-                self.hnsw_search_level_v2(
-                    &q,
-                    config.ef,
-                    0,
-                    &config.base_handle,
-                    &config.idx_handle,
-                    &mut raw_nn,
-                    &mut vec_cache,
-                    suppressed_opt,
-                    carry_seed_suppressed,
-                )?;
-                if raw_nn.is_empty() && pending_selected.is_empty() {
-                    return Ok(vec![]);
-                }
-                if config.filter.is_none() {
-                    while raw_nn.len() > config.k {
-                        raw_nn.pop();
+                    let key_len = config.base_handle.index_key_len();
+                    let mut decoded_nn = PriorityQueue::with_capacity(raw_nn.len());
+                    for ((raw_ck, _), dist) in raw_nn.into_iter() {
+                        let ck = layout_v2::decode_compound_key(&raw_ck, key_len)?;
+                        decoded_nn.push(ck, dist);
                     }
+                    decoded_nn
                 }
-                let key_len = config.base_handle.index_key_len();
-                let mut decoded_nn = PriorityQueue::with_capacity(raw_nn.len());
-                for ((raw_ck, _), dist) in raw_nn.into_iter() {
-                    let ck = layout_v2::decode_compound_key(&raw_ck, key_len)?;
-                    decoded_nn.push(ck, dist);
-                }
-                decoded_nn
-            } else if pending_selected.is_empty() {
-                return Ok(vec![]);
-            } else {
-                PriorityQueue::new()
             }
         } else {
             let ep_res = config

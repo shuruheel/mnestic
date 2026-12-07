@@ -23,8 +23,7 @@
 //! - `REV` rows are internal and yield nothing;
 //! - `PENDING` records (deferred maintenance) yield nothing: the view shows
 //!   the graph, and a row whose index write is still pending is not in the
-//!   graph until the drain folds it in. A vertex with a pending delete or
-//!   replacement keeps its old graph rows until then.
+//!   graph until the drain folds it in.
 //!
 //! v2 keeps no pruned links, so `ignore_link` is always `false` and only live
 //! directed links appear. Rows come out in key order, so prefix and range

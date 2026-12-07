@@ -216,24 +216,23 @@ fn deferred_empty_graph_and_all_graph_deleted_bypass_early_returns() {
     assert_eq!(rep.layer0_vertices, 3);
     assert_eq!(rep.pending_records, 0);
 
-    // 2. Delete EVERY graph vertex (1, 2, 3) while inserting new pending rows (10, 11)
-    //    Graph has 3 vertices (all suppressed!), PENDING has 3 Deletes + 2 Upserts.
-    //    Search MUST NOT panic on suppressed entry point and MUST bypass early returns #2 and #3!
+    // 2. Delete EVERY graph vertex (1, 2, 3) while inserting new pending rows (10, 11).
+    //    Deletes of graph rows are synchronous, so the graph is empty again and
+    //    PENDING holds the 2 new rows: search takes the empty-graph path.
     run(&db, "?[id] <- [[1], [2], [3]] :rm items { id }");
     run(
         &db,
         "?[id, v] <- [[10, vec([1.0, 0.0, 0.0, 0.0])], [11, vec([0.0, 1.0, 0.0, 0.0])]] :put items { id => v }",
     );
     let rep = verify_index(&db, "items", "idx");
-    assert_eq!(rep.layer0_vertices, 3);
-    assert_eq!(rep.pending_records, 5);
+    assert_eq!(rep.layer0_vertices, 0);
+    assert_eq!(rep.pending_records, 2);
 
     let ids = knn_ids(&db, "items", "idx", &[1.0, 0.0, 0.0, 0.0], 5, 16);
     assert_eq!(ids, vec![10, 11]);
 
-    // Drain deletes-first + upserts -> only 10 and 11 remain
     let drained = db.drain_hnsw_pending(None).unwrap();
-    assert_eq!(drained, 5);
+    assert_eq!(drained, 2);
     let rep = verify_index(&db, "items", "idx");
     assert_eq!(rep.layer0_vertices, 2);
     assert_eq!(rep.pending_records, 0);
@@ -244,12 +243,12 @@ fn deferred_empty_graph_and_all_graph_deleted_bypass_early_returns() {
 }
 
 #[test]
-fn deferred_suppressed_ep_adjacent_deletes_and_cap_fallback_extend_candidates() {
+fn deferred_ep_adjacent_deletes_and_cap_fallback_extend_candidates() {
     let db = DbInstance::new("mem", "", Default::default()).unwrap();
     db.set_hnsw_deferred_upkeep(false);
     let mut rng = StdRng::seed_from_u64(42);
     run(&db, ":create g { id: Int => v: <F32; 8> }");
-    // Enable extend_candidates: true and small m=4 so neighbour shrinks + 2-hop extensions exercise suppressed-aware code!
+    // extend_candidates: true and small m=4 so neighbour shrinks and 2-hop extensions run in cap-fallback inserts.
     run(
         &db,
         "::hnsw create g:idx { dim: 8, dtype: F32, fields: [v], distance: Cosine, m: 4, ef_construction: 16, extend_candidates: true, keep_pruned_connections: true, deferred_maintenance: true, pending_cap: 8 }",
@@ -270,8 +269,8 @@ fn deferred_suppressed_ep_adjacent_deletes_and_cap_fallback_extend_candidates() 
     assert_eq!(rep.layer0_vertices, 20);
     assert_eq!(rep.pending_records, 0);
 
-    // Find the current entry point and delete it + 3 adjacent rows (filling half of pending_cap = 8),
-    // replace 2 rows, and insert 2 new rows -> fills pending_cap to 8.
+    // Find the current entry point and delete it + 3 adjacent rows (synchronous
+    // removals), replace 2 rows (they leave the graph and take 2 pending slots).
     let ep_id = {
         let DbInstance::Mem(inner) = &db else {
             unreachable!()
@@ -310,9 +309,8 @@ fn deferred_suppressed_ep_adjacent_deletes_and_cap_fallback_extend_candidates() 
         run_params(&db, "?[id, v] <- [[$id, vec($v)]] :put g { id => v }", p);
     }
 
-    // Now insert 15 more rows: the first 2 fill pending_cap=8, the next 13 force
-    // synchronous cap-fallback inserts (with extend_candidates: true and neighbour shrinks!)
-    // while the entry point and 3 neighbours are pending-deleted in PENDING!
+    // Now insert 15 more rows: the first 6 fill pending_cap=8, the next 9 are
+    // synchronous cap-fallback inserts (with extend_candidates: true and neighbour shrinks).
     for id in 20..35i64 {
         let v = rand_vec(&mut rng, 8);
         vecs.insert(id, v.clone());
@@ -371,7 +369,7 @@ fn deferred_multi_vector_partial_filter_and_in_tx_ryw() {
     db.drain_hnsw_pending(None).unwrap();
     assert_eq!(verify_index(&db, "mv", "idx").layer0_vertices, 3);
 
-    // Shorten list to 1 vector [0, 0, 0, 1] -> old sub-indices 0,1,2 MUST be suppressed immediately!
+    // Shorten list to 1 vector [0, 0, 0, 1] -> sub-vectors 0,1,2 leave the graph at once, the new one is pending.
     run(
         &db,
         "?[id, vs] <- [[1, [vec([0.0,0.0,0.0,1.0])]]] :put mv { id => vs }",
@@ -390,7 +388,7 @@ fn deferred_multi_vector_partial_filter_and_in_tx_ryw() {
     db.drain_hnsw_pending(None).unwrap();
     assert_eq!(verify_index(&db, "mv", "idx").layer0_vertices, 1);
 
-    // Empty list -> becomes Delete in PENDING -> search returns empty
+    // Empty list -> the pending record is deleted -> search returns empty
     run(&db, "?[id, vs] <- [[1, []]] :put mv { id => vs }");
     assert!(knn_ids(&db, "mv", "idx", &[0.0, 0.0, 0.0, 1.0], 5, 16).is_empty());
     db.drain_hnsw_pending(None).unwrap();
@@ -434,7 +432,7 @@ fn deferred_multi_vector_partial_filter_and_in_tx_ryw() {
     assert_eq!(res.rows.len(), 1);
     assert_eq!(res.rows[0][0].get_int().unwrap(), 3);
 
-    // Row 2 leaves filter before drain -> overwritten in PENDING as Delete
+    // Row 2 leaves the filter before drain -> its pending record is deleted
     run(
         &db,
         "?[id, active, tag, v] <- [[2, false, 'x', vec([1.0,0.0,0.0,0.0])]] :put pf { id => active, tag, v }",
@@ -529,11 +527,12 @@ fn deferred_txtime_as_of_and_reindex() {
     assert_eq!(db.drain_hnsw_pending(None).unwrap(), 1);
     assert_eq!(verify_index(&db, "docs", "idx").pending_records, 0);
 
-    // Retract id=10 at t3 (deferred)
+    // Retract id=10 at t3: it is in the graph, so it leaves the graph at once.
     run(&db, "?[id] <- [[10]] :rm docs { id }");
     let t3 = max_tt();
     assert!(t3 > t2);
-    assert_eq!(verify_index(&db, "docs", "idx").pending_records, 1);
+    let rep = verify_index(&db, "docs", "idx");
+    assert_eq!((rep.pending_records, rep.layer0_vertices), (0, 3));
 
     // Verify :as_of(t1), :as_of(t2), :as_of(t3), and current-belief!
     let as_of_t1 = run(
@@ -565,8 +564,7 @@ fn deferred_txtime_as_of_and_reindex() {
     let current = knn_ids(&db, "docs", "idx", &[0.5, 0.5, 0.5, 0.5], 10, 16);
     assert!(!current.contains(&10));
 
-    // Drain retract and verify
-    assert_eq!(db.drain_hnsw_pending(None).unwrap(), 1);
+    assert_eq!(db.drain_hnsw_pending(None).unwrap(), 0);
     let rep = verify_index(&db, "docs", "idx");
     assert_eq!(rep.pending_records, 0);
     assert_eq!(rep.layer0_vertices, 3);
@@ -1015,7 +1013,6 @@ fn review_orphan_case(deferred: bool) -> (HnswVerifyReport, Vec<i64>, usize) {
 }
 
 #[test]
-#[ignore = "red until the suppressed-vertex redesign lands (W4 review finding)"]
 fn review_pending_same_vector_orphan() {
     let (rep_sync, found_sync, in_sync) = review_orphan_case(false);
     let (rep_def, found_def, in_def) = review_orphan_case(true);

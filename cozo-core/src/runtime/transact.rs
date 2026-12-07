@@ -67,8 +67,9 @@ pub struct SessionTx<'a> {
     pub(crate) hnsw_deferred_reserved: rustc_hash::FxHashMap<RelationId, u32>,
     /// Indexes that hit `drain_trigger` in this tx; marked wanted on commit.
     pub(crate) hnsw_deferred_mark_on_commit: BTreeSet<RelationId>,
-    /// Pending keys cleared by `::reindex` in this tx; subtracted on commit.
-    pub(crate) hnsw_deferred_cleared_on_commit: rustc_hash::FxHashMap<RelationId, u32>,
+    /// PENDING records this tx deleted (a pending-only row deleted or leaving
+    /// the index, or `::reindex`); subtracted from the counter on commit.
+    pub(crate) hnsw_deferred_released_on_commit: rustc_hash::FxHashMap<RelationId, u32>,
     /// An interrupted graph mutation must never be committed by a legacy client.
     pub(crate) hnsw_mutations_incomplete: usize,
     pub(crate) keyed_access: bool,
@@ -208,7 +209,7 @@ impl Drop for SessionTx<'_> {
             self.hnsw_deferred.sub_delta(id, reserved);
         }
         self.hnsw_deferred_mark_on_commit.clear();
-        self.hnsw_deferred_cleared_on_commit.clear();
+        self.hnsw_deferred_released_on_commit.clear();
     }
 }
 
@@ -421,8 +422,8 @@ impl<'a> SessionTx<'a> {
         for id in std::mem::take(&mut self.hnsw_deferred_mark_on_commit) {
             self.hnsw_deferred.want(id);
         }
-        for (id, cleared) in std::mem::take(&mut self.hnsw_deferred_cleared_on_commit) {
-            self.hnsw_deferred.sub_delta(id, cleared);
+        for (id, released) in std::mem::take(&mut self.hnsw_deferred_released_on_commit) {
+            self.hnsw_deferred.sub_delta(id, released);
         }
     }
 
@@ -431,7 +432,7 @@ impl<'a> SessionTx<'a> {
             self.hnsw_deferred.sub_delta(id, reserved);
         }
         self.hnsw_deferred_mark_on_commit.clear();
-        self.hnsw_deferred_cleared_on_commit.clear();
+        self.hnsw_deferred_released_on_commit.clear();
     }
 
     fn commit_tx_inner(&mut self) -> Result<()> {

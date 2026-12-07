@@ -35,7 +35,6 @@ impl SessionTx<'_> {
         orig_table: &RelationHandle,
         vec_cache: &mut VectorCache<'_, '_>,
         trusted_diverse_prefix: usize,
-        suppressed_base_keys: Option<&FxHashSet<Vec<u8>>>,
     ) -> Result<(Vec<V2NeighbourEntry>, usize)> {
         if manifest.extend_candidates && !candidates.is_empty() {
             let mut seen: FxHashSet<Vec<u8>> =
@@ -49,11 +48,6 @@ impl SessionTx<'_> {
             for val_bytes in raw_outs.into_iter().flatten() {
                 let rec = V2VertexRecord::decode(&val_bytes)?;
                 for entry in rec.entries {
-                    if suppressed_base_keys.is_some_and(|s| {
-                        s.contains(&entry.key_bytes[..entry.tuple_key_len as usize])
-                    }) {
-                        continue;
-                    }
                     if seen.insert(entry.key_bytes.clone()) {
                         extra.push((entry.key_bytes, entry.tuple_key_len));
                     }
@@ -169,7 +163,6 @@ impl SessionTx<'_> {
         idx_table: &RelationHandle,
         vec_cache: &mut VectorCache<'_, '_>,
         presearch: Option<HnswPresearch>,
-        suppressed_base_keys: Option<&FxHashSet<Vec<u8>>>,
     ) -> Result<()> {
         let key_len = orig_table.index_key_len();
         let tuple_key = &tuple[..key_len];
@@ -198,17 +191,8 @@ impl SessionTx<'_> {
                 return Ok(());
             }
             self.hnsw_remove_vec_v2(
-                tuple_key,
-                idx,
-                subidx,
-                manifest,
-                orig_table,
-                idx_table,
-                vec_cache,
+                tuple_key, idx, subidx, manifest, orig_table, idx_table, vec_cache, None, false,
                 None,
-                false,
-                None,
-                suppressed_base_keys,
             )?;
         }
 
@@ -242,71 +226,52 @@ impl SessionTx<'_> {
                 && pre.is_usable(manifest)
         });
 
-        let (target_level, mut found_nn_raw, mut pre_levels, pre_shrinks, mut carry_seed_suppressed) =
-            match presearch {
-                Some(pre) => {
-                    let level_map: BTreeMap<i64, PresearchedLevel> =
-                        pre.levels.into_iter().map(|l| (l.level, l)).collect();
-                    (
-                        pre.target_level,
-                        PriorityQueue::new(),
-                        Some(level_map),
-                        Some(pre.shrinks),
-                        None,
-                    )
-                }
-                None => {
-                    let ep_is_suppressed = suppressed_base_keys
-                        .is_some_and(|s| s.contains(&ep_bytes[..ep_tlen as usize]));
-                    let mut found_nn = PriorityQueue::new();
-                    let mut seed_supp = if ep_is_suppressed {
-                        Some(ep_bytes)
-                    } else {
-                        vec_cache.ensure_raw_keys(
-                            &[(ep_bytes.clone(), ep_tlen)],
-                            orig_table,
-                            self,
-                        )?;
-                        let q_norm_sq = vec_cache.vec_norm_sq(q);
-                        let ep_distance = vec_cache.v_dist_raw_with_norm(q, q_norm_sq, &ep_bytes);
-                        found_nn.push((ep_bytes, ep_tlen), OrderedFloat(ep_distance));
-                        None
+        let (target_level, mut found_nn_raw, mut pre_levels, pre_shrinks) = match presearch {
+            Some(pre) => {
+                let level_map: BTreeMap<i64, PresearchedLevel> =
+                    pre.levels.into_iter().map(|l| (l.level, l)).collect();
+                (
+                    pre.target_level,
+                    PriorityQueue::new(),
+                    Some(level_map),
+                    Some(pre.shrinks),
+                )
+            }
+            None => {
+                vec_cache.ensure_raw_keys(&[(ep_bytes.clone(), ep_tlen)], orig_table, self)?;
+                let q_norm_sq = vec_cache.vec_norm_sq(q);
+                let ep_distance = vec_cache.v_dist_raw_with_norm(q, q_norm_sq, &ep_bytes);
+                let mut found_nn = PriorityQueue::new();
+                found_nn.push((ep_bytes, ep_tlen), OrderedFloat(ep_distance));
+                let target_level = manifest.get_random_level();
+                if target_level < bottom_level {
+                    // New global entry point on layers `target_level..bottom_level`.
+                    let empty_val = V2VertexRecord::new_empty(vec_hash).encode()?;
+                    for layer in target_level..bottom_level {
+                        let k = layout_v2::encode_out_key_raw(idx_table.id, layer, &inserted_bytes);
+                        self.idx_put(idx_table, &k, &empty_val)?;
+                    }
+                    let canary = V2CanaryRecord {
+                        top_level: target_level,
+                        ep_key_bytes: inserted_bytes.clone(),
                     };
-                    let target_level = manifest.get_random_level();
-                    if target_level < bottom_level {
-                        // New global entry point on layers `target_level..bottom_level`.
-                        let empty_val = V2VertexRecord::new_empty(vec_hash).encode()?;
-                        for layer in target_level..bottom_level {
-                            let k =
-                                layout_v2::encode_out_key_raw(idx_table.id, layer, &inserted_bytes);
-                            self.idx_put(idx_table, &k, &empty_val)?;
-                        }
-                        let canary = V2CanaryRecord {
-                            top_level: target_level,
-                            ep_key_bytes: inserted_bytes.clone(),
-                        };
-                        let ck = layout_v2::encode_canary_key(idx_table.id);
-                        self.idx_put(idx_table, &ck, &canary.encode()?)?;
-                    }
-                    for current_level in bottom_level..target_level {
-                        self.hnsw_search_level_v2(
-                            q,
-                            1,
-                            current_level,
-                            orig_table,
-                            idx_table,
-                            &mut found_nn,
-                            vec_cache,
-                            suppressed_base_keys,
-                            seed_supp.clone(),
-                        )?;
-                        if !found_nn.is_empty() {
-                            seed_supp = None;
-                        }
-                    }
-                    (target_level, found_nn, None, None, seed_supp)
+                    let ck = layout_v2::encode_canary_key(idx_table.id);
+                    self.idx_put(idx_table, &ck, &canary.encode()?)?;
                 }
-            };
+                for current_level in bottom_level..target_level {
+                    self.hnsw_search_level_v2(
+                        q,
+                        1,
+                        current_level,
+                        orig_table,
+                        idx_table,
+                        &mut found_nn,
+                        vec_cache,
+                    )?;
+                }
+                (target_level, found_nn, None, None)
+            }
+        };
 
         for current_level in max(target_level, bottom_level)..=0 {
             let m_max = if current_level == 0 {
@@ -354,7 +319,6 @@ impl SessionTx<'_> {
                         orig_table,
                         vec_cache,
                         0,
-                        suppressed_base_keys,
                     )?
                 }
             } else {
@@ -366,12 +330,7 @@ impl SessionTx<'_> {
                     idx_table,
                     &mut found_nn_raw,
                     vec_cache,
-                    suppressed_base_keys,
-                    carry_seed_suppressed.clone(),
                 )?;
-                if !found_nn_raw.is_empty() {
-                    carry_seed_suppressed = None;
-                }
                 let mut cands: Vec<(Vec<u8>, u16, f64)> = Vec::with_capacity(found_nn_raw.len());
                 for ((raw_ck, nb_tlen), OrderedFloat(dist)) in found_nn_raw.iter() {
                     cands.push((raw_ck.clone(), *nb_tlen, *dist));
@@ -391,7 +350,6 @@ impl SessionTx<'_> {
                     orig_table,
                     vec_cache,
                     0,
-                    suppressed_base_keys,
                 )?
             };
 
@@ -475,7 +433,6 @@ impl SessionTx<'_> {
                         orig_table,
                         vec_cache,
                         pre_shrink,
-                        suppressed_base_keys,
                     )?;
                     // Unconditional OUT(layer, n_i) write even when `kept_inserted == false`
                     // so RocksDB detects write-write conflicts with concurrent deletes of n_i (§5.1).
@@ -565,7 +522,6 @@ impl SessionTx<'_> {
         orig_table: &RelationHandle,
         vec_cache: &mut VectorCache<'_, '_>,
         pre_shrink: Option<&PrecomputedShrink>,
-        suppressed_base_keys: Option<&FxHashSet<Vec<u8>>>,
     ) -> Result<(V2VertexRecord, Vec<Vec<u8>>, bool)> {
         let _shrink = timer(Counter::HnswShrink, Counter::HnswShrinkNs);
 
@@ -669,7 +625,7 @@ impl SessionTx<'_> {
             vec_cache.ensure_raw_keys(&[(target_bytes.to_vec(), target_tlen)], orig_table, self)?;
             let target_vec = vec_cache.get_raw_key(target_bytes).clone();
 
-            let mut trusted_prefix = if !manifest.extend_candidates
+            let trusted_prefix = if !manifest.extend_candidates
                 && nb_rec.diverse_prefix_valid()
                 && nb_rec.diverse_prefix > 0
             {
@@ -678,27 +634,9 @@ impl SessionTx<'_> {
                 0
             };
 
-            let heuristic_cands = if let Some(suppressed) = suppressed_base_keys {
-                if let Some(first_supp_idx) = sorted_cands
-                    .iter()
-                    .position(|(k, tlen, _)| suppressed.contains(&k[..*tlen as usize]))
-                {
-                    trusted_prefix = trusted_prefix.min(first_supp_idx);
-                    sorted_cands
-                        .iter()
-                        .filter(|(k, tlen, _)| !suppressed.contains(&k[..*tlen as usize]))
-                        .cloned()
-                        .collect()
-                } else {
-                    sorted_cands.clone()
-                }
-            } else {
-                sorted_cands.clone()
-            };
-
             let (h_entries, h_div_prefix) = self.hnsw_select_neighbours_heuristic_v2(
                 &target_vec,
-                heuristic_cands,
+                sorted_cands.clone(),
                 m,
                 level,
                 manifest,
@@ -706,7 +644,6 @@ impl SessionTx<'_> {
                 orig_table,
                 vec_cache,
                 trusted_prefix,
-                suppressed_base_keys,
             )?;
             let h_set: FxHashSet<Vec<u8>> = h_entries.iter().map(|e| e.key_bytes.clone()).collect();
             (h_entries, h_set, h_div_prefix)
@@ -774,22 +711,13 @@ impl SessionTx<'_> {
             .collect();
         let kept_inserted = new_raw_set.contains(inserted_bytes);
 
-        let any_suppressed_in_new = suppressed_base_keys.is_some_and(|suppressed| {
-            new_entries
-                .iter()
-                .any(|e| suppressed.contains(&e.key_bytes[..e.tuple_key_len as usize]))
-        });
         let mut new_rec = V2VertexRecord {
             flags: 0,
             diverse_prefix: 0,
             vec_hash: nb_rec.vec_hash,
             entries: new_entries,
         };
-        if !any_suppressed_in_new
-            && matches_heuristic
-            && !manifest.extend_candidates
-            && heuristic_diverse_prefix > 0
-        {
+        if matches_heuristic && !manifest.extend_candidates && heuristic_diverse_prefix > 0 {
             new_rec.set_diverse_prefix(heuristic_diverse_prefix)?;
         }
 
@@ -810,7 +738,6 @@ impl SessionTx<'_> {
         pre_removals: Option<&BTreeMap<(usize, i32), Vec<PrecomputedLayerRemoval>>>,
         no_concurrent_mutations: bool,
         mut touched_neighbours: Option<&mut FxHashSet<CompoundKey>>,
-        suppressed_base_keys: Option<&FxHashSet<Vec<u8>>>,
     ) -> Result<()> {
         let key_len = orig_table.index_key_len();
         let tuple_key = &tuple[..key_len];
@@ -839,7 +766,6 @@ impl SessionTx<'_> {
                     pre,
                     no_concurrent_mutations && !multi,
                     touched_neighbours.as_deref_mut(),
-                    suppressed_base_keys,
                 )?;
             }
         }
@@ -860,7 +786,6 @@ impl SessionTx<'_> {
         pre_removals: Option<&[PrecomputedLayerRemoval]>,
         no_concurrent_mutations: bool,
         mut touched_neighbours: Option<&mut FxHashSet<CompoundKey>>,
-        suppressed_base_keys: Option<&FxHashSet<Vec<u8>>>,
     ) -> Result<()> {
         let key_len = orig_table.index_key_len();
         let compound_key: CompoundKey = (tuple_key.to_vec(), idx, subidx);
@@ -945,7 +870,6 @@ impl SessionTx<'_> {
                         orig_table,
                         idx_table,
                         vec_cache,
-                        suppressed_base_keys,
                     ) {
                         Ok(plan) => plan,
                         Err(err) => match repair::repair_limit_reason(&err) {
@@ -964,7 +888,6 @@ impl SessionTx<'_> {
                                     orig_table,
                                     idx_table,
                                     vec_cache,
-                                    suppressed_base_keys,
                                 )?
                             }
                             None => return Err(err),
@@ -981,7 +904,6 @@ impl SessionTx<'_> {
                     orig_table,
                     idx_table,
                     vec_cache,
-                    suppressed_base_keys,
                 ) {
                     Ok(plan) => plan,
                     Err(err) => match repair::repair_limit_reason(&err) {
@@ -1000,7 +922,6 @@ impl SessionTx<'_> {
                                 orig_table,
                                 idx_table,
                                 vec_cache,
-                                suppressed_base_keys,
                             )?
                         }
                         None => return Err(err),
@@ -1223,8 +1144,6 @@ impl SessionTx<'_> {
                     idx_table,
                     &mut found_nn_raw,
                     vec_cache,
-                    None,
-                    None,
                 )?;
             }
 
@@ -1247,8 +1166,6 @@ impl SessionTx<'_> {
                     idx_table,
                     &mut found_nn_raw,
                     vec_cache,
-                    None,
-                    None,
                 )?;
 
                 let mut level_candidates: PriorityQueue<CompoundKey, OrderedFloat<f64>> =
@@ -1282,7 +1199,6 @@ impl SessionTx<'_> {
                         orig_table,
                         vec_cache,
                         0,
-                        None,
                     )?;
                     let mut tentative_pq = PriorityQueue::with_capacity(tentative_entries.len());
                     let nb_out_keys: Vec<Vec<u8>> = tentative_entries
@@ -1397,7 +1313,6 @@ impl SessionTx<'_> {
                                 orig_table,
                                 vec_cache,
                                 trusted_prefix,
-                                None,
                             ) else {
                                 continue;
                             };
@@ -1533,25 +1448,36 @@ impl SessionTx<'_> {
         Ok(n)
     }
 
-    /// Scan all `PENDING` base-row keys (`raw_tuple_key` bytes) in `idx_table`.
-    pub(crate) fn scan_hnsw_pending_base_keys(
+    /// Whether `PENDING(raw_tuple_key)` exists in this transaction's view.
+    fn hnsw_pending_exists(
         &self,
         idx_table: &RelationHandle,
-    ) -> Result<FxHashSet<Vec<u8>>> {
-        let (lower, upper) = layout_v2::encode_all_pending_bounds(idx_table.id);
-        let mut keys = FxHashSet::default();
-        self.idx_range_visit(idx_table, &lower, &upper, &mut |k, _v| {
-            let raw_tk = layout_v2::split_pending_key(k)?;
-            keys.insert(raw_tk.to_vec());
-            Ok(true)
-        })?;
-        Ok(keys)
+        raw_tuple_key: &[u8],
+    ) -> Result<bool> {
+        let pending_key = layout_v2::encode_pending_key_raw(idx_table.id, raw_tuple_key);
+        self.idx_exists(idx_table, &pending_key)
     }
 
-    /// Live-write entrypoint for HNSW upserts: routes to `PENDING` when
-    /// `manifest.deferred_maintenance == true`, otherwise delegates to the
-    /// synchronous path. Shadow builds and off-lock catchup call `hnsw_put*`
-    /// directly (`force_sync`) and never enter here.
+    /// The indexed sub-vectors of `row` if it passes `index_filter`, else none.
+    fn hnsw_deferred_entries(
+        manifest: &HnswIndexManifest,
+        filter: Option<&Vec<Bytecode>>,
+        stack: &mut Vec<DataValue>,
+        row: &[DataValue],
+    ) -> Result<Vec<layout_v2::V2PendingEntry>> {
+        if let Some(code) = filter {
+            if !eval_bytecode_pred(code, row, stack, Default::default())? {
+                return Ok(vec![]);
+            }
+        }
+        Ok(Self::extract_hnsw_pending_entries(manifest, row))
+    }
+
+    /// Live-write entrypoint for HNSW upserts on plain relations. Without
+    /// deferred maintenance this is the synchronous path. With it, the row
+    /// moves as spec §3.3 says: out of the graph (synchronous removal) or out
+    /// of PENDING, then into PENDING (or into the graph at the cap). The base
+    /// row must still hold `old` when this runs, as it does in `stored.rs`.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn hnsw_put_deferred_or_sync(
         &mut self,
@@ -1562,7 +1488,6 @@ impl SessionTx<'_> {
         stack: &mut Vec<DataValue>,
         old: Option<&[DataValue]>,
         new_kv: &[DataValue],
-        commit_tt: i64,
         vec_cache: Option<&mut VectorCache<'static, 'static>>,
     ) -> Result<()> {
         if !manifest.deferred_maintenance {
@@ -1579,42 +1504,23 @@ impl SessionTx<'_> {
             return Ok(());
         }
         manifest.validate_deferred_config()?;
-
-        let passes_filter = match filter {
-            None => true,
-            Some(code) => eval_bytecode_pred(code, new_kv, stack, Default::default())?,
-        };
-        let op = if passes_filter {
-            let entries = Self::extract_hnsw_pending_entries(manifest, new_kv);
-            if entries.is_empty() {
-                layout_v2::V2PendingOp::Delete
-            } else {
-                layout_v2::V2PendingOp::Upsert(entries)
-            }
-        } else {
-            layout_v2::V2PendingOp::Delete
-        };
-
-        // Brand-new row that fails index_filter or has no valid vectors: nothing to defer or remove.
-        if matches!(op, layout_v2::V2PendingOp::Delete) && old.is_none() {
-            return Ok(());
-        }
-
+        let entries = Self::hnsw_deferred_entries(manifest, filter, stack, new_kv)?;
         let tuple_key = &new_kv[..orig_table.index_key_len()];
-        self.hnsw_apply_deferred_op(
-            manifest,
-            orig_table,
-            idx_table,
-            tuple_key,
-            op,
-            commit_tt,
-            vec_cache,
+        let mut local_cache;
+        let cache = match vec_cache {
+            Some(c) => c,
+            None => {
+                local_cache = VectorCache::new(manifest.distance);
+                &mut local_cache
+            }
+        };
+        self.hnsw_deferred_write(
+            manifest, orig_table, idx_table, tuple_key, old, entries, 0, cache,
         )
     }
 
-    /// Live-write entrypoint for HNSW deletes/retracts: evaluates `index_filter`
-    /// on `old_row` when available so non-matching rows skip writing a wasted
-    /// `PENDING(K) = Delete` tombstone and cap slot.
+    /// Live-write entrypoint for HNSW deletes on plain relations. A row that
+    /// failed `index_filter` was never indexed, so it costs nothing.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn hnsw_remove_deferred_or_sync(
         &mut self,
@@ -1624,150 +1530,311 @@ impl SessionTx<'_> {
         filter: Option<&Vec<Bytecode>>,
         stack: &mut Vec<DataValue>,
         old_row: &[DataValue],
-        commit_tt: i64,
     ) -> Result<()> {
         if !manifest.deferred_maintenance {
             return self.hnsw_remove(manifest, orig_table, idx_table, old_row);
         }
         manifest.validate_deferred_config()?;
-
         if let Some(code) = filter {
             if !eval_bytecode_pred(code, old_row, stack, Default::default())? {
                 return Ok(());
             }
         }
-
         let tuple_key = &old_row[..orig_table.index_key_len()];
-        self.hnsw_apply_deferred_op(
+        let mut cache = VectorCache::new(manifest.distance);
+        self.hnsw_deferred_write(
             manifest,
             orig_table,
             idx_table,
             tuple_key,
-            layout_v2::V2PendingOp::Delete,
-            commit_tt,
-            None,
+            Some(old_row),
+            vec![],
+            0,
+            &mut cache,
         )
     }
 
+    /// Move one base key of a deferred index to its new state (spec §3.3).
+    ///
+    /// Invariant: a key is in the graph, in PENDING, or in neither, never in
+    /// both. `old` is the row before this write (`None` for a new key) and
+    /// `entries` the indexed sub-vectors after it (empty when the row is
+    /// deleted, leaves `index_filter`, or has no valid vector).
+    ///
+    /// - Pending-only key: overwrite its record (no new slot), or delete it
+    ///   and release its slot when the transaction commits.
+    /// - Otherwise: remove every graph vertex of the key (synchronous v2
+    ///   removal and repair; a no-op when it has none), then write a new
+    ///   PENDING record, or insert synchronously when `pending_cap` is full.
+    ///
+    /// Removal reads neighbour vectors from the base relation, so every other
+    /// graph vertex must agree with its base row when this runs.
     #[allow(clippy::too_many_arguments)]
-    fn hnsw_apply_deferred_op(
+    fn hnsw_deferred_write(
         &mut self,
         manifest: &HnswIndexManifest,
         orig_table: &RelationHandle,
         idx_table: &RelationHandle,
         tuple_key: &[DataValue],
-        op: layout_v2::V2PendingOp,
+        old: Option<&[DataValue]>,
+        entries: Vec<layout_v2::V2PendingEntry>,
         commit_tt: i64,
-        vec_cache: Option<&mut VectorCache<'static, 'static>>,
+        cache: &mut VectorCache<'_, '_>,
     ) -> Result<()> {
-        let raw_tuple_key = layout_v2::encode_tuple_key(tuple_key);
-        let pending_key = layout_v2::encode_pending_key_raw(idx_table.id, &raw_tuple_key);
-
+        if old.is_none() && entries.is_empty() {
+            return Ok(());
+        }
         let counter = self.hnsw_deferred.counter(idx_table.id);
         counter.ensure_initialized(|| self.count_hnsw_pending_keys(idx_table))?;
-
-        let already_pending = self.idx_exists(idx_table, &pending_key)?;
-        if already_pending {
-            let rec = layout_v2::V2PendingRecord { commit_tt, op };
-            let val = rec.encode(manifest.dtype, manifest.vec_dim)?;
-            self.hnsw_mutations_incomplete += 1;
-            let res = self.idx_put(idx_table, &pending_key, &val);
-            if res.is_ok() {
-                self.hnsw_mutations_incomplete -= 1;
-            }
-            return res;
-        }
-
-        if let Some(new_count) = counter.try_reserve(manifest.pending_cap) {
-            *self
-                .hnsw_deferred_reserved
-                .entry(idx_table.id)
-                .or_default() += 1;
-            if new_count >= manifest.drain_trigger() {
-                self.hnsw_deferred_mark_on_commit.insert(idx_table.id);
-            }
-            let rec = layout_v2::V2PendingRecord { commit_tt, op };
-            let val = rec.encode(manifest.dtype, manifest.vec_dim)?;
-            self.hnsw_mutations_incomplete += 1;
-            let res = self.idx_put(idx_table, &pending_key, &val);
-            if res.is_ok() {
-                self.hnsw_mutations_incomplete -= 1;
-            }
-            return res;
-        }
-
-        // At pending_cap: mark index for drain and fall back synchronously
-        // using end-to-end suppressed-aware v2 maintenance (§3.4).
-        self.hnsw_deferred.want(idx_table.id);
-        self.hnsw_deferred_mark_on_commit.insert(idx_table.id);
-
-        let suppressed = self.scan_hnsw_pending_base_keys(idx_table)?;
-        let suppressed_opt = if suppressed.is_empty() {
-            None
-        } else {
-            Some(&suppressed)
-        };
-
-        let mut local_cache;
-        let cache = match vec_cache {
-            Some(c) => c,
-            None => {
-                local_cache = VectorCache::new(manifest.distance);
-                &mut local_cache
-            }
-        };
+        let raw_tuple_key = layout_v2::encode_tuple_key(tuple_key);
+        let pending = self.hnsw_pending_exists(idx_table, &raw_tuple_key)?;
 
         self.hnsw_mutations_incomplete += 1;
-        let result = match op {
-            layout_v2::V2PendingOp::Delete => self.hnsw_remove_except_v2(
-                manifest,
-                orig_table,
-                idx_table,
-                tuple_key,
-                &FxHashSet::default(),
-                cache,
-                None,
-                false,
-                None,
-                suppressed_opt,
-            ),
-            layout_v2::V2PendingOp::Upsert(entries) => {
-                let keep: FxHashSet<(usize, i32)> =
-                    entries.iter().map(|e| (e.field, e.sub_idx)).collect();
-                let mut res = self.hnsw_remove_except_v2(
+        let result = (|| -> Result<()> {
+            if pending {
+                return self.hnsw_write_pending_record(
+                    manifest,
+                    idx_table,
+                    &raw_tuple_key,
+                    entries,
+                    commit_tt,
+                    true,
+                );
+            }
+            if let Some(old) = old {
+                self.hnsw_remove_except_v2(
                     manifest,
                     orig_table,
                     idx_table,
                     tuple_key,
-                    &keep,
+                    &FxHashSet::default(),
                     cache,
                     None,
                     false,
                     None,
-                    suppressed_opt,
-                );
-                if res.is_ok() {
-                    for entry in entries {
-                        res = self.hnsw_put_vector_v2(
-                            tuple_key,
-                            &entry.vec,
-                            entry.field,
-                            entry.sub_idx,
-                            manifest,
-                            orig_table,
-                            idx_table,
-                            cache,
-                            None,
-                            suppressed_opt,
-                        );
-                        if res.is_err() {
-                            break;
-                        }
+                )?;
+                cache.evict_row(manifest, orig_table, &old.to_vec());
+            }
+            self.hnsw_add_deferred(
+                manifest,
+                orig_table,
+                idx_table,
+                tuple_key,
+                &raw_tuple_key,
+                entries,
+                commit_tt,
+                cache,
+            )
+        })();
+        if result.is_ok() {
+            self.hnsw_mutations_incomplete -= 1;
+        }
+        result
+    }
+
+    /// Write or delete `PENDING(raw_tuple_key)` for a key that already has a
+    /// record (`existing`) or that is in neither the graph nor PENDING.
+    /// Deleting an existing record releases its slot when the transaction
+    /// commits; a new record must already hold a reserved slot.
+    fn hnsw_write_pending_record(
+        &mut self,
+        manifest: &HnswIndexManifest,
+        idx_table: &RelationHandle,
+        raw_tuple_key: &[u8],
+        entries: Vec<layout_v2::V2PendingEntry>,
+        commit_tt: i64,
+        existing: bool,
+    ) -> Result<()> {
+        let pending_key = layout_v2::encode_pending_key_raw(idx_table.id, raw_tuple_key);
+        if entries.is_empty() {
+            if existing {
+                self.idx_del(idx_table, &pending_key)?;
+                *self
+                    .hnsw_deferred_released_on_commit
+                    .entry(idx_table.id)
+                    .or_default() += 1;
+            }
+            return Ok(());
+        }
+        let rec = layout_v2::V2PendingRecord { commit_tt, entries };
+        let val = rec.encode(manifest.dtype, manifest.vec_dim)?;
+        self.idx_put(idx_table, &pending_key, &val)
+    }
+
+    /// Put a key that is in neither the graph nor PENDING into PENDING, or
+    /// into the graph synchronously when `pending_cap` is full.
+    #[allow(clippy::too_many_arguments)]
+    fn hnsw_add_deferred(
+        &mut self,
+        manifest: &HnswIndexManifest,
+        orig_table: &RelationHandle,
+        idx_table: &RelationHandle,
+        tuple_key: &[DataValue],
+        raw_tuple_key: &[u8],
+        entries: Vec<layout_v2::V2PendingEntry>,
+        commit_tt: i64,
+        cache: &mut VectorCache<'_, '_>,
+    ) -> Result<()> {
+        if entries.is_empty() {
+            return Ok(());
+        }
+        let counter = self.hnsw_deferred.counter(idx_table.id);
+        if let Some(new_count) = counter.try_reserve(manifest.pending_cap) {
+            *self.hnsw_deferred_reserved.entry(idx_table.id).or_default() += 1;
+            if new_count >= manifest.drain_trigger() {
+                self.hnsw_deferred_mark_on_commit.insert(idx_table.id);
+            }
+            return self.hnsw_write_pending_record(
+                manifest,
+                idx_table,
+                raw_tuple_key,
+                entries,
+                commit_tt,
+                false,
+            );
+        }
+        // At `pending_cap`: ask for a drain and insert synchronously.
+        self.hnsw_deferred.want(idx_table.id);
+        self.hnsw_deferred_mark_on_commit.insert(idx_table.id);
+        for entry in entries {
+            self.hnsw_put_vector_v2(
+                tuple_key,
+                &entry.vec,
+                entry.field,
+                entry.sub_idx,
+                manifest,
+                orig_table,
+                idx_table,
+                cache,
+                None,
+            )?;
+        }
+        Ok(())
+    }
+
+    /// Deferred HNSW maintenance for one committing batch of a
+    /// transaction-time relation (spec §3.3). `stamp_pending_tt_writes` has
+    /// already written the new rows, so graph removal cannot read a changed
+    /// neighbour's old vector from the base relation: every old row of the
+    /// batch is seeded into the vector cache first and evicted before any
+    /// insert, as the synchronous path does.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn maintain_tt_hnsw_deferred(
+        &mut self,
+        manifest: &HnswIndexManifest,
+        orig_table: &RelationHandle,
+        idx_table: &RelationHandle,
+        filter: Option<&Vec<Bytecode>>,
+        stack: &mut Vec<DataValue>,
+        changes: &[(Option<&Tuple>, Option<Tuple>)],
+        commit_tt: i64,
+    ) -> Result<()> {
+        manifest.validate_deferred_config()?;
+        let key_len = orig_table.index_key_len();
+        // (old row if it was indexed, new entries, tuple key)
+        let mut items: Vec<(
+            Option<&Tuple>,
+            Vec<layout_v2::V2PendingEntry>,
+            Vec<DataValue>,
+        )> = Vec::new();
+        for (old, new) in changes {
+            if let (Some(old), Some(new)) = (old, new) {
+                let same_vectors = manifest
+                    .vec_fields
+                    .iter()
+                    .all(|&i| old.get(i) == new.get(i));
+                let same_filter = match filter {
+                    None => true,
+                    Some(code) => {
+                        eval_bytecode_pred(code, old, stack, Default::default())?
+                            == eval_bytecode_pred(code, new, stack, Default::default())?
+                    }
+                };
+                if same_vectors && same_filter {
+                    continue;
+                }
+            }
+            let old_indexed = match (old, filter) {
+                (None, _) => None,
+                (Some(o), None) => Some(*o),
+                (Some(o), Some(code)) => {
+                    if eval_bytecode_pred(code, o, stack, Default::default())? {
+                        Some(*o)
+                    } else {
+                        None
                     }
                 }
-                res
+            };
+            let entries = match new {
+                Some(row) => Self::hnsw_deferred_entries(manifest, filter, stack, row)?,
+                None => vec![],
+            };
+            if old_indexed.is_none() && entries.is_empty() {
+                continue;
             }
-        };
+            let tuple_key = match (new, old) {
+                (Some(row), _) => row[..key_len].to_vec(),
+                (None, Some(row)) => row[..key_len].to_vec(),
+                (None, None) => continue,
+            };
+            items.push((old_indexed, entries, tuple_key));
+        }
+        if items.is_empty() {
+            return Ok(());
+        }
+        let counter = self.hnsw_deferred.counter(idx_table.id);
+        counter.ensure_initialized(|| self.count_hnsw_pending_keys(idx_table))?;
+
+        self.hnsw_mutations_incomplete += 1;
+        let result = (|| -> Result<()> {
+            let mut pending = Vec::with_capacity(items.len());
+            for (old, _, tuple_key) in &items {
+                let raw = layout_v2::encode_tuple_key(tuple_key);
+                let is_pending = old.is_some() && self.hnsw_pending_exists(idx_table, &raw)?;
+                pending.push((raw, is_pending));
+            }
+            // 1. Remove every graph vertex of the batch's graph keys, with the
+            //    old vectors of the whole batch seeded.
+            let mut cache = VectorCache::new(manifest.distance);
+            let graph_old: Vec<&Tuple> = items
+                .iter()
+                .zip(&pending)
+                .filter_map(|((old, _, _), (_, is_pending))| old.filter(|_| !is_pending))
+                .collect();
+            for row in &graph_old {
+                cache.seed_row(manifest, orig_table, row);
+            }
+            for row in &graph_old {
+                self.hnsw_remove_except_v2(
+                    manifest,
+                    orig_table,
+                    idx_table,
+                    row,
+                    &FxHashSet::default(),
+                    &mut cache,
+                    None,
+                    false,
+                    None,
+                )?;
+            }
+            for row in &graph_old {
+                cache.evict_row(manifest, orig_table, row);
+            }
+            // 2. PENDING records, or synchronous inserts at the cap.
+            for ((_, entries, tuple_key), (raw, is_pending)) in items.into_iter().zip(pending) {
+                if is_pending {
+                    self.hnsw_write_pending_record(
+                        manifest, idx_table, &raw, entries, commit_tt, true,
+                    )?;
+                } else {
+                    self.hnsw_add_deferred(
+                        manifest, orig_table, idx_table, &tuple_key, &raw, entries, commit_tt,
+                        &mut cache,
+                    )?;
+                }
+            }
+            Ok(())
+        })();
         if result.is_ok() {
             self.hnsw_mutations_incomplete -= 1;
         }
@@ -1816,13 +1883,11 @@ impl SessionTx<'_> {
         Ok(None)
     }
 
-    /// Fold up to `max_rows` pending rows from `PENDING` into the Layout v2
-    /// graph in this transaction (§5.2).
-    ///
-    /// Prioritizes `Delete` records before `Upsert` records across sub-batches
-    /// so subsequent `Upsert` shrinks encounter fewer suppressed edges, uses
-    /// inline vectors directly (no `orig_table` read for `K`), and brackets
-    /// mutations with `hnsw_mutations_incomplete`.
+    /// Fold up to `max_rows` PENDING records into the Layout v2 graph in
+    /// this transaction (spec §5.2): each record's sub-vectors are inserted
+    /// with the ordinary synchronous insert (its key has no graph vertex, by
+    /// the invariant) and the record is deleted. Uses the inline vectors, so
+    /// it reads no base row for the drained keys.
     ///
     /// Returns `(batch_drained, has_more_pending)`.
     pub(crate) fn drain_hnsw_pending_batch_v2(
@@ -1838,91 +1903,32 @@ impl SessionTx<'_> {
         }
 
         let (pend_lo, pend_hi) = layout_v2::encode_all_pending_bounds(idx_table.id);
-        let mut all_pending_base_keys: FxHashSet<Vec<u8>> = FxHashSet::default();
-        let mut delete_batch: Vec<(Vec<u8>, Vec<u8>)> = Vec::new();
-        let mut upsert_candidates: Vec<(Vec<u8>, Vec<u8>, Vec<u8>)> = Vec::new();
-        let mut total_pending = 0usize;
-
+        let mut batch: Vec<(Vec<u8>, Vec<u8>, Vec<u8>)> = Vec::new();
+        let mut has_more = false;
         self.idx_range_visit(idx_table, &pend_lo, &pend_hi, &mut |k, v| {
-            let raw_tk = layout_v2::split_pending_key(k)?;
-            let borrowed =
-                layout_v2::V2PendingBorrowed::decode(v, manifest.dtype, manifest.vec_dim)?;
-            total_pending += 1;
-            all_pending_base_keys.insert(raw_tk.to_vec());
-            match borrowed {
-                layout_v2::V2PendingBorrowed::Delete { .. } => {
-                    if delete_batch.len() < max_rows {
-                        delete_batch.push((k.to_vec(), raw_tk.to_vec()));
-                    }
-                }
-                layout_v2::V2PendingBorrowed::Upsert { .. } => {
-                    if upsert_candidates.len() < max_rows {
-                        upsert_candidates.push((k.to_vec(), raw_tk.to_vec(), v.to_vec()));
-                    }
-                }
+            if batch.len() == max_rows {
+                has_more = true;
+                return Ok(false);
             }
+            let raw_tk = layout_v2::split_pending_key(k)?;
+            batch.push((k.to_vec(), raw_tk.to_vec(), v.to_vec()));
             Ok(true)
         })?;
-
-        if total_pending == 0 {
+        if batch.is_empty() {
             return Ok((0, false));
         }
 
         let key_len = orig_table.index_key_len();
         let mut vec_cache = VectorCache::new(manifest.distance);
-        let mut remaining_pending = all_pending_base_keys;
-        let mut batch_drained = 0usize;
+        let batch_drained = batch.len();
 
         self.hnsw_mutations_incomplete += 1;
         let result = (|| -> Result<()> {
-            // 1. Drain Delete records first across sub-batches (§5.2).
-            for (pending_key, raw_tk) in delete_batch {
-                let tuple_key = layout_v2::decode_tuple_key(&raw_tk, key_len)?;
-                let supp_opt = (!remaining_pending.is_empty()).then_some(&remaining_pending);
-                self.hnsw_remove_except_v2(
-                    manifest,
-                    orig_table,
-                    idx_table,
-                    &tuple_key,
-                    &FxHashSet::default(),
-                    &mut vec_cache,
-                    None,
-                    false,
-                    None,
-                    supp_opt,
-                )?;
-                self.idx_del(idx_table, &pending_key)?;
-                remaining_pending.remove(&raw_tk);
-                batch_drained += 1;
-            }
-
-            // 2. Drain Upsert records with remaining budget using inline vectors directly.
-            let upsert_budget = max_rows.saturating_sub(batch_drained);
-            for (pending_key, raw_tk, raw_val) in upsert_candidates.into_iter().take(upsert_budget)
-            {
+            for (pending_key, raw_tk, raw_val) in batch {
                 let tuple_key = layout_v2::decode_tuple_key(&raw_tk, key_len)?;
                 let rec =
                     layout_v2::V2PendingRecord::decode(&raw_val, manifest.dtype, manifest.vec_dim)?;
-                let layout_v2::V2PendingOp::Upsert(entries) = rec.op else {
-                    bail!("corrupt HNSW pending record: expected Upsert during drain");
-                };
-                remaining_pending.remove(&raw_tk);
-                let keep: FxHashSet<(usize, i32)> =
-                    entries.iter().map(|e| (e.field, e.sub_idx)).collect();
-                let supp_opt = (!remaining_pending.is_empty()).then_some(&remaining_pending);
-                self.hnsw_remove_except_v2(
-                    manifest,
-                    orig_table,
-                    idx_table,
-                    &tuple_key,
-                    &keep,
-                    &mut vec_cache,
-                    None,
-                    false,
-                    None,
-                    supp_opt,
-                )?;
-                for entry in entries {
+                for entry in rec.entries {
                     self.hnsw_put_vector_v2(
                         &tuple_key,
                         &entry.vec,
@@ -1933,11 +1939,9 @@ impl SessionTx<'_> {
                         idx_table,
                         &mut vec_cache,
                         None,
-                        supp_opt,
                     )?;
                 }
                 self.idx_del(idx_table, &pending_key)?;
-                batch_drained += 1;
             }
             Ok(())
         })();
@@ -1947,6 +1951,6 @@ impl SessionTx<'_> {
         }
         result?;
 
-        Ok((batch_drained, total_pending > batch_drained))
+        Ok((batch_drained, has_more))
     }
 }

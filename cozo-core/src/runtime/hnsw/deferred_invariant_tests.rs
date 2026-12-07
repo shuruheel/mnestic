@@ -1,0 +1,827 @@
+/*
+ * Copyright 2026, The Mnestic Authors.
+ *
+ * This Source Code Form is subject to the terms of the Mozilla Public License, v. 2.0.
+ * If a copy of the MPL was not distributed with this file,
+ * You can obtain one at https://mozilla.org/MPL/2.0/.
+ */
+
+//! Tests for the deferred-maintenance invariant (spec v3, 2026-12-07): every
+//! base key is in the graph, in PENDING, or in neither, never in both.
+//!
+//! Every scenario checks the structural verifier (which rejects a key that is
+//! both in the graph and in PENDING), that the in-process pending counter
+//! equals the PENDING records on disk, and self-recall of every live row.
+
+use std::collections::BTreeMap;
+
+use rand::rngs::StdRng;
+use rand::{Rng, SeedableRng};
+
+use crate::data::value::DataValue;
+use crate::runtime::hnsw::verify::HnswVerifyReport;
+use crate::runtime::transact::SessionTx;
+use crate::{DbInstance, ScriptMutability};
+
+pub(super) fn run(db: &DbInstance, script: &str) -> crate::NamedRows {
+    db.run_script(script, Default::default(), ScriptMutability::Mutable)
+        .unwrap_or_else(|e| panic!("script failed: {e:?}\n--- script ---\n{script}"))
+}
+
+pub(super) fn vec_dv(v: &[f64]) -> DataValue {
+    DataValue::List(v.iter().map(|&x| DataValue::from(x)).collect())
+}
+
+pub(super) fn rand_vec(rng: &mut StdRng, dim: usize) -> Vec<f64> {
+    (0..dim).map(|_| rng.gen_range(-1.0..1.0)).collect()
+}
+
+/// `vec([..])` literal for a script.
+fn lit(v: &[f64]) -> String {
+    let parts: Vec<String> = v.iter().map(|x| format!("{x:?}")).collect();
+    format!("vec([{}])", parts.join(", "))
+}
+
+/// Engines for the scenario tests: mem and SQLite always, RocksDB when built.
+pub(super) fn engines() -> Vec<(&'static str, DbInstance, Option<tempfile::TempDir>)> {
+    let mut out = vec![(
+        "mem",
+        DbInstance::new("mem", "", Default::default()).unwrap(),
+        None,
+    )];
+    #[cfg(feature = "storage-sqlite")]
+    {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("db.sqlite");
+        out.push((
+            "sqlite",
+            DbInstance::new("sqlite", path.to_str().unwrap(), Default::default()).unwrap(),
+            Some(dir),
+        ));
+    }
+    #[cfg(feature = "storage-rocksdb")]
+    {
+        let dir = tempfile::tempdir().unwrap();
+        out.push((
+            "rocksdb",
+            DbInstance::new("rocksdb", dir.path().to_str().unwrap(), Default::default()).unwrap(),
+            Some(dir),
+        ));
+    }
+    out
+}
+
+/// Run `f` on a read transaction of `db` with the pending-counter state.
+fn with_read_tx<R>(
+    db: &DbInstance,
+    f: impl FnOnce(&SessionTx<'_>, &crate::runtime::hnsw::deferred::HnswDeferredState) -> R,
+) -> R {
+    match db {
+        DbInstance::Mem(inner) => f(&inner.transact().unwrap(), &inner.hnsw_deferred),
+        #[cfg(feature = "storage-sqlite")]
+        DbInstance::Sqlite(inner) => f(&inner.transact().unwrap(), &inner.hnsw_deferred),
+        #[cfg(feature = "storage-rocksdb")]
+        DbInstance::RocksDb(inner) => f(&inner.transact().unwrap(), &inner.hnsw_deferred),
+        #[allow(unreachable_patterns)]
+        _ => panic!("unsupported test engine"),
+    }
+}
+
+/// Verify the index and return `(report, approx_pending)`.
+pub(super) fn verify_raw(
+    db: &DbInstance,
+    rel: &str,
+    idx: &str,
+) -> (miette::Result<HnswVerifyReport>, Option<u32>) {
+    with_read_tx(db, |tx, state| {
+        let orig = tx.get_relation(rel, false).unwrap();
+        let (idx_handle, manifest) = orig.hnsw_indices.get(idx).unwrap();
+        let filters = SessionTx::make_hnsw_filters(&orig).unwrap();
+        (
+            tx.verify_hnsw_index(&orig, idx_handle, manifest, filters.get(idx)),
+            state.approx_count(idx_handle.id),
+        )
+    })
+}
+
+/// Verify the index (which also rejects a key both in the graph and in
+/// PENDING) and check that the pending counter equals the on-disk count.
+pub(super) fn check(db: &DbInstance, rel: &str, idx: &str, what: &str) -> HnswVerifyReport {
+    let (rep, approx) = verify_raw(db, rel, idx);
+    let rep = rep.unwrap_or_else(|e| panic!("{what}: verify failed: {e:?}"));
+    if let Some(approx) = approx {
+        assert_eq!(
+            approx as usize, rep.pending_records,
+            "{what}: pending counter {approx} != PENDING records on disk {}",
+            rep.pending_records
+        );
+    }
+    rep
+}
+
+/// `check` plus a fully connected graph.
+pub(super) fn check_connected(
+    db: &DbInstance,
+    rel: &str,
+    idx: &str,
+    what: &str,
+) -> HnswVerifyReport {
+    let rep = check(db, rel, idx, what);
+    assert_eq!(rep.unreachable_from_ep, 0, "{what}: unreachable vertices");
+    assert_eq!(rep.bottom_layer_orphans, 0, "{what}: bottom-layer orphans");
+    rep
+}
+
+pub(super) fn knn_ids(
+    db: &DbInstance,
+    rel: &str,
+    idx: &str,
+    q: &[f64],
+    k: usize,
+    ef: usize,
+) -> Vec<i64> {
+    let mut p = BTreeMap::new();
+    p.insert("q".to_string(), vec_dv(q));
+    let rows = db
+        .run_script(
+            &format!(
+                "q[v] <- [[vec($q)]] ?[id, dist] := q[v], ~{rel}:{idx}{{id | query: v, k: {k}, ef: {ef}, bind_distance: dist}} :order dist, id"
+            ),
+            p,
+            ScriptMutability::Mutable,
+        )
+        .unwrap();
+    rows.rows.iter().map(|r| r[0].get_int().unwrap()).collect()
+}
+
+/// Every live `(id, vector)` is found by a search for its own vector.
+pub(super) fn assert_self_recall(
+    db: &DbInstance,
+    rel: &str,
+    idx: &str,
+    live: &BTreeMap<i64, Vec<Vec<f64>>>,
+    what: &str,
+) {
+    let mut misses = vec![];
+    for (&id, vs) in live {
+        for v in vs {
+            let ids = knn_ids(db, rel, idx, v, 5, 64);
+            if !ids.contains(&id) {
+                misses.push((id, ids));
+            }
+        }
+    }
+    assert!(misses.is_empty(), "{what}: self-recall misses {misses:?}");
+}
+
+/// Ids returned for a query must all be live.
+fn assert_no_ghosts(
+    db: &DbInstance,
+    rel: &str,
+    idx: &str,
+    live: &BTreeMap<i64, Vec<Vec<f64>>>,
+    q: &[f64],
+    what: &str,
+) {
+    for id in knn_ids(db, rel, idx, q, 50, 64) {
+        assert!(live.contains_key(&id), "{what}: deleted id {id} returned");
+    }
+}
+
+fn put1(db: &DbInstance, rel: &str, id: i64, v: &[f64]) {
+    run(
+        db,
+        &format!("?[id, v] <- [[{id}, {}]] :put {rel} {{ id => v }}", lit(v)),
+    );
+}
+
+fn rm(db: &DbInstance, rel: &str, id: i64) {
+    run(db, &format!("?[id] <- [[{id}]] :rm {rel} {{ id }}"));
+}
+
+fn create_single(db: &DbInstance, rel: &str, opts: &str) {
+    run(db, &format!(":create {rel} {{ id: Int => v: <F32; 4> }}"));
+    run(
+        db,
+        &format!("::hnsw create {rel}:idx {{ dim: 4, dtype: F32, fields: [v], distance: L2, m: 8, ef_construction: 20, {opts} }}"),
+    );
+}
+
+/// Insert, replace and delete a row before it is drained: the PENDING record
+/// is overwritten and then removed, the counter returns to zero.
+#[test]
+fn insert_replace_rm_before_drain() {
+    for (name, db, _dir) in engines() {
+        db.set_hnsw_deferred_upkeep(false);
+        create_single(&db, "a", "deferred_maintenance: true, pending_cap: 8");
+        put1(&db, "a", 1, &[1.0, 0.0, 0.0, 0.0]);
+        let rep = check(&db, "a", "idx", name);
+        assert_eq!((rep.layer0_vertices, rep.pending_records), (0, 1));
+        put1(&db, "a", 1, &[0.0, 1.0, 0.0, 0.0]);
+        let rep = check(&db, "a", "idx", name);
+        assert_eq!((rep.layer0_vertices, rep.pending_records), (0, 1));
+        assert_eq!(
+            knn_ids(&db, "a", "idx", &[0.0, 1.0, 0.0, 0.0], 5, 16),
+            vec![1]
+        );
+        rm(&db, "a", 1);
+        let rep = check(&db, "a", "idx", name);
+        assert_eq!((rep.layer0_vertices, rep.pending_records), (0, 0));
+        assert!(knn_ids(&db, "a", "idx", &[0.0, 1.0, 0.0, 0.0], 5, 16).is_empty());
+        assert_eq!(db.drain_hnsw_pending(None).unwrap(), 0);
+        // The same in one statement sequence inside a multi-statement transaction.
+        {
+            let tx = db.multi_transaction(true);
+            for s in [
+                "?[id, v] <- [[2, vec([1.0, 0.0, 0.0, 0.0])]] :put a { id => v }",
+                "?[id, v] <- [[2, vec([0.0, 0.0, 1.0, 0.0])]] :put a { id => v }",
+                "?[id] <- [[2]] :rm a { id }",
+            ] {
+                tx.run_script(s, Default::default()).unwrap();
+            }
+            tx.commit().unwrap();
+        }
+        let rep = check(&db, "a", "idx", name);
+        assert_eq!((rep.layer0_vertices, rep.pending_records), (0, 0));
+    }
+}
+
+/// Replacing a graph row removes its vertex at once and defers the new vector.
+#[test]
+fn replace_graph_row_then_drain() {
+    for (name, db, _dir) in engines() {
+        db.set_hnsw_deferred_upkeep(false);
+        create_single(&db, "g", "deferred_maintenance: true, pending_cap: 8");
+        let mut rng = StdRng::seed_from_u64(11);
+        let mut live: BTreeMap<i64, Vec<Vec<f64>>> = BTreeMap::new();
+        for id in 0..30 {
+            let v = rand_vec(&mut rng, 4);
+            put1(&db, "g", id, &v);
+            live.insert(id, vec![v]);
+        }
+        db.drain_hnsw_pending(None).unwrap();
+        check_connected(&db, "g", "idx", name);
+        let old = live[&5][0].clone();
+        let new = rand_vec(&mut rng, 4);
+        put1(&db, "g", 5, &new);
+        live.insert(5, vec![new.clone()]);
+        let rep = check_connected(&db, "g", "idx", name);
+        assert_eq!((rep.layer0_vertices, rep.pending_records), (29, 1));
+        // The old vector no longer finds row 5 at distance 0.
+        let mut p = BTreeMap::new();
+        p.insert("q".to_string(), vec_dv(&old));
+        let rows = db
+            .run_script(
+                "q[v] <- [[vec($q)]] ?[id, dist] := q[v], ~g:idx{id | query: v, k: 30, ef: 64, bind_distance: dist}",
+                p,
+                ScriptMutability::Mutable,
+            )
+            .unwrap();
+        let hits5: Vec<_> = rows
+            .rows
+            .iter()
+            .filter(|r| r[0] == DataValue::from(5))
+            .collect();
+        assert_eq!(
+            hits5.len(),
+            1,
+            "{name}: row 5 returned {} times",
+            hits5.len()
+        );
+        assert!(hits5[0][1].get_float().unwrap() > 1e-9);
+        assert_self_recall(&db, "g", "idx", &live, name);
+        assert_eq!(db.drain_hnsw_pending(None).unwrap(), 1);
+        let rep = check_connected(&db, "g", "idx", name);
+        assert_eq!((rep.layer0_vertices, rep.pending_records), (30, 0));
+        assert_self_recall(&db, "g", "idx", &live, name);
+    }
+}
+
+/// List-of-vector fields: shrink, grow and reorder rows in the graph and rows
+/// that are only pending.
+#[test]
+fn multi_vector_shrink_grow_reorder() {
+    let a = [1.0, 0.0, 0.0, 0.0];
+    let b = [0.0, 1.0, 0.0, 0.0];
+    let c = [0.0, 0.0, 1.0, 0.0];
+    let d = [0.0, 0.0, 0.0, 1.0];
+    let list = |vs: &[&[f64; 4]]| -> String {
+        let items: Vec<String> = vs.iter().map(|v| lit(&v[..])).collect();
+        format!("[{}]", items.join(", "))
+    };
+    for (name, db, _dir) in engines() {
+        db.set_hnsw_deferred_upkeep(false);
+        run(&db, ":create mv { id: Int => vs: [<F32; 4>] }");
+        run(
+            &db,
+            "::hnsw create mv:idx { dim: 4, dtype: F32, fields: [vs], distance: L2, m: 8, ef_construction: 20, deferred_maintenance: true, pending_cap: 16 }",
+        );
+        let put = |id: i64, vs: &[&[f64; 4]]| {
+            run(
+                &db,
+                &format!("?[id, vs] <- [[{id}, {}]] :put mv {{ id => vs }}", list(vs)),
+            );
+        };
+        // Row 1 in the graph with three sub-vectors, row 2 pending-only.
+        put(1, &[&a, &b, &c]);
+        db.drain_hnsw_pending(None).unwrap();
+        put(2, &[&a, &b]);
+        let rep = check(&db, "mv", "idx", name);
+        assert_eq!((rep.layer0_vertices, rep.pending_records), (3, 1));
+        let steps: Vec<(i64, Vec<&[f64; 4]>)> = vec![
+            (1, vec![&d]),         // graph row shrinks: all 3 vertices leave, 1 pending
+            (2, vec![&c, &d, &a]), // pending row grows
+            (2, vec![&a, &d, &c]), // pending row reorders
+            (1, vec![&d, &b]),     // pending row (was graph) grows
+        ];
+        let mut live: BTreeMap<i64, Vec<Vec<f64>>> = BTreeMap::new();
+        live.insert(1, vec![a.to_vec(), b.to_vec(), c.to_vec()]);
+        live.insert(2, vec![a.to_vec(), b.to_vec()]);
+        for (id, vs) in steps {
+            put(id, &vs);
+            live.insert(id, vs.iter().map(|v| v.to_vec()).collect());
+            let rep = check(&db, "mv", "idx", name);
+            assert_eq!((rep.layer0_vertices, rep.pending_records), (0, 2), "{name}");
+            assert_self_recall(&db, "mv", "idx", &live, name);
+        }
+        db.drain_hnsw_pending(None).unwrap();
+        let rep = check_connected(&db, "mv", "idx", name);
+        assert_eq!((rep.layer0_vertices, rep.pending_records), (5, 0));
+        // Reorder and shrink graph rows, then an empty list.
+        put(2, &[&c, &a]);
+        live.insert(2, vec![c.to_vec(), a.to_vec()]);
+        let rep = check(&db, "mv", "idx", name);
+        assert_eq!((rep.layer0_vertices, rep.pending_records), (2, 1));
+        assert_self_recall(&db, "mv", "idx", &live, name);
+        put(1, &[]);
+        live.remove(&1);
+        let rep = check(&db, "mv", "idx", name);
+        assert_eq!((rep.layer0_vertices, rep.pending_records), (0, 1));
+        assert_self_recall(&db, "mv", "idx", &live, name);
+        assert_no_ghosts(&db, "mv", "idx", &live, &d, name);
+        put(2, &[]);
+        live.remove(&2);
+        let rep = check(&db, "mv", "idx", name);
+        assert_eq!((rep.layer0_vertices, rep.pending_records), (0, 0));
+        assert!(knn_ids(&db, "mv", "idx", &a, 5, 16).is_empty());
+    }
+}
+
+/// `index_filter`: rows entering and leaving the filter, from the graph and
+/// from PENDING.
+#[test]
+fn index_filter_enter_leave_graph_and_pending() {
+    for (name, db, _dir) in engines() {
+        db.set_hnsw_deferred_upkeep(false);
+        run(&db, ":create pf { id: Int => act: Bool, v: <F32; 4> }");
+        run(
+            &db,
+            "::hnsw create pf:idx { dim: 4, dtype: F32, fields: [v], distance: L2, m: 8, ef_construction: 20, filter: act == true, deferred_maintenance: true, pending_cap: 16 }",
+        );
+        let put = |id: i64, on: bool, v: &[f64]| {
+            run(
+                &db,
+                &format!(
+                    "?[id, act, v] <- [[{id}, {on}, {}]] :put pf {{ id => act, v }}",
+                    lit(v)
+                ),
+            );
+        };
+        let mut rng = StdRng::seed_from_u64(3);
+        let mut live: BTreeMap<i64, Vec<Vec<f64>>> = BTreeMap::new();
+        for id in 0..10 {
+            let v = rand_vec(&mut rng, 4);
+            put(id, true, &v);
+            live.insert(id, vec![v]);
+        }
+        db.drain_hnsw_pending(None).unwrap();
+        check_connected(&db, "pf", "idx", name);
+        // Graph row leaves the filter: removed at once, no PENDING record.
+        let v3 = live.remove(&3).unwrap();
+        put(3, false, &v3[0]);
+        let rep = check_connected(&db, "pf", "idx", name);
+        assert_eq!((rep.layer0_vertices, rep.pending_records), (9, 0));
+        assert_no_ghosts(&db, "pf", "idx", &live, &v3[0], name);
+        // It enters again: pending.
+        put(3, true, &v3[0]);
+        live.insert(3, v3.clone());
+        let rep = check(&db, "pf", "idx", name);
+        assert_eq!((rep.layer0_vertices, rep.pending_records), (9, 1));
+        assert_self_recall(&db, "pf", "idx", &live, name);
+        // Pending-only row leaves the filter: its record goes, counter -1.
+        put(3, false, &v3[0]);
+        live.remove(&3);
+        let rep = check(&db, "pf", "idx", name);
+        assert_eq!((rep.layer0_vertices, rep.pending_records), (9, 0));
+        assert_no_ghosts(&db, "pf", "idx", &live, &v3[0], name);
+        // A new row outside the filter takes no slot; deleting it takes none.
+        put(50, false, &[0.5, 0.5, 0.5, 0.5]);
+        rm(&db, "pf", 50);
+        let rep = check(&db, "pf", "idx", name);
+        assert_eq!(rep.pending_records, 0);
+        // A graph row and a pending row both leave the filter by `:rm`.
+        put(60, true, &[0.1, 0.2, 0.3, 0.4]);
+        rm(&db, "pf", 60);
+        rm(&db, "pf", 4);
+        live.remove(&4);
+        let rep = check_connected(&db, "pf", "idx", name);
+        assert_eq!((rep.layer0_vertices, rep.pending_records), (8, 0));
+        assert_self_recall(&db, "pf", "idx", &live, name);
+    }
+}
+
+/// TxTime relation: multi-row replace and retract in one statement, below
+/// the cap (deferred) and at the cap (synchronous fallback), with list fields
+/// so that a removed vertex's neighbours are often other rows of the batch.
+#[test]
+fn txtime_multi_row_replace_and_retract() {
+    for (name, db, _dir) in engines() {
+        for cap in [64u32, 1] {
+            db.set_hnsw_deferred_upkeep(false);
+            let rel = format!("tt{cap}");
+            run(
+                &db,
+                &format!(":create {rel} {{ id: Int, tt: TxTime => vs: [<F32; 4>] }}"),
+            );
+            run(
+                &db,
+                &format!("::hnsw create {rel}:idx {{ dim: 4, dtype: F32, fields: [vs], distance: L2, m: 4, ef_construction: 16, deferred_maintenance: true, pending_cap: {cap} }}"),
+            );
+            let what = format!("{name} cap {cap}");
+            let mut rng = StdRng::seed_from_u64(cap as u64);
+            let mut live: BTreeMap<i64, Vec<Vec<f64>>> = BTreeMap::new();
+            let put_many = |rows: &[(i64, Vec<Vec<f64>>)]| {
+                let body: Vec<String> = rows
+                    .iter()
+                    .map(|(id, vs)| {
+                        let items: Vec<String> = vs.iter().map(|v| lit(v)).collect();
+                        format!("[{id}, [{}]]", items.join(", "))
+                    })
+                    .collect();
+                run(
+                    &db,
+                    &format!(
+                        "?[id, vs] <- [{}] :put {rel} {{ id => vs }}",
+                        body.join(", ")
+                    ),
+                );
+            };
+            let initial: Vec<(i64, Vec<Vec<f64>>)> = (0..40)
+                .map(|id| (id, vec![rand_vec(&mut rng, 4), rand_vec(&mut rng, 4)]))
+                .collect();
+            put_many(&initial);
+            live.extend(initial);
+            db.drain_hnsw_pending(None).unwrap();
+            check_connected(&db, &rel, "idx", &what);
+            if cap == 1 {
+                // Fill the cap with a new key so every later write is synchronous.
+                let v = vec![rand_vec(&mut rng, 4)];
+                put_many(&[(100, v.clone())]);
+                live.insert(100, v);
+            }
+            // Shrink 20 rows to one sub-vector in one statement.
+            let shrink: Vec<(i64, Vec<Vec<f64>>)> = (0..20)
+                .map(|id| (id, vec![rand_vec(&mut rng, 4)]))
+                .collect();
+            put_many(&shrink);
+            live.extend(shrink);
+            check(&db, &rel, "idx", &format!("{what} after shrink"));
+            assert_self_recall(&db, &rel, "idx", &live, &format!("{what} after shrink"));
+            // Retract 15 rows in one statement (pending-only below the cap,
+            // graph rows at it; 30..35 are always graph rows).
+            let gone: Vec<i64> = (10..20).chain(30..35).collect();
+            let ids: Vec<String> = gone.iter().map(|id| format!("[{id}]")).collect();
+            run(
+                &db,
+                &format!("?[id] <- [{}] :rm {rel} {{ id }}", ids.join(", ")),
+            );
+            for id in gone {
+                live.remove(&id);
+            }
+            check(&db, &rel, "idx", &format!("{what} after retract"));
+            assert_self_recall(&db, &rel, "idx", &live, &format!("{what} after retract"));
+            // Grow 10 rows to three sub-vectors in one statement.
+            let grow: Vec<(i64, Vec<Vec<f64>>)> = (20..30)
+                .map(|id| (id, (0..3).map(|_| rand_vec(&mut rng, 4)).collect()))
+                .collect();
+            put_many(&grow);
+            live.extend(grow);
+            check(&db, &rel, "idx", &format!("{what} after grow"));
+            assert_self_recall(&db, &rel, "idx", &live, &format!("{what} after grow"));
+            db.drain_hnsw_pending(None).unwrap();
+            let rep = check_connected(&db, &rel, "idx", &format!("{what} after drain"));
+            assert_eq!(rep.pending_records, 0);
+            assert_eq!(
+                rep.layer0_vertices,
+                live.values().map(Vec::len).sum::<usize>(),
+                "{what}"
+            );
+            assert_self_recall(&db, &rel, "idx", &live, &format!("{what} after drain"));
+        }
+    }
+}
+
+/// Aborted transactions leave the counter equal to the on-disk count: an
+/// aborted insert releases its slot, an aborted delete of a pending row keeps
+/// its record and its slot, a committed delete releases it.
+#[test]
+fn counter_matches_disk_after_aborts() {
+    for (name, db, _dir) in engines() {
+        db.set_hnsw_deferred_upkeep(false);
+        create_single(&db, "c", "deferred_maintenance: true, pending_cap: 4");
+        put1(&db, "c", 1, &[1.0, 0.0, 0.0, 0.0]);
+        put1(&db, "c", 2, &[0.0, 1.0, 0.0, 0.0]);
+        assert_eq!(check(&db, "c", "idx", name).pending_records, 2);
+        let scripts: [&[&str]; 4] = [
+            &["?[id, v] <- [[3, vec([0.0, 0.0, 1.0, 0.0])]] :put c { id => v }"],
+            &["?[id] <- [[1]] :rm c { id }"],
+            &[
+                "?[id] <- [[2]] :rm c { id }",
+                "?[id, v] <- [[2, vec([0.0, 0.0, 0.0, 1.0])]] :put c { id => v }",
+            ],
+            &[
+                "?[id, v] <- [[4, vec([0.5, 0.0, 0.0, 0.0])]] :put c { id => v }",
+                "?[id] <- [[4]] :rm c { id }",
+            ],
+        ];
+        for s in scripts {
+            let tx = db.multi_transaction(true);
+            for line in s {
+                tx.run_script(line, Default::default()).unwrap();
+            }
+            tx.abort().unwrap();
+            let rep = check(&db, "c", "idx", &format!("{name} abort {s:?}"));
+            assert_eq!(rep.pending_records, 2);
+        }
+        // A rolled-back statement (later rule fails) also releases its slot.
+        let err = db.run_script(
+            "?[id, v] <- [[5, vec([0.1, 0.1, 0.1, 0.1])], [6, vec([0.1, 0.2])]] :put c { id => v }",
+            Default::default(),
+            ScriptMutability::Mutable,
+        );
+        assert!(err.is_err());
+        assert_eq!(check(&db, "c", "idx", name).pending_records, 2);
+        rm(&db, "c", 1);
+        assert_eq!(check(&db, "c", "idx", name).pending_records, 1);
+        // Fill to the cap, then a cap-fallback insert and a delete of a pending row.
+        put1(&db, "c", 7, &[0.2, 0.0, 0.0, 0.0]);
+        put1(&db, "c", 8, &[0.3, 0.0, 0.0, 0.0]);
+        put1(&db, "c", 9, &[0.4, 0.0, 0.0, 0.0]);
+        let rep = check(&db, "c", "idx", name);
+        assert_eq!((rep.layer0_vertices, rep.pending_records), (0, 4));
+        put1(&db, "c", 10, &[0.0, 0.5, 0.0, 0.0]);
+        let rep = check(&db, "c", "idx", name);
+        assert_eq!((rep.layer0_vertices, rep.pending_records), (1, 4));
+        rm(&db, "c", 7);
+        assert_eq!(check(&db, "c", "idx", name).pending_records, 3);
+        db.drain_hnsw_pending(None).unwrap();
+        let rep = check_connected(&db, "c", "idx", name);
+        assert_eq!((rep.layer0_vertices, rep.pending_records), (4, 0));
+    }
+}
+
+/// Re-embed every row of a small index, then drain: the graph stays fully
+/// connected with 100% self-recall.
+#[test]
+fn mass_reembed_small_index_then_drain() {
+    for (name, db, _dir) in engines() {
+        db.set_hnsw_deferred_upkeep(false);
+        for m in [2usize, 16] {
+            for n in [5i64, 40] {
+                let rel = format!("re_{m}_{n}");
+                run(&db, &format!(":create {rel} {{ id: Int => v: <F32; 4> }}"));
+                run(
+                    &db,
+                    &format!("::hnsw create {rel}:idx {{ dim: 4, dtype: F32, fields: [v], distance: L2, m: {m}, ef_construction: 20, deferred_maintenance: true, pending_cap: 64 }}"),
+                );
+                let what = format!("{name} m {m} n {n}");
+                let mut rng = StdRng::seed_from_u64(m as u64 * 1000 + n as u64);
+                let mut live: BTreeMap<i64, Vec<Vec<f64>>> = BTreeMap::new();
+                for round in 0..3 {
+                    for id in 0..n {
+                        let v = rand_vec(&mut rng, 4);
+                        put1(&db, &rel, id, &v);
+                        live.insert(id, vec![v]);
+                    }
+                    let rep = check(&db, &rel, "idx", &format!("{what} round {round}"));
+                    assert_eq!(
+                        rep.layer0_vertices, 0,
+                        "{what}: re-embedded rows left the graph"
+                    );
+                    assert_self_recall(
+                        &db,
+                        &rel,
+                        "idx",
+                        &live,
+                        &format!("{what} round {round} pending"),
+                    );
+                    db.drain_hnsw_pending(None).unwrap();
+                    let rep =
+                        check_connected(&db, &rel, "idx", &format!("{what} round {round} drained"));
+                    assert_eq!(rep.layer0_vertices, n as usize);
+                    assert_self_recall(
+                        &db,
+                        &rel,
+                        "idx",
+                        &live,
+                        &format!("{what} round {round} drained"),
+                    );
+                }
+            }
+        }
+    }
+}
+
+/// Writers on disjoint key ranges (insert, replace, delete) with an optional
+/// drain loop beside them. Returns the live rows, the errors that were not
+/// retried, the retried conflicts (`[busy, lock timeout, read race]`) and the
+/// rows drained concurrently.
+///
+/// "Read race": RocksDB write transactions read the latest committed state,
+/// not a snapshot, so a v2 removal or insert can read an edge another writer
+/// has just changed and abort with a "corrupt HNSW v2 index", "Cannot find
+/// compound key" or "Indexed vector not found" error. The transaction is rolled back and the index is
+/// intact; synchronous v2 (0.21.0) does the same under concurrent writers.
+#[cfg(feature = "storage-rocksdb")]
+fn rocks_writers(
+    db: &std::sync::Arc<DbInstance>,
+    rel: &str,
+    threads: i64,
+    ops: usize,
+    drain: bool,
+    retry_busy: bool,
+) -> (BTreeMap<i64, Vec<Vec<f64>>>, Vec<String>, [usize; 3], usize) {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::{Arc, Mutex};
+    let live: Arc<Mutex<BTreeMap<i64, Vec<Vec<f64>>>>> = Arc::default();
+    let stop = Arc::new(AtomicBool::new(false));
+    let writers: Vec<_> = (0..threads)
+        .map(|t| {
+            let db = db.clone();
+            let live = live.clone();
+            let rel = rel.to_string();
+            std::thread::spawn(move || {
+                let mut rng = StdRng::seed_from_u64(50 + t as u64);
+                let mut errs = vec![];
+                let mut retries = [0usize; 3];
+                for i in 0..ops {
+                    let id = t * 1000 + rng.gen_range(0..60i64);
+                    let v = rand_vec(&mut rng, 8);
+                    let delete = i % 5 == 4;
+                    loop {
+                        let res = if delete {
+                            db.run_script(
+                                &format!("?[id] <- [[{id}]] :rm {rel} {{ id }}"),
+                                Default::default(),
+                                ScriptMutability::Mutable,
+                            )
+                        } else {
+                            let mut p = BTreeMap::new();
+                            p.insert("id".to_string(), DataValue::from(id));
+                            p.insert("v".to_string(), vec_dv(&v));
+                            db.run_script(
+                                &format!("?[id, v] <- [[$id, vec($v)]] :put {rel} {{ id => v }}"),
+                                p,
+                                ScriptMutability::Mutable,
+                            )
+                        };
+                        match res {
+                            Ok(_) => {
+                                let mut live = live.lock().unwrap();
+                                if delete {
+                                    live.remove(&id);
+                                } else {
+                                    live.insert(id, vec![v]);
+                                }
+                                break;
+                            }
+                            Err(e) => {
+                                let e = format!("{e:?}");
+                                if retry_busy {
+                                    if e.contains("Resource busy") {
+                                        retries[0] += 1;
+                                        continue;
+                                    }
+                                    if e.contains("Timeout waiting to lock key") {
+                                        retries[1] += 1;
+                                        continue;
+                                    }
+                                    if e.contains("corrupt HNSW v2 index")
+                                        || e.contains("Cannot find compound key for HNSW")
+                                        || e.contains("Indexed vector not found")
+                                    {
+                                        retries[2] += 1;
+                                        continue;
+                                    }
+                                }
+                                errs.push(e);
+                                break;
+                            }
+                        }
+                    }
+                }
+                (errs, retries)
+            })
+        })
+        .collect();
+    let drainer = {
+        let db = db.clone();
+        let stop = stop.clone();
+        std::thread::spawn(move || {
+            let mut errs = vec![];
+            let mut n = 0;
+            while drain && !stop.load(Ordering::Acquire) {
+                match db.drain_hnsw_pending(Some(16)) {
+                    Ok(k) => n += k,
+                    Err(e) => errs.push(format!("{e:?}")),
+                }
+            }
+            (n, errs)
+        })
+    };
+    let mut errs = vec![];
+    let mut retries = [0usize; 3];
+    for h in writers {
+        let (e, r) = h.join().unwrap();
+        errs.extend(e);
+        for i in 0..3 {
+            retries[i] += r[i];
+        }
+    }
+    stop.store(true, Ordering::Release);
+    let (drained, derrs) = drainer.join().unwrap();
+    assert!(
+        derrs.is_empty(),
+        "{} drain errors, first: {:?}",
+        derrs.len(),
+        derrs.first()
+    );
+    let live = live.lock().unwrap().clone();
+    (live, errs, retries, drained)
+}
+
+/// RocksDB: a lone writer beside a drain loop gets no error (so none is
+/// caused by the drain); four writers on disjoint keys beside a drain loop
+/// (retrying the conflicts they cause each other, as they must with
+/// synchronous maintenance too) leave a consistent index: counter equals
+/// disk, graph and PENDING disjoint, no orphans, nothing unreachable, 100%
+/// self-recall.
+#[cfg(feature = "storage-rocksdb")]
+#[test]
+fn rocksdb_concurrent_writers_and_drain() {
+    use std::sync::Arc;
+    let dir = tempfile::tempdir().unwrap();
+    let db = Arc::new(
+        DbInstance::new("rocksdb", dir.path().to_str().unwrap(), Default::default()).unwrap(),
+    );
+    db.set_hnsw_deferred_upkeep(false);
+    let create = |rel: &str, opts: &str| {
+        run(&db, &format!(":create {rel} {{ id: Int => v: <F32; 8> }}"));
+        run(
+            &db,
+            &format!("::hnsw create {rel}:idx {{ dim: 8, dtype: F32, fields: [v], distance: Cosine, m: 8, ef_construction: 20, {opts} }}"),
+        );
+    };
+    let deferred = "deferred_maintenance: true, pending_cap: 32";
+
+    create("one", deferred);
+    let (live, errs, _, drained) = rocks_writers(&db, "one", 1, 1500, true, false);
+    eprintln!("lone writer: drained {drained} concurrently");
+    assert!(
+        errs.is_empty(),
+        "lone writer: {} errors, first: {:?}",
+        errs.len(),
+        errs.first()
+    );
+    check(&db, "one", "idx", "lone writer");
+    assert_self_recall(&db, "one", "idx", &live, "lone writer");
+    db.drain_hnsw_pending(None).unwrap();
+    let rep = check_connected(&db, "one", "idx", "lone writer drained");
+    assert_eq!(rep.layer0_vertices, live.len());
+    assert_self_recall(&db, "one", "idx", &live, "lone writer drained");
+
+    create("many", deferred);
+    let (live, errs, retries, drained) = rocks_writers(&db, "many", 4, 400, true, true);
+    create("many_sync", "deferred_maintenance: false");
+    let (_, sync_errs, sync_retries, _) = rocks_writers(&db, "many_sync", 4, 400, false, true);
+    eprintln!(
+        "4 writers, retried [busy, lock timeout, read race]: deferred + drain {retries:?} (drained {drained} concurrently); synchronous {sync_retries:?}"
+    );
+    assert!(
+        errs.is_empty(),
+        "{} writer errors, first: {:?}",
+        errs.len(),
+        errs.first()
+    );
+    // The synchronous run is a comparison only: its errors are not asserted.
+    eprintln!("synchronous errors not retried: {}", sync_errs.len());
+    let (sync_rep, _) = verify_raw(&db, "many_sync", "idx");
+    eprintln!("synchronous index after writers: {sync_rep:?}");
+    check(&db, "many", "idx", "4 writers");
+    assert_self_recall(&db, "many", "idx", &live, "4 writers");
+    db.drain_hnsw_pending(None).unwrap();
+    let rep = check_connected(&db, "many", "idx", "4 writers drained");
+    assert_eq!(rep.pending_records, 0);
+    assert_eq!(rep.layer0_vertices, live.len());
+    assert_self_recall(&db, "many", "idx", &live, "4 writers drained");
+}

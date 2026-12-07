@@ -2380,28 +2380,17 @@ impl SessionTx<'_> {
         orig: &RelationHandle,
         table: &RelationHandle,
         cache: &mut VectorCache<'_, '_>,
-        suppressed_base_keys: Option<&FxHashSet<Vec<u8>>>,
     ) -> Result<Vec<(CompoundKey, CompoundKey, f64)>> {
         let key_len = node.0.len();
-        let is_suppressed = |ck: &CompoundKey| -> bool {
-            suppressed_base_keys.is_some_and(|s| s.contains(&layout_v2::encode_tuple_key(&ck.0)))
-        };
         let out_set: FxHashSet<CompoundKey> = out_rec
             .entries
             .iter()
-            .filter(|e| {
-                suppressed_base_keys
-                    .is_none_or(|s| !s.contains(&e.key_bytes[..e.tuple_key_len as usize]))
-            })
             .map(|e| layout_v2::decode_compound_key(&e.key_bytes, key_len))
             .collect::<Result<FxHashSet<_>>>()?;
         let in_set: FxHashSet<CompoundKey> = rev_raw
             .iter()
             .map(|src| layout_v2::decode_compound_key(src, key_len))
-            .collect::<Result<Vec<_>>>()?
-            .into_iter()
-            .filter(|ck| !is_suppressed(ck))
-            .collect();
+            .collect::<Result<FxHashSet<_>>>()?;
         let mut keys: Vec<CompoundKey> = out_set
             .iter()
             .chain(in_set.iter())
@@ -2563,42 +2552,27 @@ impl SessionTx<'_> {
         orig: &RelationHandle,
         table: &RelationHandle,
         cache: &mut VectorCache<'_, '_>,
-        suppressed_base_keys: Option<&FxHashSet<Vec<u8>>>,
     ) -> Result<Vec<(CompoundKey, CompoundKey, f64)>> {
         let key_len = node.0.len();
-        let is_suppressed = |ck: &CompoundKey| -> bool {
-            suppressed_base_keys.is_some_and(|s| s.contains(&layout_v2::encode_tuple_key(&ck.0)))
-        };
         let outs: Vec<CompoundKey> = out_rec
             .entries
             .iter()
-            .filter(|e| {
-                suppressed_base_keys
-                    .is_none_or(|s| !s.contains(&e.key_bytes[..e.tuple_key_len as usize]))
-            })
             .map(|e| layout_v2::decode_compound_key(&e.key_bytes, key_len))
             .collect::<Result<Vec<_>>>()?;
         if outs.is_empty() || rev_raw.is_empty() {
             return Ok(Vec::new());
         }
-        let mut live_in_pairs: Vec<(CompoundKey, &Vec<u8>)> = Vec::with_capacity(rev_raw.len());
-        for src in rev_raw {
-            let ck = layout_v2::decode_compound_key(src, key_len)?;
-            if !is_suppressed(&ck) {
-                live_in_pairs.push((ck, src));
-            }
-        }
-        if live_in_pairs.is_empty() {
-            return Ok(Vec::new());
-        }
-        let out_keys: Vec<Vec<u8>> = live_in_pairs
+        let in_keys: Vec<CompoundKey> = rev_raw
             .iter()
-            .map(|(_, src)| layout_v2::encode_out_key_raw(table.id, layer, src))
+            .map(|src| layout_v2::decode_compound_key(src, key_len))
+            .collect::<Result<Vec<_>>>()?;
+        let out_keys: Vec<Vec<u8>> = rev_raw
+            .iter()
+            .map(|src| layout_v2::encode_out_key_raw(table.id, layer, src))
             .collect();
         let raw_outs = self.idx_multi_get(table, &out_keys)?;
-        let mut ins: Vec<(CompoundKey, FxHashSet<CompoundKey>)> =
-            Vec::with_capacity(live_in_pairs.len());
-        for ((u, _), opt_val) in live_in_pairs.into_iter().zip(raw_outs) {
+        let mut ins: Vec<(CompoundKey, FxHashSet<CompoundKey>)> = Vec::with_capacity(in_keys.len());
+        for (u, opt_val) in in_keys.into_iter().zip(raw_outs) {
             let mut u_out = FxHashSet::default();
             if let Some(val_bytes) = opt_val {
                 let rec = layout_v2::V2VertexRecord::decode(&val_bytes)?;

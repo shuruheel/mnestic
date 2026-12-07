@@ -13,9 +13,11 @@
 //!
 //! Cap tracking uses per-index serialized lazy initialization plus **strictly
 //! relative-delta** updates (`+1` on reservation, `-reserved` on tx abort/Drop,
-//! `-batch_drained` on drain commit, `-cleared_pending_count` on `::reindex`
-//! commit) so concurrent plain-relation writers and drainers never race via
-//! absolute `store`s.
+//! `-batch_drained` on drain commit, `-released` on the commit of a tx that
+//! deleted PENDING records: a pending-only row deleted or leaving the index,
+//! or `::reindex`) so concurrent plain-relation writers and drainers never
+//! race via absolute `store`s. Every decrement happens after the commit that
+//! removed the records, so the counter never falls below the on-disk count.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
@@ -81,8 +83,8 @@ impl PendingCounterEntry {
         }
     }
 
-    /// Subtract a relative delta (`reserved`, `batch_drained`, or
-    /// `cleared_pending_count`) without ever overwriting concurrent `+1`s.
+    /// Subtract a relative delta (`reserved`, `batch_drained`, or `released`)
+    /// without ever overwriting concurrent `+1`s.
     pub(crate) fn sub_delta(&self, delta: u32) {
         if delta == 0 {
             return;

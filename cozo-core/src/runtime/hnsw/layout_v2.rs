@@ -39,8 +39,10 @@ pub(crate) const V2_REV_TAG: i64 = 2;
 pub(crate) const V2_PENDING_TAG: i64 = 3;
 
 pub(crate) const V2_PENDING_VERSION: u8 = 0x01;
+/// The only record kind: the row's current indexed vectors. (Op byte 0x02,
+/// a pending delete, existed before the 2026-12-07 redesign and was never
+/// released; it now decodes as corruption.)
 pub(crate) const V2_PENDING_OP_UPSERT: u8 = 0x01;
-pub(crate) const V2_PENDING_OP_DELETE: u8 = 0x02;
 pub(crate) const V2_PENDING_DTYPE_F32: u8 = 0x00;
 pub(crate) const V2_PENDING_DTYPE_F64: u8 = 0x01;
 pub(crate) const V2_PENDING_HEADER_LEN: usize = 16;
@@ -725,7 +727,7 @@ impl V2CanaryRecord {
     }
 }
 
-/// A single inline vector entry inside a `V2PendingRecord` (`Upsert`).
+/// A single inline vector entry inside a `V2PendingRecord`.
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) struct V2PendingEntry {
     pub(crate) field: usize,
@@ -733,32 +735,23 @@ pub(crate) struct V2PendingEntry {
     pub(crate) vec: Vector,
 }
 
-#[derive(Debug, Clone, PartialEq)]
-pub(crate) enum V2PendingOp {
-    Upsert(Vec<V2PendingEntry>),
-    Delete,
-}
-
-/// Packed `PENDING(tuple_key)` record value (§3.2).
+/// Packed `PENDING(tuple_key)` record value: every indexed sub-vector of a
+/// base row that is not in the graph yet (spec §3.2).
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) struct V2PendingRecord {
     pub(crate) commit_tt: i64,
-    pub(crate) op: V2PendingOp,
+    pub(crate) entries: Vec<V2PendingEntry>,
 }
 
 /// Zero-copy borrowed view over a validated `PENDING` binary record.
 #[derive(Debug, Clone, Copy)]
-pub(crate) enum V2PendingBorrowed<'a> {
-    Delete {
-        commit_tt: i64,
-    },
-    Upsert {
-        commit_tt: i64,
-        dtype: VecElementType,
-        vec_dim: usize,
-        vec_count: usize,
-        entries_bytes: &'a [u8],
-    },
+pub(crate) struct V2PendingBorrowed<'a> {
+    #[allow(dead_code)]
+    pub(crate) commit_tt: i64,
+    dtype: VecElementType,
+    vec_dim: usize,
+    vec_count: usize,
+    entries_bytes: &'a [u8],
 }
 
 #[inline]
@@ -833,17 +826,6 @@ impl<'a> V2PendingBorrowed<'a> {
         let commit_tt = i64::from_le_bytes(buf[8..16].try_into().unwrap());
 
         match op {
-            V2_PENDING_OP_DELETE => {
-                if vec_count != 0 || vec_dim != 0 || buf.len() != V2_PENDING_HEADER_LEN {
-                    bail!(
-                        "corrupt HNSW pending record: Delete must have vec_count=0, vec_dim=0, len=16 (got vec_count={}, vec_dim={}, len={})",
-                        vec_count,
-                        vec_dim,
-                        buf.len()
-                    );
-                }
-                Ok(Self::Delete { commit_tt })
-            }
             V2_PENDING_OP_UPSERT => {
                 let dtype = match dtype_byte {
                     V2_PENDING_DTYPE_F32 => VecElementType::F32,
@@ -868,7 +850,7 @@ impl<'a> V2PendingBorrowed<'a> {
                     );
                 }
                 if vec_count == 0 {
-                    bail!("corrupt HNSW pending record: Upsert must have vec_count > 0");
+                    bail!("corrupt HNSW pending record: vec_count must be > 0");
                 }
                 let elem_size = match dtype {
                     VecElementType::F32 => 4usize,
@@ -882,11 +864,9 @@ impl<'a> V2PendingBorrowed<'a> {
                     )
                     .ok_or_else(|| miette!("corrupt HNSW pending record: entry size overflow"))?;
                 let expected_len = V2_PENDING_HEADER_LEN
-                    .checked_add(
-                        vec_count
-                            .checked_mul(entry_size)
-                            .ok_or_else(|| miette!("corrupt HNSW pending record: total size overflow"))?,
-                    )
+                    .checked_add(vec_count.checked_mul(entry_size).ok_or_else(|| {
+                        miette!("corrupt HNSW pending record: total size overflow")
+                    })?)
                     .ok_or_else(|| miette!("corrupt HNSW pending record: total size overflow"))?;
                 if buf.len() != expected_len {
                     bail!(
@@ -897,7 +877,7 @@ impl<'a> V2PendingBorrowed<'a> {
                         buf.len()
                     );
                 }
-                Ok(Self::Upsert {
+                Ok(Self {
                     commit_tt,
                     dtype,
                     vec_dim,
@@ -909,33 +889,17 @@ impl<'a> V2PendingBorrowed<'a> {
         }
     }
 
-    /// Iterate over `(field, sub_idx, raw_vec_le_bytes)` in an `Upsert` record.
-    pub(crate) fn iter_upsert_entries(&self) -> V2PendingEntryIter<'a> {
-        match *self {
-            Self::Delete { .. } => V2PendingEntryIter {
-                entries_bytes: &[],
-                entry_size: 0,
-                remaining: 0,
-                offset: 0,
-            },
-            Self::Upsert {
-                dtype,
-                vec_dim,
-                vec_count,
-                entries_bytes,
-                ..
-            } => {
-                let elem_size = match dtype {
-                    VecElementType::F32 => 4usize,
-                    VecElementType::F64 => 8usize,
-                };
-                V2PendingEntryIter {
-                    entries_bytes,
-                    entry_size: V2_PENDING_ENTRY_HEADER_LEN + vec_dim * elem_size,
-                    remaining: vec_count,
-                    offset: 0,
-                }
-            }
+    /// Iterate over `(field, sub_idx, raw_vec_le_bytes)`.
+    pub(crate) fn iter_entries(&self) -> V2PendingEntryIter<'a> {
+        let elem_size = match self.dtype {
+            VecElementType::F32 => 4usize,
+            VecElementType::F64 => 8usize,
+        };
+        V2PendingEntryIter {
+            entries_bytes: self.entries_bytes,
+            entry_size: V2_PENDING_ENTRY_HEADER_LEN + self.vec_dim * elem_size,
+            remaining: self.vec_count,
+            offset: 0,
         }
     }
 }
@@ -975,128 +939,110 @@ impl V2PendingRecord {
             VecElementType::F32 => V2_PENDING_DTYPE_F32,
             VecElementType::F64 => V2_PENDING_DTYPE_F64,
         };
-        match &self.op {
-            V2PendingOp::Delete => {
-                let mut buf = Vec::with_capacity(V2_PENDING_HEADER_LEN);
-                buf.push(V2_PENDING_VERSION);
-                buf.push(V2_PENDING_OP_DELETE);
-                buf.push(dtype_byte);
-                buf.push(0);
-                buf.extend_from_slice(&0u16.to_le_bytes());
-                buf.extend_from_slice(&0u16.to_le_bytes());
-                buf.extend_from_slice(&self.commit_tt.to_le_bytes());
-                Ok(buf)
-            }
-            V2PendingOp::Upsert(entries) => {
-                if entries.is_empty() {
-                    bail!("HNSW pending Upsert record must contain at least one vector");
-                }
-                let vec_count_u16 = u16::try_from(entries.len()).map_err(|_| {
-                    miette!(
-                        "HNSW pending record vec_count {} exceeds u16::MAX",
-                        entries.len()
-                    )
-                })?;
-                let vec_dim_u16 = u16::try_from(vec_dim).map_err(|_| {
-                    miette!("HNSW pending record vec_dim {} exceeds u16::MAX", vec_dim)
-                })?;
-                let elem_size = match dtype {
-                    VecElementType::F32 => 4usize,
-                    VecElementType::F64 => 8usize,
-                };
-                let total_len =
-                    V2_PENDING_HEADER_LEN + entries.len() * (V2_PENDING_ENTRY_HEADER_LEN + vec_dim * elem_size);
-                let mut buf = Vec::with_capacity(total_len);
-                buf.push(V2_PENDING_VERSION);
-                buf.push(V2_PENDING_OP_UPSERT);
-                buf.push(dtype_byte);
-                buf.push(0);
-                buf.extend_from_slice(&vec_count_u16.to_le_bytes());
-                buf.extend_from_slice(&vec_dim_u16.to_le_bytes());
-                buf.extend_from_slice(&self.commit_tt.to_le_bytes());
+        let entries = &self.entries;
+        if entries.is_empty() {
+            bail!("HNSW pending record must contain at least one vector");
+        }
+        let vec_count_u16 = u16::try_from(entries.len()).map_err(|_| {
+            miette!(
+                "HNSW pending record vec_count {} exceeds u16::MAX",
+                entries.len()
+            )
+        })?;
+        let vec_dim_u16 = u16::try_from(vec_dim)
+            .map_err(|_| miette!("HNSW pending record vec_dim {} exceeds u16::MAX", vec_dim))?;
+        let elem_size = match dtype {
+            VecElementType::F32 => 4usize,
+            VecElementType::F64 => 8usize,
+        };
+        let total_len = V2_PENDING_HEADER_LEN
+            + entries.len() * (V2_PENDING_ENTRY_HEADER_LEN + vec_dim * elem_size);
+        let mut buf = Vec::with_capacity(total_len);
+        buf.push(V2_PENDING_VERSION);
+        buf.push(V2_PENDING_OP_UPSERT);
+        buf.push(dtype_byte);
+        buf.push(0);
+        buf.extend_from_slice(&vec_count_u16.to_le_bytes());
+        buf.extend_from_slice(&vec_dim_u16.to_le_bytes());
+        buf.extend_from_slice(&self.commit_tt.to_le_bytes());
 
-                for entry in entries {
-                    let field_u16 = u16::try_from(entry.field).map_err(|_| {
-                        miette!(
-                            "HNSW pending record field {} exceeds u16::MAX",
-                            entry.field
-                        )
-                    })?;
-                    buf.extend_from_slice(&field_u16.to_le_bytes());
-                    buf.extend_from_slice(&entry.sub_idx.to_le_bytes());
-                    match (&entry.vec, dtype) {
-                        (Vector::F32(arr), VecElementType::F32) => {
-                            if arr.len() != vec_dim {
-                                bail!(
-                                    "HNSW pending record F32 vector length {} != manifest dim {}",
-                                    arr.len(),
-                                    vec_dim
-                                );
-                            }
-                            if let Some(slice) = arr.as_slice() {
-                                #[cfg(target_endian = "little")]
-                                {
-                                    let bytes = unsafe {
-                                        std::slice::from_raw_parts(
-                                            slice.as_ptr() as *const u8,
-                                            slice.len() * 4,
-                                        )
-                                    };
-                                    buf.extend_from_slice(bytes);
-                                }
-                                #[cfg(not(target_endian = "little"))]
-                                {
-                                    for &x in slice {
-                                        buf.extend_from_slice(&x.to_le_bytes());
-                                    }
-                                }
-                            } else {
-                                for &x in arr.iter() {
-                                    buf.extend_from_slice(&x.to_le_bytes());
-                                }
+        for entry in entries {
+            let field_u16 = u16::try_from(entry.field).map_err(|_| {
+                miette!("HNSW pending record field {} exceeds u16::MAX", entry.field)
+            })?;
+            buf.extend_from_slice(&field_u16.to_le_bytes());
+            buf.extend_from_slice(&entry.sub_idx.to_le_bytes());
+            match (&entry.vec, dtype) {
+                (Vector::F32(arr), VecElementType::F32) => {
+                    if arr.len() != vec_dim {
+                        bail!(
+                            "HNSW pending record F32 vector length {} != manifest dim {}",
+                            arr.len(),
+                            vec_dim
+                        );
+                    }
+                    if let Some(slice) = arr.as_slice() {
+                        #[cfg(target_endian = "little")]
+                        {
+                            let bytes = unsafe {
+                                std::slice::from_raw_parts(
+                                    slice.as_ptr() as *const u8,
+                                    slice.len() * 4,
+                                )
+                            };
+                            buf.extend_from_slice(bytes);
+                        }
+                        #[cfg(not(target_endian = "little"))]
+                        {
+                            for &x in slice {
+                                buf.extend_from_slice(&x.to_le_bytes());
                             }
                         }
-                        (Vector::F64(arr), VecElementType::F64) => {
-                            if arr.len() != vec_dim {
-                                bail!(
-                                    "HNSW pending record F64 vector length {} != manifest dim {}",
-                                    arr.len(),
-                                    vec_dim
-                                );
-                            }
-                            if let Some(slice) = arr.as_slice() {
-                                #[cfg(target_endian = "little")]
-                                {
-                                    let bytes = unsafe {
-                                        std::slice::from_raw_parts(
-                                            slice.as_ptr() as *const u8,
-                                            slice.len() * 8,
-                                        )
-                                    };
-                                    buf.extend_from_slice(bytes);
-                                }
-                                #[cfg(not(target_endian = "little"))]
-                                {
-                                    for &x in slice {
-                                        buf.extend_from_slice(&x.to_le_bytes());
-                                    }
-                                }
-                            } else {
-                                for &x in arr.iter() {
-                                    buf.extend_from_slice(&x.to_le_bytes());
-                                }
-                            }
+                    } else {
+                        for &x in arr.iter() {
+                            buf.extend_from_slice(&x.to_le_bytes());
                         }
-                        _ => bail!(
-                            "HNSW pending record vector dtype does not match manifest {:?}",
-                            dtype
-                        ),
                     }
                 }
-                debug_assert_eq!(buf.len(), total_len);
-                Ok(buf)
+                (Vector::F64(arr), VecElementType::F64) => {
+                    if arr.len() != vec_dim {
+                        bail!(
+                            "HNSW pending record F64 vector length {} != manifest dim {}",
+                            arr.len(),
+                            vec_dim
+                        );
+                    }
+                    if let Some(slice) = arr.as_slice() {
+                        #[cfg(target_endian = "little")]
+                        {
+                            let bytes = unsafe {
+                                std::slice::from_raw_parts(
+                                    slice.as_ptr() as *const u8,
+                                    slice.len() * 8,
+                                )
+                            };
+                            buf.extend_from_slice(bytes);
+                        }
+                        #[cfg(not(target_endian = "little"))]
+                        {
+                            for &x in slice {
+                                buf.extend_from_slice(&x.to_le_bytes());
+                            }
+                        }
+                    } else {
+                        for &x in arr.iter() {
+                            buf.extend_from_slice(&x.to_le_bytes());
+                        }
+                    }
+                }
+                _ => bail!(
+                    "HNSW pending record vector dtype does not match manifest {:?}",
+                    dtype
+                ),
             }
         }
+        debug_assert_eq!(buf.len(), total_len);
+        Ok(buf)
     }
 
     pub(crate) fn decode(
@@ -1105,44 +1051,31 @@ impl V2PendingRecord {
         expected_vec_dim: usize,
     ) -> Result<Self> {
         let borrowed = V2PendingBorrowed::decode(buf, expected_dtype, expected_vec_dim)?;
-        match borrowed {
-            V2PendingBorrowed::Delete { commit_tt } => Ok(Self {
-                commit_tt,
-                op: V2PendingOp::Delete,
-            }),
-            V2PendingBorrowed::Upsert {
-                commit_tt,
-                dtype,
-                vec_dim,
-                vec_count,
-                ..
-            } => {
-                let mut entries = Vec::with_capacity(vec_count);
-                for (field, sub_idx, raw_vec) in borrowed.iter_upsert_entries() {
-                    let vec = match dtype {
-                        VecElementType::F32 => {
-                            let mut vals = vec![0.0f32; vec_dim];
-                            copy_le_bytes_to_f32(raw_vec, &mut vals);
-                            Vector::F32(Array1::from_vec(vals))
-                        }
-                        VecElementType::F64 => {
-                            let mut vals = vec![0.0f64; vec_dim];
-                            copy_le_bytes_to_f64(raw_vec, &mut vals);
-                            Vector::F64(Array1::from_vec(vals))
-                        }
-                    };
-                    entries.push(V2PendingEntry {
-                        field,
-                        sub_idx,
-                        vec,
-                    });
+        let (dtype, vec_dim) = (borrowed.dtype, borrowed.vec_dim);
+        let mut entries = Vec::with_capacity(borrowed.vec_count);
+        for (field, sub_idx, raw_vec) in borrowed.iter_entries() {
+            let vec = match dtype {
+                VecElementType::F32 => {
+                    let mut vals = vec![0.0f32; vec_dim];
+                    copy_le_bytes_to_f32(raw_vec, &mut vals);
+                    Vector::F32(Array1::from_vec(vals))
                 }
-                Ok(Self {
-                    commit_tt,
-                    op: V2PendingOp::Upsert(entries),
-                })
-            }
+                VecElementType::F64 => {
+                    let mut vals = vec![0.0f64; vec_dim];
+                    copy_le_bytes_to_f64(raw_vec, &mut vals);
+                    Vector::F64(Array1::from_vec(vals))
+                }
+            };
+            entries.push(V2PendingEntry {
+                field,
+                sub_idx,
+                vec,
+            });
         }
+        Ok(Self {
+            commit_tt: borrowed.commit_tt,
+            entries,
+        })
     }
 }
 
@@ -1483,7 +1416,7 @@ mod tests {
         // F32 multi-vector upsert round-trip
         let rec_f32 = V2PendingRecord {
             commit_tt: 12345,
-            op: V2PendingOp::Upsert(vec![
+            entries: vec![
                 V2PendingEntry {
                     field: 1,
                     sub_idx: -1,
@@ -1494,7 +1427,7 @@ mod tests {
                     sub_idx: 0,
                     vec: Vector::F32(Array1::from_vec(vec![0.5, 0.25, -1.0])),
                 },
-            ]),
+            ],
         };
         let encoded_f32 = rec_f32.encode(VecElementType::F32, 3).unwrap();
         assert_eq!(encoded_f32.len(), 16 + 2 * (6 + 3 * 4));
@@ -1504,11 +1437,11 @@ mod tests {
         // F64 upsert round-trip
         let rec_f64 = V2PendingRecord {
             commit_tt: 0,
-            op: V2PendingOp::Upsert(vec![V2PendingEntry {
+            entries: vec![V2PendingEntry {
                 field: 1,
                 sub_idx: -1,
                 vec: Vector::F64(Array1::from_vec(vec![1.5, -2.25])),
-            }]),
+            }],
         };
         let encoded_f64 = rec_f64.encode(VecElementType::F64, 2).unwrap();
         assert_eq!(encoded_f64.len(), 16 + (6 + 2 * 8));
@@ -1517,26 +1450,24 @@ mod tests {
             rec_f64
         );
 
-        // Delete tombstone round-trip
-        let rec_del = V2PendingRecord {
+        // A record with no vectors is refused.
+        let empty = V2PendingRecord {
             commit_tt: 777,
-            op: V2PendingOp::Delete,
+            entries: vec![],
         };
-        let encoded_del = rec_del.encode(VecElementType::F32, 3).unwrap();
-        assert_eq!(encoded_del.len(), 16);
-        assert_eq!(
-            V2PendingRecord::decode(&encoded_del, VecElementType::F32, 3).unwrap(),
-            rec_del
-        );
+        assert!(empty.encode(VecElementType::F32, 3).is_err());
 
         // Strict corruption checks
-        assert!(V2PendingRecord::decode(&encoded_del[..15], VecElementType::F32, 3).is_err());
+        assert!(V2PendingRecord::decode(&encoded_f32[..15], VecElementType::F32, 3).is_err());
         let mut bad = encoded_f32.clone();
         bad[0] = 0x02; // bad version
         assert!(V2PendingRecord::decode(&bad, VecElementType::F32, 3).is_err());
-        let mut bad = encoded_f32.clone();
-        bad[1] = 0x03; // bad op
-        assert!(V2PendingRecord::decode(&bad, VecElementType::F32, 3).is_err());
+        for op in [0x02u8, 0x03] {
+            // 0x02 was the pre-release delete record; it is not produced or read.
+            let mut bad = encoded_f32.clone();
+            bad[1] = op;
+            assert!(V2PendingRecord::decode(&bad, VecElementType::F32, 3).is_err());
+        }
         let mut bad = encoded_f32.clone();
         bad[3] = 0x01; // non-zero reserved
         assert!(V2PendingRecord::decode(&bad, VecElementType::F32, 3).is_err());
@@ -1548,9 +1479,10 @@ mod tests {
         let mut bad = encoded_f32.clone();
         bad.push(0);
         assert!(V2PendingRecord::decode(&bad, VecElementType::F32, 3).is_err());
-        // Delete with trailing byte
-        let mut bad_del = encoded_del.clone();
-        bad_del.push(0);
-        assert!(V2PendingRecord::decode(&bad_del, VecElementType::F32, 3).is_err());
+        // A header-only record (the old delete layout)
+        let mut header_only = encoded_f32[..16].to_vec();
+        header_only[4] = 0;
+        header_only[5] = 0;
+        assert!(V2PendingRecord::decode(&header_only, VecElementType::F32, 3).is_err());
     }
 }

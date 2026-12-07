@@ -167,7 +167,7 @@ impl SessionTx<'_> {
                 let cleared_pending = self.count_hnsw_pending_keys(idx_handle)?;
                 if cleared_pending > 0 {
                     *self
-                        .hnsw_deferred_cleared_on_commit
+                        .hnsw_deferred_released_on_commit
                         .entry(idx_handle.id)
                         .or_default() += cleared_pending;
                 }
