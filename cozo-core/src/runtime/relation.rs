@@ -43,6 +43,7 @@ use crate::{NamedRows, StoreTx};
     Eq,
     PartialEq,
     Debug,
+    Hash,
     serde_derive::Serialize,
     serde_derive::Deserialize,
     PartialOrd,
@@ -2051,6 +2052,32 @@ impl<'a> SessionTx<'a> {
         )?;
 
         // add index to relation
+        let (layout_version, pending_cap) = if config.deferred_maintenance {
+            // An explicit `layout: 1` on the index, or an environment override
+            // forcing v1 when the index names no layout, cannot defer.
+            let requested = config
+                .layout_version
+                .or_else(crate::runtime::hnsw::explicit_new_hnsw_layout_version);
+            if requested == Some(crate::runtime::hnsw::HNSW_LAYOUT_V1) {
+                bail!("deferred_maintenance requires HNSW layout v2");
+            }
+            let cap = if config.pending_cap == 0 {
+                crate::runtime::hnsw::HNSW_DEFAULT_PENDING_CAP
+            } else {
+                config.pending_cap
+            };
+            (crate::runtime::hnsw::HNSW_LAYOUT_V2, cap)
+        } else {
+            if config.pending_cap != 0 {
+                bail!("pending_cap cannot be set unless deferred_maintenance is true");
+            }
+            (
+                config
+                    .layout_version
+                    .unwrap_or_else(crate::runtime::hnsw::default_new_hnsw_layout_version),
+                0,
+            )
+        };
         let manifest = HnswIndexManifest {
             base_relation: config.base_relation.clone(),
             index_name: config.index_name.clone(),
@@ -2066,10 +2093,11 @@ impl<'a> SessionTx<'a> {
             index_filter: config.index_filter.clone(),
             extend_candidates: config.extend_candidates,
             keep_pruned_connections: config.keep_pruned_connections,
-            layout_version: config
-                .layout_version
-                .unwrap_or_else(crate::runtime::hnsw::default_new_hnsw_layout_version),
+            layout_version,
+            deferred_maintenance: config.deferred_maintenance,
+            pending_cap,
         };
+        manifest.validate_deferred_config()?;
 
         let filter = if let Some(f_code) = &manifest.index_filter {
             let parsed = CozoScriptParser::parse(Rule::expr, f_code)

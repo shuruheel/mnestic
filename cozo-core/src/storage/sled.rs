@@ -29,6 +29,7 @@ pub fn new_cozo_sled(path: impl AsRef<Path>) -> Result<crate::Db<SledStorage>> {
     let ret = crate::Db::new(SledStorage { db })?;
 
     ret.initialize()?;
+    ret.enable_background_hnsw_upkeep();
     Ok(ret)
 }
 

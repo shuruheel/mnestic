@@ -32,6 +32,9 @@ use std::collections::BTreeMap;
 
 pub(crate) const HNSW_LAYOUT_V1: u8 = 1;
 pub(crate) const HNSW_LAYOUT_V2: u8 = 2;
+/// On-disk layout number of a layout-v2 index with deferred maintenance.
+/// Never seen in memory: see [`HnswIndexManifest`].
+pub(crate) const HNSW_LAYOUT_V2_DEFERRED: u8 = 3;
 
 fn default_hnsw_layout_v1() -> u8 {
     HNSW_LAYOUT_V1
@@ -65,6 +68,38 @@ impl Drop for TestHnswLayoutGuard {
     }
 }
 
+pub(crate) const HNSW_DEFAULT_PENDING_CAP: u32 = 512;
+pub(crate) const HNSW_MAX_PENDING_CAP: u32 = 4096;
+
+/// Returns `Some(version)` when an explicit layout version override is active
+/// (test thread-local override or `MNESTIC_HNSW_LAYOUT_V2` / `MNESTIC_HNSW_LAYOUT_VERSION`),
+/// or `None` when no explicit override is set.
+pub(crate) fn explicit_new_hnsw_layout_version() -> Option<u8> {
+    #[cfg(test)]
+    if let Some(v) = TEST_NEW_HNSW_LAYOUT_OVERRIDE.with(|c| c.get()) {
+        return Some(v);
+    }
+    if let Ok(val) = std::env::var("MNESTIC_HNSW_LAYOUT_V2") {
+        let v = val.trim().to_ascii_lowercase();
+        if matches!(v.as_str(), "1" | "true" | "yes" | "on" | "v2") {
+            return Some(HNSW_LAYOUT_V2);
+        }
+        if matches!(v.as_str(), "0" | "false" | "no" | "off" | "v1") {
+            return Some(HNSW_LAYOUT_V1);
+        }
+    }
+    if let Ok(val) = std::env::var("MNESTIC_HNSW_LAYOUT_VERSION") {
+        let v = val.trim().to_ascii_lowercase();
+        if matches!(v.as_str(), "2" | "v2") {
+            return Some(HNSW_LAYOUT_V2);
+        }
+        if matches!(v.as_str(), "1" | "v1") {
+            return Some(HNSW_LAYOUT_V1);
+        }
+    }
+    None
+}
+
 /// Default on-disk layout version for newly created HNSW indexes.
 ///
 /// v2 (packed adjacency) since 0.21.0, when the W3 benchmark gate passed.
@@ -73,32 +108,16 @@ impl Drop for TestHnswLayoutGuard {
 /// testing and comparison (spec `hnsw-layout-v2.md` §7 ruling); existing
 /// indexes keep the layout they were built with until `::reindex`.
 pub(crate) fn default_new_hnsw_layout_version() -> u8 {
-    #[cfg(test)]
-    if let Some(v) = TEST_NEW_HNSW_LAYOUT_OVERRIDE.with(|c| c.get()) {
-        return v;
-    }
-    if let Ok(val) = std::env::var("MNESTIC_HNSW_LAYOUT_V2") {
-        let v = val.trim().to_ascii_lowercase();
-        if matches!(v.as_str(), "1" | "true" | "yes" | "on" | "v2") {
-            return HNSW_LAYOUT_V2;
-        }
-        if matches!(v.as_str(), "0" | "false" | "no" | "off" | "v1") {
-            return HNSW_LAYOUT_V1;
-        }
-    }
-    if let Ok(val) = std::env::var("MNESTIC_HNSW_LAYOUT_VERSION") {
-        let v = val.trim().to_ascii_lowercase();
-        if matches!(v.as_str(), "2" | "v2") {
-            return HNSW_LAYOUT_V2;
-        }
-        if matches!(v.as_str(), "1" | "v1") {
-            return HNSW_LAYOUT_V1;
-        }
-    }
-    HNSW_LAYOUT_V2
+    explicit_new_hnsw_layout_version().unwrap_or(HNSW_LAYOUT_V2)
 }
 
+/// In memory a deferred index is a layout-v2 index (`layout_version == 2`,
+/// `deferred_maintenance == true`). On disk it is written as layout
+/// [`HNSW_LAYOUT_V2_DEFERRED`] so that an engine without deferred
+/// maintenance (0.21.0 and earlier, which refuse any layout above 2) fails
+/// loudly instead of reading the index without its PENDING records.
 #[derive(Debug, Clone, PartialEq, serde_derive::Serialize, serde_derive::Deserialize)]
+#[serde(into = "HnswIndexManifestRepr", from = "HnswIndexManifestRepr")]
 pub(crate) struct HnswIndexManifest {
     pub(crate) base_relation: SmartString<LazyCompact>,
     pub(crate) index_name: SmartString<LazyCompact>,
@@ -121,6 +140,111 @@ pub(crate) struct HnswIndexManifest {
     /// rescues a missing trailing element (see `RelationHandle::tt_gc_floor`).
     #[serde(default = "default_hnsw_layout_v1")]
     pub(crate) layout_version: u8,
+    /// Opt-in deferred HNSW maintenance (W4 / D6). Off by default.
+    /// MUST stay trailing after `layout_version` (persisted-struct rule).
+    #[serde(default)]
+    pub(crate) deferred_maintenance: bool,
+    /// Maximum pending base-row records before writers fall back synchronously.
+    /// Ignored (treated as 0) when `deferred_maintenance == false`.
+    /// MUST stay trailing after `deferred_maintenance` (persisted-struct rule).
+    #[serde(default)]
+    pub(crate) pending_cap: u32,
+}
+
+/// The persisted form of [`HnswIndexManifest`]: the same fields in the same
+/// order (so the encoding is unchanged for every non-deferred index), with a
+/// deferred index's layout written as [`HNSW_LAYOUT_V2_DEFERRED`].
+#[derive(serde_derive::Serialize, serde_derive::Deserialize)]
+struct HnswIndexManifestRepr {
+    pub(crate) base_relation: SmartString<LazyCompact>,
+    pub(crate) index_name: SmartString<LazyCompact>,
+    pub(crate) vec_dim: usize,
+    pub(crate) dtype: VecElementType,
+    pub(crate) vec_fields: Vec<usize>,
+    pub(crate) distance: HnswDistance,
+    pub(crate) ef_construction: usize,
+    pub(crate) m_neighbours: usize,
+    pub(crate) m_max: usize,
+    pub(crate) m_max0: usize,
+    pub(crate) level_multiplier: f64,
+    pub(crate) index_filter: Option<String>,
+    pub(crate) extend_candidates: bool,
+    pub(crate) keep_pruned_connections: bool,
+    /// On-disk graph layout version (1 = per-edge rows, 2 = packed vertex + exact REV rows).
+    ///
+    /// MUST stay the LAST field: legacy pre-`with_struct_map` catalogs serialize
+    /// structs as positional MessagePack arrays, where `#[serde(default)]` only
+    /// rescues a missing trailing element (see `RelationHandle::tt_gc_floor`).
+    #[serde(default = "default_hnsw_layout_v1")]
+    pub(crate) layout_version: u8,
+    /// Opt-in deferred HNSW maintenance (W4 / D6). Off by default.
+    /// MUST stay trailing after `layout_version` (persisted-struct rule).
+    #[serde(default)]
+    pub(crate) deferred_maintenance: bool,
+    /// Maximum pending base-row records before writers fall back synchronously.
+    /// Ignored (treated as 0) when `deferred_maintenance == false`.
+    /// MUST stay trailing after `deferred_maintenance` (persisted-struct rule).
+    #[serde(default)]
+    pub(crate) pending_cap: u32,
+}
+
+impl From<HnswIndexManifest> for HnswIndexManifestRepr {
+    fn from(m: HnswIndexManifest) -> Self {
+        let layout_version = if m.deferred_maintenance && m.layout_version == HNSW_LAYOUT_V2 {
+            HNSW_LAYOUT_V2_DEFERRED
+        } else {
+            m.layout_version
+        };
+        HnswIndexManifestRepr {
+            base_relation: m.base_relation,
+            index_name: m.index_name,
+            vec_dim: m.vec_dim,
+            dtype: m.dtype,
+            vec_fields: m.vec_fields,
+            distance: m.distance,
+            ef_construction: m.ef_construction,
+            m_neighbours: m.m_neighbours,
+            m_max: m.m_max,
+            m_max0: m.m_max0,
+            level_multiplier: m.level_multiplier,
+            index_filter: m.index_filter,
+            extend_candidates: m.extend_candidates,
+            keep_pruned_connections: m.keep_pruned_connections,
+            layout_version,
+            deferred_maintenance: m.deferred_maintenance,
+            pending_cap: m.pending_cap,
+        }
+    }
+}
+
+impl From<HnswIndexManifestRepr> for HnswIndexManifest {
+    fn from(r: HnswIndexManifestRepr) -> Self {
+        let (layout_version, deferred_maintenance) = if r.layout_version == HNSW_LAYOUT_V2_DEFERRED
+        {
+            (HNSW_LAYOUT_V2, true)
+        } else {
+            (r.layout_version, r.deferred_maintenance)
+        };
+        HnswIndexManifest {
+            base_relation: r.base_relation,
+            index_name: r.index_name,
+            vec_dim: r.vec_dim,
+            dtype: r.dtype,
+            vec_fields: r.vec_fields,
+            distance: r.distance,
+            ef_construction: r.ef_construction,
+            m_neighbours: r.m_neighbours,
+            m_max: r.m_max,
+            m_max0: r.m_max0,
+            level_multiplier: r.level_multiplier,
+            index_filter: r.index_filter,
+            extend_candidates: r.extend_candidates,
+            keep_pruned_connections: r.keep_pruned_connections,
+            layout_version,
+            deferred_maintenance,
+            pending_cap: r.pending_cap,
+        }
+    }
 }
 
 impl HnswIndexManifest {
@@ -145,8 +269,32 @@ impl HnswIndexManifest {
     }
 
     #[inline]
-    pub(crate) fn is_layout_v2(&self) -> Result<bool> {
+    pub(crate) fn validate_deferred_config(&self) -> Result<()> {
         self.validate_layout_version()?;
+        if !self.deferred_maintenance {
+            return Ok(());
+        }
+        if self.layout_version != HNSW_LAYOUT_V2 {
+            bail!("deferred_maintenance requires HNSW layout v2");
+        }
+        if self.pending_cap == 0 || self.pending_cap > HNSW_MAX_PENDING_CAP {
+            bail!(
+                "invalid HNSW pending_cap {} (must be between 1 and {})",
+                self.pending_cap,
+                HNSW_MAX_PENDING_CAP
+            );
+        }
+        Ok(())
+    }
+
+    #[inline]
+    pub(crate) fn drain_trigger(&self) -> u32 {
+        (self.pending_cap / 2).max(1)
+    }
+
+    #[inline]
+    pub(crate) fn is_layout_v2(&self) -> Result<bool> {
+        self.validate_deferred_config()?;
         Ok(self.layout_version == HNSW_LAYOUT_V2)
     }
 
@@ -170,6 +318,13 @@ impl HnswIndexManifest {
     }
 }
 
+pub(crate) mod deferred;
+#[cfg(test)]
+mod deferred_invariant_tests;
+#[cfg(test)]
+mod deferred_review_tests;
+#[cfg(test)]
+mod deferred_tests;
 pub(crate) mod kernels;
 pub(crate) mod layout_v2;
 mod repair;
@@ -594,6 +749,62 @@ impl<'r, 's> VectorCache<'r, 's> {
             },
         }
     }
+
+    /// Distance from query `f32` slice `q_slice` (with precomputed `q_norm_sq`)
+    /// to an aligned `f32` slice `b_slice`, using W1's fused kernels with the
+    /// same widened-`f64` overflow fallback as [`Self::dist_with_norm`].
+    #[inline]
+    fn dist_f32_slice_with_norm(&self, q_slice: &[f32], q_norm_sq: f64, b_slice: &[f32]) -> f64 {
+        count(Counter::HnswDist, 1);
+        match self.distance {
+            HnswDistance::L2 => kernels::l2_sq_f32(q_slice, b_slice) as f64,
+            HnswDistance::InnerProduct => 1.0 - kernels::dot_f32(q_slice, b_slice) as f64,
+            HnswDistance::Cosine => {
+                let (dot, b_norm) = kernels::dot_and_norm_f32(q_slice, b_slice);
+                let dot_f64 = dot as f64;
+                let b_norm_f64 = b_norm as f64;
+                if q_norm_sq.is_finite() && b_norm_f64.is_finite() && dot_f64.is_finite() {
+                    cosine_distance(q_norm_sq, b_norm_f64, dot_f64)
+                } else {
+                    let (mut dot_w, mut a_w, mut b_w) = (0.0f64, 0.0f64, 0.0f64);
+                    for (&x, &y) in q_slice.iter().zip(b_slice.iter()) {
+                        let xf = x as f64;
+                        let yf = y as f64;
+                        dot_w += xf * yf;
+                        a_w += xf * xf;
+                        b_w += yf * yf;
+                    }
+                    cosine_distance(a_w, b_w, dot_w)
+                }
+            }
+        }
+    }
+
+    /// Distance from query `f64` slice `q_slice` (with precomputed `q_norm_sq`)
+    /// to an aligned `f64` slice `b_slice`, using W1's fused kernels.
+    #[inline]
+    fn dist_f64_slice_with_norm(&self, q_slice: &[f64], q_norm_sq: f64, b_slice: &[f64]) -> f64 {
+        count(Counter::HnswDist, 1);
+        match self.distance {
+            HnswDistance::L2 => kernels::l2_sq_f64(q_slice, b_slice),
+            HnswDistance::InnerProduct => 1.0 - kernels::dot_f64(q_slice, b_slice),
+            HnswDistance::Cosine => {
+                let (dot, b_norm) = kernels::dot_and_norm_f64(q_slice, b_slice);
+                if q_norm_sq.is_finite() && b_norm.is_finite() && dot.is_finite() {
+                    cosine_distance(q_norm_sq, b_norm, dot)
+                } else {
+                    let (mut dot_w, mut a_w, mut b_w) = (0.0f64, 0.0f64, 0.0f64);
+                    for (&x, &y) in q_slice.iter().zip(b_slice.iter()) {
+                        dot_w += x * y;
+                        a_w += x * x;
+                        b_w += y * y;
+                    }
+                    cosine_distance(a_w, b_w, dot_w)
+                }
+            }
+        }
+    }
+
     fn v_dist(&self, v: &Vector, key: &CompoundKey) -> f64 {
         let v2 = self.cache.get(key).unwrap();
         self.dist(v, v2)
@@ -3187,6 +3398,86 @@ impl SessionTx<'_> {
 
         Ok(())
     }
+
+    /// Exact scan of a deferred index's PENDING records (spec §4.2): every
+    /// inline vector is scored with the fused kernels. Unfiltered queries keep
+    /// the `k` nearest; with a query filter every candidate within `radius` is
+    /// kept (at most `pending_cap` rows) so the filter cannot starve them.
+    fn hnsw_pending_knn(
+        &self,
+        q: &Vector,
+        config: &HnswSearch,
+        unfiltered: bool,
+        vec_cache: &VectorCache<'_, '_>,
+    ) -> Result<Vec<(CompoundKey, f64)>> {
+        let (pend_lo, pend_hi) = layout_v2::encode_all_pending_bounds(config.idx_handle.id);
+        let q_norm_sq = vec_cache.vec_norm_sq(q);
+        let q_f32 = match q {
+            Vector::F32(a) => Some(a.to_vec()),
+            Vector::F64(_) => None,
+        };
+        let q_f64 = match q {
+            Vector::F64(a) => Some(a.to_vec()),
+            Vector::F32(_) => None,
+        };
+        let dim = config.manifest.vec_dim;
+        let mut scratch_f32 = vec![0.0f32; q_f32.as_ref().map_or(0, |_| dim)];
+        let mut scratch_f64 = vec![0.0f64; q_f64.as_ref().map_or(0, |_| dim)];
+        let mut pending_heap: PriorityQueue<(Vec<u8>, usize, i32), OrderedFloat<f64>> =
+            PriorityQueue::new();
+        let mut pending_all: Vec<((Vec<u8>, usize, i32), f64)> = Vec::new();
+
+        self.idx_range_visit(&config.idx_handle, &pend_lo, &pend_hi, &mut |k, v| {
+            let raw_tk = layout_v2::split_pending_key(k)?;
+            let rec = layout_v2::V2PendingBorrowed::decode(v, config.manifest.dtype, dim)?;
+            for (field, sub_idx, raw_vec) in rec.iter_entries() {
+                let dist = if let Some(qs) = &q_f32 {
+                    layout_v2::copy_le_bytes_to_f32(raw_vec, &mut scratch_f32);
+                    vec_cache.dist_f32_slice_with_norm(qs, q_norm_sq, &scratch_f32)
+                } else {
+                    let qs = q_f64.as_ref().unwrap();
+                    layout_v2::copy_le_bytes_to_f64(raw_vec, &mut scratch_f64);
+                    vec_cache.dist_f64_slice_with_norm(qs, q_norm_sq, &scratch_f64)
+                };
+                if let Some(r) = config.radius {
+                    if dist > r {
+                        continue;
+                    }
+                }
+                if !unfiltered {
+                    pending_all.push(((raw_tk.to_vec(), field, sub_idx), dist));
+                } else if pending_heap.len() < config.k
+                    || pending_heap
+                        .peek()
+                        .is_none_or(|(_, OrderedFloat(f))| distance_is_closer(dist, *f))
+                {
+                    pending_heap.push((raw_tk.to_vec(), field, sub_idx), OrderedFloat(dist));
+                    if pending_heap.len() > config.k {
+                        pending_heap.pop();
+                    }
+                }
+            }
+            Ok(true)
+        })?;
+
+        let key_len = config.base_handle.index_key_len();
+        let candidates: Vec<((Vec<u8>, usize, i32), f64)> = if unfiltered {
+            pending_heap
+                .into_iter()
+                .map(|(key, OrderedFloat(dist))| (key, dist))
+                .collect()
+        } else {
+            pending_all
+        };
+        candidates
+            .into_iter()
+            .map(|((raw_tk, field, sub_idx), dist)| {
+                let tk = layout_v2::decode_tuple_key(&raw_tk, key_len)?;
+                Ok(((tk, field, sub_idx), dist))
+            })
+            .collect()
+    }
+
     pub(crate) fn hnsw_knn(
         &self,
         q: Vector,
@@ -3227,56 +3518,61 @@ impl SessionTx<'_> {
                 .expect("as-of exact scan either succeeds or returns an error"));
         }
 
+        // Deferred maintenance: rows in PENDING are not in the graph (spec
+        // §4.2), so the exact PENDING scan and the graph search are disjoint.
+        let pending_selected = if is_v2 && config.manifest.deferred_maintenance {
+            self.hnsw_pending_knn(&q, config, filter_bytecode.is_none(), &vec_cache)?
+        } else {
+            Vec::new()
+        };
         let mut found_nn: PriorityQueue<CompoundKey, OrderedFloat<f64>> = if is_v2 {
-            let Some((bottom_level, ep_bytes, ep_tlen, _ep_key)) =
-                self.hnsw_find_entry_point_v2(&config.base_handle, &config.idx_handle)?
-            else {
-                return Ok(vec![]);
-            };
-            vec_cache.ensure_raw_keys(
-                &[(ep_bytes.clone(), ep_tlen)],
-                &config.base_handle,
-                self,
-            )?;
-            let q_norm_sq = vec_cache.vec_norm_sq(&q);
-            let ep_distance = vec_cache.v_dist_raw_with_norm(&q, q_norm_sq, &ep_bytes);
-            let mut raw_nn = PriorityQueue::new();
-            raw_nn.push((ep_bytes, ep_tlen), OrderedFloat(ep_distance));
-            for current_level in bottom_level..0 {
-                self.hnsw_search_level_v2(
-                    &q,
-                    1,
-                    current_level,
-                    &config.base_handle,
-                    &config.idx_handle,
-                    &mut raw_nn,
-                    &mut vec_cache,
-                )?;
-            }
-            self.hnsw_search_level_v2(
-                &q,
-                config.ef,
-                0,
-                &config.base_handle,
-                &config.idx_handle,
-                &mut raw_nn,
-                &mut vec_cache,
-            )?;
-            if raw_nn.is_empty() {
-                return Ok(vec![]);
-            }
-            if config.filter.is_none() {
-                while raw_nn.len() > config.k {
-                    raw_nn.pop();
+            match self.hnsw_find_entry_point_v2(&config.base_handle, &config.idx_handle)? {
+                None if pending_selected.is_empty() => return Ok(vec![]),
+                None => PriorityQueue::new(),
+                Some((bottom_level, ep_bytes, ep_tlen, _ep_key)) => {
+                    vec_cache.ensure_raw_keys(
+                        &[(ep_bytes.clone(), ep_tlen)],
+                        &config.base_handle,
+                        self,
+                    )?;
+                    let q_norm_sq = vec_cache.vec_norm_sq(&q);
+                    let ep_distance = vec_cache.v_dist_raw_with_norm(&q, q_norm_sq, &ep_bytes);
+                    let mut raw_nn = PriorityQueue::new();
+                    raw_nn.push((ep_bytes, ep_tlen), OrderedFloat(ep_distance));
+                    for current_level in bottom_level..0 {
+                        self.hnsw_search_level_v2(
+                            &q,
+                            1,
+                            current_level,
+                            &config.base_handle,
+                            &config.idx_handle,
+                            &mut raw_nn,
+                            &mut vec_cache,
+                        )?;
+                    }
+                    self.hnsw_search_level_v2(
+                        &q,
+                        config.ef,
+                        0,
+                        &config.base_handle,
+                        &config.idx_handle,
+                        &mut raw_nn,
+                        &mut vec_cache,
+                    )?;
+                    if config.filter.is_none() {
+                        while raw_nn.len() > config.k {
+                            raw_nn.pop();
+                        }
+                    }
+                    let key_len = config.base_handle.index_key_len();
+                    let mut decoded_nn = PriorityQueue::with_capacity(raw_nn.len());
+                    for ((raw_ck, _), dist) in raw_nn.into_iter() {
+                        let ck = layout_v2::decode_compound_key(&raw_ck, key_len)?;
+                        decoded_nn.push(ck, dist);
+                    }
+                    decoded_nn
                 }
             }
-            let key_len = config.base_handle.index_key_len();
-            let mut decoded_nn = PriorityQueue::with_capacity(raw_nn.len());
-            for ((raw_ck, _), dist) in raw_nn.into_iter() {
-                let ck = layout_v2::decode_compound_key(&raw_ck, key_len)?;
-                decoded_nn.push(ck, dist);
-            }
-            decoded_nn
         } else {
             let ep_res = config
                 .idx_handle
@@ -3331,7 +3627,7 @@ impl SessionTx<'_> {
             v1_nn
         };
 
-        if found_nn.is_empty() {
+        if found_nn.is_empty() && pending_selected.is_empty() {
             return Ok(vec![]);
         }
 
@@ -3341,7 +3637,8 @@ impl SessionTx<'_> {
             }
         }
 
-        let mut selected: Vec<(CompoundKey, f64)> = Vec::with_capacity(found_nn.len());
+        let mut selected: Vec<(CompoundKey, f64)> =
+            Vec::with_capacity(found_nn.len() + pending_selected.len());
         while let Some((cand_key, OrderedFloat(distance))) = found_nn.pop() {
             if let Some(r) = config.radius {
                 if distance > r {
@@ -3350,8 +3647,20 @@ impl SessionTx<'_> {
             }
             selected.push((cand_key, distance));
         }
-        // Ascending distance order before batch fetching base rows.
-        selected.reverse();
+        if pending_selected.is_empty() {
+            // Ascending distance order before batch fetching base rows.
+            selected.reverse();
+        } else {
+            selected.extend(pending_selected);
+            selected.sort_by(|a, b| {
+                OrderedFloat(a.1)
+                    .cmp(&OrderedFloat(b.1))
+                    .then_with(|| a.0.cmp(&b.0))
+            });
+            if filter_bytecode.is_none() {
+                selected.truncate(config.k);
+            }
+        }
 
         let key_slices: Vec<&[DataValue]> =
             selected.iter().map(|(k, _)| k.0.as_slice()).collect();

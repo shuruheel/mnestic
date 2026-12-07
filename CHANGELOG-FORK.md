@@ -31,6 +31,42 @@ provenance and licensing.
   `DbInstance::verify_hnsw_index` returns the same rows. Stale stored edge
   distances are not detected yet.
 
+- **Deferred HNSW maintenance (opt-in, per index).** `::hnsw create rel:idx
+  { …, deferred_maintenance: true }` makes inserting a row with a new key
+  cheap: the row's vectors go into a small pending list inside the index,
+  written in the same transaction as the row, and are folded into the graph
+  later. Every search reads the pending list exactly, so a committed row is
+  found by the next search (read-your-writes, inside a transaction too).
+  - `pending_cap` (default 512, at most 4096) bounds the list. When it is
+    full, a write inserts into the graph synchronously, as without the
+    option; results never change, only the cost of that write.
+  - The list is folded into the graph in the background, by one worker
+    thread per database that starts the first time a deferred index has
+    pending rows and stops when the database is dropped. It works in short
+    transactions (at most 32 rows, 16 on transaction-time relations, and
+    about 20 ms each), so a writer waits for at most one of them; a script
+    never pays for a drain. `Db::set_hnsw_deferred_upkeep(false)` turns it
+    off; `Db::drain_hnsw_pending(max_rows)` drains synchronously on your
+    schedule. On wasm32, without threads, the drain runs after scripts on
+    the caller's thread once the list reaches half the cap.
+  - Only inserts are deferred. Deleting a row that is in the graph, or a row
+    leaving the index's `filter`, removes it synchronously (the cost of a
+    delete today). Replacing a row's vectors removes the old vectors
+    synchronously and defers the new ones. Changing a row that is still
+    pending only rewrites its pending entry.
+  - `::indices` shows `deferred_maintenance` and `pending_cap`; `::reindex`
+    keeps both and empties the list. `::hnsw verify` checks the list too: a
+    row both in the graph and in the list, an entry that no longer matches
+    its row or whose row is gone, entries on an index without the option,
+    and more entries than the cap are reported (`hnsw.pending_*` codes), and
+    the summary counts `pending_records`. The option needs layout v2 and is
+    set at create time only.
+
+  **Downgrade:** a deferred index is stored as HNSW layout 3, which 0.21.0
+  and earlier refuse to open ("unsupported HNSW layout version 3"). Before
+  going back to 0.21.0, drain (`drain_hnsw_pending(None)`) and drop every
+  deferred index, or recreate it without `deferred_maintenance`.
+
 ### Fixed
 
 - **A bulk-built HNSW index could leave rows that no search returns.**

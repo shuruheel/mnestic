@@ -33,6 +33,8 @@ pub fn new_cozo_mem() -> Result<crate::Db<MemStorage>> {
     let ret = crate::Db::new(MemStorage::default())?;
 
     ret.initialize()?;
+    #[cfg(not(target_arch = "wasm32"))]
+    ret.enable_background_hnsw_upkeep();
     Ok(ret)
 }
 

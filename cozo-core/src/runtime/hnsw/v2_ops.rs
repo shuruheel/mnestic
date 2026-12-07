@@ -1384,4 +1384,568 @@ impl SessionTx<'_> {
 
         Ok(res)
     }
+
+    /// Extract all valid `(field, sub_idx, vec)` pairs matching `(manifest.vec_dim, manifest.dtype)`.
+    pub(crate) fn extract_hnsw_pending_entries(
+        manifest: &HnswIndexManifest,
+        tuple: &[DataValue],
+    ) -> Vec<layout_v2::V2PendingEntry> {
+        let mut out = Vec::new();
+        for &field in &manifest.vec_fields {
+            let Some(val) = tuple.get(field) else {
+                continue;
+            };
+            match val {
+                DataValue::Vec(v) => {
+                    if Self::vec_matches_manifest(v, manifest) {
+                        out.push(layout_v2::V2PendingEntry {
+                            field,
+                            sub_idx: -1,
+                            vec: v.clone(),
+                        });
+                    }
+                }
+                DataValue::List(list) => {
+                    for (sidx, el) in list.iter().enumerate() {
+                        if let DataValue::Vec(v) = el {
+                            if Self::vec_matches_manifest(v, manifest) {
+                                out.push(layout_v2::V2PendingEntry {
+                                    field,
+                                    sub_idx: sidx as i32,
+                                    vec: v.clone(),
+                                });
+                            }
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        out
+    }
+
+    #[inline]
+    fn vec_matches_manifest(v: &Vector, manifest: &HnswIndexManifest) -> bool {
+        match (v, manifest.dtype) {
+            (Vector::F32(arr), crate::data::relation::VecElementType::F32) => {
+                arr.len() == manifest.vec_dim
+            }
+            (Vector::F64(arr), crate::data::relation::VecElementType::F64) => {
+                arr.len() == manifest.vec_dim
+            }
+            _ => false,
+        }
+    }
+
+    /// Count on-disk `PENDING` keys in `idx_table` (used for serialized lazy counter init).
+    pub(crate) fn count_hnsw_pending_keys(&self, idx_table: &RelationHandle) -> Result<u32> {
+        let (lower, upper) = layout_v2::encode_all_pending_bounds(idx_table.id);
+        let mut n: u32 = 0;
+        self.idx_range_visit(idx_table, &lower, &upper, &mut |_k, _v| {
+            n = n.saturating_add(1);
+            Ok(true)
+        })?;
+        Ok(n)
+    }
+
+    /// Whether `PENDING(raw_tuple_key)` exists in this transaction's view.
+    fn hnsw_pending_exists(
+        &self,
+        idx_table: &RelationHandle,
+        raw_tuple_key: &[u8],
+    ) -> Result<bool> {
+        let pending_key = layout_v2::encode_pending_key_raw(idx_table.id, raw_tuple_key);
+        self.idx_exists(idx_table, &pending_key)
+    }
+
+    /// The indexed sub-vectors of `row` if it passes `index_filter`, else none.
+    fn hnsw_deferred_entries(
+        manifest: &HnswIndexManifest,
+        filter: Option<&Vec<Bytecode>>,
+        stack: &mut Vec<DataValue>,
+        row: &[DataValue],
+    ) -> Result<Vec<layout_v2::V2PendingEntry>> {
+        if let Some(code) = filter {
+            if !eval_bytecode_pred(code, row, stack, Default::default())? {
+                return Ok(vec![]);
+            }
+        }
+        Ok(Self::extract_hnsw_pending_entries(manifest, row))
+    }
+
+    /// Live-write entrypoint for HNSW upserts on plain relations. Without
+    /// deferred maintenance this is the synchronous path. With it, the row
+    /// moves as spec §3.3 says: out of the graph (synchronous removal) or out
+    /// of PENDING, then into PENDING (or into the graph at the cap). The base
+    /// row must still hold `old` when this runs, as it does in `stored.rs`.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn hnsw_put_deferred_or_sync(
+        &mut self,
+        manifest: &HnswIndexManifest,
+        orig_table: &RelationHandle,
+        idx_table: &RelationHandle,
+        filter: Option<&Vec<Bytecode>>,
+        stack: &mut Vec<DataValue>,
+        old: Option<&[DataValue]>,
+        new_kv: &[DataValue],
+        vec_cache: Option<&mut VectorCache<'static, 'static>>,
+    ) -> Result<()> {
+        if !manifest.deferred_maintenance {
+            match vec_cache {
+                Some(cache) => {
+                    self.hnsw_put_with_cache(
+                        manifest, orig_table, idx_table, filter, stack, new_kv, cache,
+                    )?;
+                }
+                None => {
+                    self.hnsw_put(manifest, orig_table, idx_table, filter, stack, new_kv)?;
+                }
+            }
+            return Ok(());
+        }
+        manifest.validate_deferred_config()?;
+        let entries = Self::hnsw_deferred_entries(manifest, filter, stack, new_kv)?;
+        let tuple_key = &new_kv[..orig_table.index_key_len()];
+        let mut local_cache;
+        let cache = match vec_cache {
+            Some(c) => c,
+            None => {
+                local_cache = VectorCache::new(manifest.distance);
+                &mut local_cache
+            }
+        };
+        self.hnsw_deferred_write(
+            manifest, orig_table, idx_table, tuple_key, old, entries, 0, cache,
+        )
+    }
+
+    /// Live-write entrypoint for HNSW deletes on plain relations. What is
+    /// removed is decided by what is stored (a PENDING record, graph
+    /// vertices), never by re-evaluating `index_filter` on the old row: a
+    /// filter such as `exp > now()` can have held when the row was written
+    /// and fail now. A row with neither costs one lookup and one empty scan.
+    pub(crate) fn hnsw_remove_deferred_or_sync(
+        &mut self,
+        manifest: &HnswIndexManifest,
+        orig_table: &RelationHandle,
+        idx_table: &RelationHandle,
+        old_row: &[DataValue],
+    ) -> Result<()> {
+        if !manifest.deferred_maintenance {
+            return self.hnsw_remove(manifest, orig_table, idx_table, old_row);
+        }
+        manifest.validate_deferred_config()?;
+        let tuple_key = &old_row[..orig_table.index_key_len()];
+        let mut cache = VectorCache::new(manifest.distance);
+        self.hnsw_deferred_write(
+            manifest,
+            orig_table,
+            idx_table,
+            tuple_key,
+            Some(old_row),
+            vec![],
+            0,
+            &mut cache,
+        )
+    }
+
+    /// Move one base key of a deferred index to its new state (spec §3.3).
+    ///
+    /// Invariant: a key is in the graph, in PENDING, or in neither, never in
+    /// both. `old` is the row before this write (`None` for a new key) and
+    /// `entries` the indexed sub-vectors after it (empty when the row is
+    /// deleted, leaves `index_filter`, or has no valid vector).
+    ///
+    /// - Pending-only key: overwrite its record (no new slot), or delete it
+    ///   and release its slot when the transaction commits.
+    /// - Otherwise: remove every graph vertex of the key (synchronous v2
+    ///   removal and repair; a no-op when it has none), then write a new
+    ///   PENDING record, or insert synchronously when `pending_cap` is full.
+    ///
+    /// Removal reads neighbour vectors from the base relation, so every other
+    /// graph vertex must agree with its base row when this runs.
+    #[allow(clippy::too_many_arguments)]
+    fn hnsw_deferred_write(
+        &mut self,
+        manifest: &HnswIndexManifest,
+        orig_table: &RelationHandle,
+        idx_table: &RelationHandle,
+        tuple_key: &[DataValue],
+        old: Option<&[DataValue]>,
+        entries: Vec<layout_v2::V2PendingEntry>,
+        commit_tt: i64,
+        cache: &mut VectorCache<'_, '_>,
+    ) -> Result<()> {
+        if old.is_none() && entries.is_empty() {
+            return Ok(());
+        }
+        let counter = self.hnsw_deferred.counter(idx_table.id);
+        counter.ensure_initialized(|| self.count_hnsw_pending_keys(idx_table))?;
+        let raw_tuple_key = layout_v2::encode_tuple_key(tuple_key);
+        let pending = self.hnsw_pending_exists(idx_table, &raw_tuple_key)?;
+
+        self.hnsw_mutations_incomplete += 1;
+        let result = (|| -> Result<()> {
+            if pending {
+                return self.hnsw_write_pending_record(
+                    manifest,
+                    idx_table,
+                    &raw_tuple_key,
+                    entries,
+                    commit_tt,
+                    true,
+                );
+            }
+            if let Some(old) = old {
+                self.hnsw_remove_except_v2(
+                    manifest,
+                    orig_table,
+                    idx_table,
+                    tuple_key,
+                    &FxHashSet::default(),
+                    cache,
+                    None,
+                    false,
+                    None,
+                )?;
+                cache.evict_row(manifest, orig_table, &old.to_vec());
+            }
+            self.hnsw_add_deferred(
+                manifest,
+                orig_table,
+                idx_table,
+                tuple_key,
+                &raw_tuple_key,
+                entries,
+                commit_tt,
+                cache,
+            )
+        })();
+        if result.is_ok() {
+            self.hnsw_mutations_incomplete -= 1;
+        }
+        result
+    }
+
+    /// Write or delete `PENDING(raw_tuple_key)` for a key that already has a
+    /// record (`existing`) or that is in neither the graph nor PENDING.
+    /// Deleting an existing record releases its slot when the transaction
+    /// commits; a new record must already hold a reserved slot.
+    fn hnsw_write_pending_record(
+        &mut self,
+        manifest: &HnswIndexManifest,
+        idx_table: &RelationHandle,
+        raw_tuple_key: &[u8],
+        entries: Vec<layout_v2::V2PendingEntry>,
+        commit_tt: i64,
+        existing: bool,
+    ) -> Result<()> {
+        let pending_key = layout_v2::encode_pending_key_raw(idx_table.id, raw_tuple_key);
+        if entries.is_empty() {
+            if existing {
+                self.idx_del(idx_table, &pending_key)?;
+                *self
+                    .hnsw_deferred_released_on_commit
+                    .entry(idx_table.id)
+                    .or_default() += 1;
+            }
+            return Ok(());
+        }
+        let rec = layout_v2::V2PendingRecord { commit_tt, entries };
+        let val = rec.encode(manifest.dtype, manifest.vec_dim)?;
+        self.idx_put(idx_table, &pending_key, &val)
+    }
+
+    /// Put a key that is in neither the graph nor PENDING into PENDING, or
+    /// into the graph synchronously when `pending_cap` is full.
+    #[allow(clippy::too_many_arguments)]
+    fn hnsw_add_deferred(
+        &mut self,
+        manifest: &HnswIndexManifest,
+        orig_table: &RelationHandle,
+        idx_table: &RelationHandle,
+        tuple_key: &[DataValue],
+        raw_tuple_key: &[u8],
+        entries: Vec<layout_v2::V2PendingEntry>,
+        commit_tt: i64,
+        cache: &mut VectorCache<'_, '_>,
+    ) -> Result<()> {
+        if entries.is_empty() {
+            return Ok(());
+        }
+        let counter = self.hnsw_deferred.counter(idx_table.id);
+        if let Some(new_count) = counter.try_reserve(manifest.pending_cap) {
+            *self.hnsw_deferred_reserved.entry(idx_table.id).or_default() += 1;
+            if new_count >= self.hnsw_deferred.drain_trigger(manifest.pending_cap) {
+                self.hnsw_deferred_mark_on_commit.insert(idx_table.id);
+            }
+            return self.hnsw_write_pending_record(
+                manifest,
+                idx_table,
+                raw_tuple_key,
+                entries,
+                commit_tt,
+                false,
+            );
+        }
+        // At `pending_cap`: ask for a drain and insert synchronously.
+        self.hnsw_deferred.want(idx_table.id);
+        self.hnsw_deferred_mark_on_commit.insert(idx_table.id);
+        for entry in entries {
+            self.hnsw_put_vector_v2(
+                tuple_key,
+                &entry.vec,
+                entry.field,
+                entry.sub_idx,
+                manifest,
+                orig_table,
+                idx_table,
+                cache,
+                None,
+            )?;
+        }
+        Ok(())
+    }
+
+    /// Deferred HNSW maintenance for one committing batch of a
+    /// transaction-time relation (spec §3.3). `stamp_pending_tt_writes` has
+    /// already written the new rows, so graph removal cannot read a changed
+    /// neighbour's old vector from the base relation: every old row of the
+    /// batch is seeded into the vector cache first and evicted before any
+    /// insert, as the synchronous path does.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn maintain_tt_hnsw_deferred(
+        &mut self,
+        manifest: &HnswIndexManifest,
+        orig_table: &RelationHandle,
+        idx_table: &RelationHandle,
+        filter: Option<&Vec<Bytecode>>,
+        stack: &mut Vec<DataValue>,
+        changes: &[(Option<&Tuple>, Option<Tuple>)],
+        commit_tt: i64,
+    ) -> Result<()> {
+        manifest.validate_deferred_config()?;
+        let key_len = orig_table.index_key_len();
+        // (old row, new entries, tuple key). Whether the old row is in the
+        // graph or in PENDING is read from storage below, not from the filter
+        // (which may be time-dependent).
+        let mut items: Vec<(
+            Option<&Tuple>,
+            Vec<layout_v2::V2PendingEntry>,
+            Vec<DataValue>,
+        )> = Vec::new();
+        for (old, new) in changes {
+            if let (Some(old), Some(new)) = (old, new) {
+                let same_vectors = manifest
+                    .vec_fields
+                    .iter()
+                    .all(|&i| old.get(i) == new.get(i));
+                let same_filter = match filter {
+                    None => true,
+                    Some(code) => {
+                        eval_bytecode_pred(code, old, stack, Default::default())?
+                            == eval_bytecode_pred(code, new, stack, Default::default())?
+                    }
+                };
+                if same_vectors && same_filter {
+                    continue;
+                }
+            }
+            let entries = match new {
+                Some(row) => Self::hnsw_deferred_entries(manifest, filter, stack, row)?,
+                None => vec![],
+            };
+            if old.is_none() && entries.is_empty() {
+                continue;
+            }
+            let tuple_key = match (new, old) {
+                (Some(row), _) => row[..key_len].to_vec(),
+                (None, Some(row)) => row[..key_len].to_vec(),
+                (None, None) => continue,
+            };
+            items.push((*old, entries, tuple_key));
+        }
+        if items.is_empty() {
+            return Ok(());
+        }
+        let counter = self.hnsw_deferred.counter(idx_table.id);
+        counter.ensure_initialized(|| self.count_hnsw_pending_keys(idx_table))?;
+
+        self.hnsw_mutations_incomplete += 1;
+        let result = (|| -> Result<()> {
+            let mut pending = Vec::with_capacity(items.len());
+            for (_, _, tuple_key) in &items {
+                let raw = layout_v2::encode_tuple_key(tuple_key);
+                let is_pending = self.hnsw_pending_exists(idx_table, &raw)?;
+                pending.push((raw, is_pending));
+            }
+            // 1. Remove every graph vertex of the batch's graph keys, with the
+            //    old vectors of the whole batch seeded.
+            let mut cache = VectorCache::new(manifest.distance);
+            let graph_old: Vec<&Tuple> = items
+                .iter()
+                .zip(&pending)
+                .filter_map(|((old, _, _), (_, is_pending))| old.filter(|_| !is_pending))
+                .collect();
+            for row in &graph_old {
+                cache.seed_row(manifest, orig_table, row);
+            }
+            for row in &graph_old {
+                self.hnsw_remove_except_v2(
+                    manifest,
+                    orig_table,
+                    idx_table,
+                    row,
+                    &FxHashSet::default(),
+                    &mut cache,
+                    None,
+                    false,
+                    None,
+                )?;
+            }
+            for row in &graph_old {
+                cache.evict_row(manifest, orig_table, row);
+            }
+            // 2. PENDING records, or synchronous inserts at the cap.
+            for ((_, entries, tuple_key), (raw, is_pending)) in items.into_iter().zip(pending) {
+                if is_pending {
+                    self.hnsw_write_pending_record(
+                        manifest, idx_table, &raw, entries, commit_tt, true,
+                    )?;
+                } else {
+                    self.hnsw_add_deferred(
+                        manifest, orig_table, idx_table, &tuple_key, &raw, entries, commit_tt,
+                        &mut cache,
+                    )?;
+                }
+            }
+            Ok(())
+        })();
+        if result.is_ok() {
+            self.hnsw_mutations_incomplete -= 1;
+        }
+        result
+    }
+
+    /// List all `(base_handle, idx_handle, manifest)` triples in the catalog
+    /// that have `deferred_maintenance == true`.
+    pub(crate) fn list_deferred_hnsw_indexes(
+        &self,
+    ) -> Result<Vec<(RelationHandle, RelationHandle, HnswIndexManifest)>> {
+        use crate::data::tuple::TupleT;
+        use crate::data::value::LARGEST_UTF_CHAR;
+        use crate::runtime::relation::RelationId;
+
+        let lower = vec![DataValue::from("")].encode_as_key(RelationId::SYSTEM);
+        let upper =
+            vec![DataValue::from(String::from(LARGEST_UTF_CHAR))].encode_as_key(RelationId::SYSTEM);
+        let mut out = Vec::new();
+        for item in self.store_tx.range_scan(&lower, &upper) {
+            let (k, v) = item?;
+            if upper <= k {
+                break;
+            }
+            let handle = RelationHandle::decode(&v)?;
+            for (idx_handle, manifest) in handle.hnsw_indices.values() {
+                if manifest.deferred_maintenance {
+                    out.push((handle.clone(), idx_handle.clone(), manifest.clone()));
+                }
+            }
+        }
+        Ok(out)
+    }
+
+    /// Resolve a specific deferred HNSW index by `RelationId` against the
+    /// current catalog. Returns `None` if the index was dropped or reindexed.
+    pub(crate) fn resolve_deferred_hnsw_index(
+        &self,
+        target_idx_id: crate::runtime::relation::RelationId,
+    ) -> Result<Option<(RelationHandle, RelationHandle, HnswIndexManifest)>> {
+        for triple in self.list_deferred_hnsw_indexes()? {
+            if triple.1.id == target_idx_id {
+                return Ok(Some(triple));
+            }
+        }
+        Ok(None)
+    }
+
+    /// Fold up to `max_rows` PENDING records into the Layout v2 graph in
+    /// this transaction (spec §7.2), stopping after the record that takes
+    /// the sub-batch past `time_budget` (at least one record is folded in):
+    /// each record's sub-vectors are inserted
+    /// with the ordinary synchronous insert (its key has no graph vertex, by
+    /// the invariant) and the record is deleted. Uses the inline vectors, so
+    /// it reads no base row for the drained keys.
+    ///
+    /// Returns `(batch_drained, has_more_pending)`.
+    pub(crate) fn drain_hnsw_pending_batch_v2(
+        &mut self,
+        orig_table: &RelationHandle,
+        idx_table: &RelationHandle,
+        manifest: &HnswIndexManifest,
+        max_rows: usize,
+        time_budget: std::time::Duration,
+    ) -> Result<(usize, bool)> {
+        let started = std::time::Instant::now();
+        manifest.validate_deferred_config()?;
+        if max_rows == 0 {
+            return Ok((0, false));
+        }
+
+        let (pend_lo, pend_hi) = layout_v2::encode_all_pending_bounds(idx_table.id);
+        let mut batch: Vec<(Vec<u8>, Vec<u8>, Vec<u8>)> = Vec::new();
+        let mut has_more = false;
+        self.idx_range_visit(idx_table, &pend_lo, &pend_hi, &mut |k, v| {
+            if batch.len() == max_rows {
+                has_more = true;
+                return Ok(false);
+            }
+            let raw_tk = layout_v2::split_pending_key(k)?;
+            batch.push((k.to_vec(), raw_tk.to_vec(), v.to_vec()));
+            Ok(true)
+        })?;
+        if batch.is_empty() {
+            return Ok((0, false));
+        }
+
+        let key_len = orig_table.index_key_len();
+        let mut vec_cache = VectorCache::new(manifest.distance);
+        let batch_len = batch.len();
+        let mut batch_drained = 0usize;
+
+        self.hnsw_mutations_incomplete += 1;
+        let result = (|| -> Result<()> {
+            for (pending_key, raw_tk, raw_val) in batch {
+                if batch_drained > 0 && started.elapsed() >= time_budget {
+                    break;
+                }
+                let tuple_key = layout_v2::decode_tuple_key(&raw_tk, key_len)?;
+                let rec =
+                    layout_v2::V2PendingRecord::decode(&raw_val, manifest.dtype, manifest.vec_dim)?;
+                for entry in rec.entries {
+                    self.hnsw_put_vector_v2(
+                        &tuple_key,
+                        &entry.vec,
+                        entry.field,
+                        entry.sub_idx,
+                        manifest,
+                        orig_table,
+                        idx_table,
+                        &mut vec_cache,
+                        None,
+                    )?;
+                }
+                self.idx_del(idx_table, &pending_key)?;
+                batch_drained += 1;
+            }
+            Ok(())
+        })();
+
+        if result.is_ok() {
+            self.hnsw_mutations_incomplete -= 1;
+        }
+        result?;
+
+        Ok((batch_drained, has_more || batch_drained < batch_len))
+    }
 }

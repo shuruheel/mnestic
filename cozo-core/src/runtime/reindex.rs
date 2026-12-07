@@ -119,9 +119,9 @@ impl SessionTx<'_> {
             return Ok(reports);
         }
 
-        // Validate every HNSW manifest version before mutating anything.
+        // Validate every HNSW manifest version & deferred config before mutating anything.
         for (_, manifest) in rel_handle.hnsw_indices.values() {
-            manifest.validate_layout_version()?;
+            manifest.validate_deferred_config()?;
         }
 
         // The base rows, read once and shared by every index below.
@@ -163,6 +163,15 @@ impl SessionTx<'_> {
         // three together (W3 / D5 §4.2, Owner Decision 3).
         let mut upgraded_any_hnsw = false;
         for (name, (idx_handle, manifest)) in rel_handle.hnsw_indices.iter_mut() {
+            if manifest.deferred_maintenance {
+                let cleared_pending = self.count_hnsw_pending_keys(idx_handle)?;
+                if cleared_pending > 0 {
+                    *self
+                        .hnsw_deferred_released_on_commit
+                        .entry(idx_handle.id)
+                        .or_default() += cleared_pending;
+                }
+            }
             self.clear_index_relation(idx_handle)?;
             if manifest.layout_version != crate::runtime::hnsw::HNSW_LAYOUT_V2 {
                 manifest.layout_version = crate::runtime::hnsw::HNSW_LAYOUT_V2;

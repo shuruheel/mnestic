@@ -1491,4 +1491,132 @@ fn bulk_build_reachability_rate() {
     eprintln!("[probe] m=8 cosine bulk create runs with unreachable vertices: {bad2}/100");
 }
 
+// ------------------------------------------------- deferred maintenance (W4)
+
+/// `pts` with a deferred index (`pending_cap`), automatic upkeep off: `N`
+/// rows drained into the graph, then 8 more rows (`N..N+8`) left pending.
+fn setup_deferred(db: &DbInstance, pending_cap: u32) {
+    db.set_hnsw_deferred_upkeep(false);
+    run(db, &format!(":create pts {{ id: Int => v: <F32; {DIM}> }}"));
+    run(
+        db,
+        &format!(
+            "::hnsw create pts:idx {{ fields: [v], dim: {DIM}, m: 4, dtype: F32, \
+             distance: L2, ef_construction: 32, deferred_maintenance: true, \
+             pending_cap: {pending_cap} }}"
+        ),
+    );
+    let rows: Vec<(i64, Vec<f32>)> = (0..N).map(|id| (id, vector(id))).collect();
+    for chunk in rows.chunks(8) {
+        put_rows(db, chunk).unwrap();
+    }
+    db.drain_hnsw_pending(None).unwrap();
+    let more: Vec<(i64, Vec<f32>)> = (N..N + 8).map(|id| (id, vector(id))).collect();
+    put_rows(db, &more).unwrap();
+}
+
+fn for_each_deferred_backend(pending_cap: u32, case: impl Fn(&str, &DbInstance)) {
+    for fx in backends() {
+        setup_deferred(&fx.db, pending_cap);
+        case(fx.name, &fx.db);
+    }
+}
+
+/// Write `PENDING(id)` directly, holding `v` as the row's only vector.
+fn put_pending(db: &DbInstance, id: i64, v: &[f32]) {
+    write(db, |tx| {
+        let (_, idx, manifest, _) = handles(tx);
+        let rec = layout_v2::V2PendingRecord {
+            commit_tt: 0,
+            entries: vec![layout_v2::V2PendingEntry {
+                field: 1,
+                sub_idx: -1,
+                vec: Vector::F32(ndarray::Array1::from_vec(v.to_vec())),
+            }],
+        };
+        let key = layout_v2::encode_pending_key(idx.id, &[DataValue::from(id)]);
+        let val = rec.encode(manifest.dtype, manifest.vec_dim).unwrap();
+        tx.store_tx.put(&key, &val).unwrap();
+    });
+}
+
+/// P0: a healthy deferred index with pending rows verifies clean; pending
+/// rows are not missing vertices, and the summary counts them.
+#[test]
+fn p0_deferred_index_with_pending_rows_verifies_clean() {
+    for_each_deferred_backend(64, |_, db| {
+        let rep = verify(db).unwrap();
+        assert_eq!((rep.layer0_vertices, rep.pending_records), (N as usize, 8));
+        let out = expect_clean(db);
+        let stats = summary_stats(&out);
+        assert_eq!(stats["pending_records"], 8);
+        assert_eq!(stats["layer0_vertices"], N);
+        assert_eq!(stats["base_rows_checked"], N + 8);
+    });
+}
+
+/// P1: a row both in the graph and in PENDING.
+#[test]
+fn p1_pending_record_for_a_graph_row() {
+    for_each_deferred_backend(64, |_, db| {
+        put_pending(db, 3, &vector(3));
+        expect_codes(db, &[PENDING_IN_GRAPH]);
+    });
+}
+
+/// P2: a PENDING record whose vector differs from its base row's.
+#[test]
+fn p2_pending_record_stale() {
+    for_each_deferred_backend(64, |_, db| {
+        put_pending(db, N + 1, &vector(9999));
+        expect_codes(db, &[PENDING_STALE]);
+    });
+}
+
+/// P3: a PENDING record whose base row is gone (bulk delete skips index
+/// maintenance).
+#[test]
+fn p3_pending_record_without_row() {
+    for_each_deferred_backend(64, |_, db| {
+        import_delete(db, &[N + 2]);
+        expect_codes(db, &[PENDING_WITHOUT_ROW]);
+    });
+}
+
+/// P4: a PENDING value that does not decode.
+#[test]
+fn p4_undecodable_pending_record() {
+    for_each_deferred_backend(64, |_, db| {
+        write(db, |tx| {
+            let (_, idx, _, _) = handles(tx);
+            let key = layout_v2::encode_pending_key(idx.id, &[DataValue::from(N + 3)]);
+            tx.store_tx.put(&key, &[0x02, 0x01, 0x00]).unwrap();
+        });
+        expect_codes(db, &[UNDECODABLE]);
+    });
+}
+
+/// P5: a PENDING record on an index without deferred maintenance.
+#[test]
+fn p5_pending_record_on_a_synchronous_index() {
+    for_each_backend(HNSW_LAYOUT_V2, |_, db| {
+        put_pending(db, 3, &vector(3));
+        expect_codes(db, &[PENDING_UNEXPECTED]);
+    });
+}
+
+/// P6: more PENDING records than `pending_cap` (a warning: results stay
+/// right, searches scan more).
+#[test]
+fn p6_pending_over_cap() {
+    for_each_deferred_backend(8, |_, db| {
+        let v = vector(N + 100);
+        import_put(db, &[(N + 100, v.clone())]);
+        put_pending(db, N + 100, &v);
+        expect_codes(db, &[PENDING_OVER_CAP]);
+        let out = sysop_verify(db);
+        assert_eq!(summary_stats(&out)["status"], "warnings");
+    });
+}
+
 mod workloads;

@@ -221,7 +221,7 @@ Fixed columns, in order:
 
 The summary row is always first; finding rows follow, errors first, then warnings, then info, each ordered by code, layer and vertex key (deterministic).
 
-Summary `stats` keys: `status` (`clean` \| `warnings` \| `errors`), `layout_version`, `layer0_vertices`, `vertex_records` (`OUT` records; v1: vertex rows), `edges`, `rev_rows` (v1: 0), `top_layer`, `entry_point` (the vertex search starts from, as in `vertex`), `unreachable` (layer-0 vertices no path from the entry point reaches, over all layers), `orphans` (layer-0 vertices with no layer-0 in-edge), `base_rows_checked`, `index_records_checked`, `diverse_prefix_checked`, `errors`, `warnings`, `infos`, `findings_total`, `findings_returned`, `limit`, `truncated`, `elapsed_ms`.
+Summary `stats` keys: `status` (`clean` \| `warnings` \| `errors`), `layout_version`, `layer0_vertices`, `vertex_records` (`OUT` records; v1: vertex rows), `edges`, `rev_rows` (v1: 0), `top_layer`, `entry_point` (the vertex search starts from, as in `vertex`), `unreachable` (layer-0 vertices no path from the entry point reaches, over all layers), `orphans` (layer-0 vertices with no layer-0 in-edge), `base_rows_checked`, `index_records_checked`, `pending_records` (deferred-maintenance `PENDING` records, §7; 0 otherwise), `diverse_prefix_checked`, `errors`, `warnings`, `infos`, `findings_total`, `findings_returned`, `limit`, `truncated`, `elapsed_ms`.
 
 ### 6.3 Codes
 
@@ -244,8 +244,15 @@ Summary `stats` keys: `status` (`clean` \| `warnings` \| `errors`), `layout_vers
 | `hnsw.orphan` | warning | reindex | layer-0 vertex with no layer-0 in-edge | D13 |
 | `hnsw.unreachable` | warning | reindex | layer-0 vertex no path from the entry point reaches (and not an orphan) | (W1, F1) |
 | `hnsw.limited_verification` | info | reindex | layout v1: reduced check; `::reindex` upgrades to v2 | — |
+| `hnsw.pending_in_graph` | error | reindex | deferred index: a row has a graph vertex (any layer) and a `PENDING` record | P1 |
+| `hnsw.pending_stale` | error | reindex | deferred index: a `PENDING` record's vectors differ from its current base row's indexed vectors | P2 |
+| `hnsw.pending_without_row` | error | reindex | deferred index: a `PENDING` record whose base row no longer exists | P3 |
+| `hnsw.pending_unexpected` | error | reindex | a `PENDING` record on an index without deferred maintenance (searches ignore it) | P5 |
+| `hnsw.pending_over_cap` | warning | reindex | more `PENDING` records than `pending_cap` (results stay right; searches scan more) | P6 |
 
-Changes from the draft (v1 of this doc): the `repair` column became `action` with today's remedies (phase 2's `local` does not exist yet); `stats` carries the summary; `hnsw.malformed_adjacency`, `hnsw.diverse_prefix_invalid` and `hnsw.limited_verification` were added; `hnsw.stale_distance` (D14) is not emitted (deep tier not built); `hnsw.unreachable` is reported only for vertices that are not orphans; the W4 `pending_*` codes wait for W4 (§7).
+An undecodable `PENDING` key or value is `hnsw.undecodable` (P4).
+
+Changes from the draft (v1 of this doc): the `repair` column became `action` with today's remedies (phase 2's `local` does not exist yet); `stats` carries the summary; `hnsw.malformed_adjacency`, `hnsw.diverse_prefix_invalid` and `hnsw.limited_verification` were added; `hnsw.stale_distance` (D14) is not emitted (deep tier not built); `hnsw.unreachable` is reported only for vertices that are not orphans; the W4 `pending_*` codes were added with deferred maintenance (§7).
 
 Layout v1 checks: v2 records under a v1 manifest (the v2 canary key or any `REV` row → `layout_mismatch`), then one raw visit of the index rows: vertex rows (`from = to`) and live edges; degree cap; dangling edges; layer contiguity; base parity (presence both ways and the stored hash); reachability. A row whose key or value does not decode is one `hnsw.undecodable` and the visit continues.
 
@@ -255,28 +262,18 @@ Memory: the vertex map, every kept finding (debited when `limit` truncation drop
 
 ## 7. Deferred maintenance (W4) `PENDING` records
 
-Branch `feat/hnsw-deferred-maintenance(-0.21)` adds tag `3` records keyed by base tuple key; a pending row's graph vertices may legitimately disagree with its base row until the drain folds it in. Its `verify_hnsw_index_v2` already (a) rejects `PENDING` when `deferred_maintenance` is false, (b) rejects more than `pending_cap` records, (c) decodes each record and checks `Delete` ⇒ no live vectors and `Upsert` ⇒ payload equals the base row, (d) skips `diverse_prefix` checks that touch a pending row, and (e) compares only the non-pending part of the layer-0 set.
+Deferred maintenance (`docs/specs/hnsw-deferred-maintenance.md`, v3) keeps rows whose index insert is deferred as `PENDING` records under key tag 3, one per base row, holding every indexed vector of the row. Its invariant: a row is in the graph, in `PENDING`, or in neither, never in both. `::hnsw verify` checks it as follows (layout v2 only; deferred maintenance requires v2):
 
-For the shipped verifier:
-- **Exempt pending rows from base parity only** (V5, V8 base half, V9). `hnsw_integrity_check` takes `exempt_tuple_keys` and applies it to exactly those checks (missing vertex, base-row hash, vertex without row, and any `diverse_prefix` check touching an exempt row); the legacy supplementary check keeps the same parameter. On rebase, W4 passes its `pending_base_keys` (raw tuple-key bytes from `split_pending_key`), the same bytes `encode_compound_key` produces as the tuple-key prefix.
-- **Do not exempt them from structure** (V1–V4, V6, V7, the cross-layer half of V8). The drain edits the graph as it stands, so a dangling edge to a pending-deleted vertex is still damage. Under W4 a pending-deleted row keeps its `OUT` records until the drain, so V6 holds for it.
-- **Snapshot.** Verify in one read snapshot; a drain commits in its own transaction, so a verifier that spans transactions would see half-drained state.
-- **Report** pending count and oldest `commit_tt` in the summary row.
-- **Rebase onto W4 (updated 2026-12-07).** Three changes are needed, wherever W4 lands relative to this branch: (1) the tag dispatch in `hnsw_integrity_v2` (`integrity.rs`) must treat tag 3 as `PENDING` instead of `hnsw.unknown_subspace`, and run W4's checks (a)–(c) there as findings (`hnsw.pending_unexpected` when `deferred_maintenance` is off, `hnsw.pending_over_cap`, `hnsw.pending_invalid`; error, reindex); (2) the sysop arm (`SysOp::VerifyVectorIndex` in `db.rs`) and the test wrapper `verify_hnsw_index` must pre-scan the pending range (`encode_all_pending_bounds`, the snippet below) and pass the keys as `exempt_tuple_keys` instead of an empty set; (3) the summary gains `pending` and `oldest_pending_tt`. W4's edits inside the legacy `verify_hnsw_index_v2` and `expected_base_vectors` still apply textually, but those functions are now test-only baselines; W4's own tests reach the shipped check through `verify_hnsw_index`, so they fail until (1) and (2) are done.
-- **Rebase note (phase 1, superseded).** This branch changed `verify.rs` only by (1) a call in the `verify_hnsw_index` dispatcher, (2) a new struct and `impl` block after `verify_hnsw_index_v1`, (3) a `mod corpus;` line. W4's edits are inside `verify_hnsw_index_v2` and `expected_base_vectors`. Corpus D16 uses tag 7, not 3, so W4's "unexpected PENDING" check does not turn it into a failure.
-- **Checked on 2026-12-06:** `git merge-tree` of this branch with `feat/hnsw-deferred-maintenance-0.21` has no textual conflict. As merged, two W4 tests fail (`deferred_multi_vector_partial_filter_and_in_tx_ryw`, `deferred_suppressed_ep_adjacent_deletes_and_cap_fallback_extend_candidates`: "vec_hash does not match the base row's vector"), because the dispatcher passes an empty exempt set. With this change in the dispatcher all 62 `hnsw` lib tests pass (W4 suite and this corpus):
+- **Read `PENDING` first.** `hnsw_integrity_v2` scans the tag-3 range before the main scan (the graph checks need to know which rows are pending) and decodes each record. A key that does not decode to a base-row key, or a value that does not decode, is `hnsw.undecodable`. In the main scan tag 3 is `PENDING`, not `hnsw.unknown_subspace`.
+- **Exempt pending rows from base parity only** (missing vertex, base-row hash, vertex without row, `diverse_prefix` checks touching the row), by adding their tuple keys to `exempt_tuple_keys`. A pending row has a base row and no vertex, so it is not `hnsw.missing_vertex`. Structure is not exempt (V1–V4, V6, V7, the cross-layer half of V8).
+- **Disjointness.** A vertex on any layer whose row has a `PENDING` record is `hnsw.pending_in_graph` (one finding per vertex). Search would return the row from both, with the graph's old vector.
+- **Record contents, only what stored state decides.** For each decodable record: no current base row is `hnsw.pending_without_row`; a current row whose indexed vectors (every vector of the manifest's dtype and dimension, by field and sub-index) differ from the record's is `hnsw.pending_stale`. The index filter is **not** re-evaluated: it may depend on the time (`exp > now()`), so a pending row whose filter fails now is not a finding (the write path likewise decides removals from what is stored, not from the filter).
+- **Configuration.** `PENDING` records on an index without deferred maintenance are `hnsw.pending_unexpected` (searches ignore them; the rows they name are then also checked as ordinary rows, so a missing vertex shows up too). More records than `pending_cap` is `hnsw.pending_over_cap`, a warning: results stay right, searches scan more.
+- **Summary.** `pending_records` counts the records. (The draft also proposed the oldest `commit_tt`; it is not reported, since `commit_tt` is 0 on plain relations.)
+- **Snapshot.** The check runs in one read transaction; a drain commits in its own transaction, so the check never sees a half-drained sub-batch.
+- The pre-#56 verifiers (`verify_hnsw_index_v2`, `_v1`, `_v2_supplementary`) are test-only baselines and know nothing of `PENDING`; deferred-index tests reach the shipped check through `verify_hnsw_index`.
 
-  ```rust
-  let mut pending = FxHashSet::default();
-  let (lo, hi) = layout_v2::encode_all_pending_bounds(idx.id);
-  self.idx_range_visit(idx, &lo, &hi, &mut |k, _| {
-      pending.insert(layout_v2::split_pending_key(k)?.to_vec());
-      Ok(true)
-  })?;
-  self.verify_hnsw_index_v2_supplementary(orig, idx, manifest, filter, &pending)?;
-  ```
-
-  Whichever branch lands second must include it.
+Corpus cases (`verify/corpus.rs`, mem, SQLite and RocksDB): P0 a healthy deferred index with 8 pending rows verifies clean and reports `pending_records: 8`; P1 a `PENDING` record written for a graph row; P2 a record holding another vector; P3 a bulk delete of a pending row's base row; P4 an undecodable record value; P5 a record on a synchronous index; P6 one record over `pending_cap`.
 
 ---
 

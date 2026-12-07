@@ -407,6 +407,40 @@ impl DbInstance {
         }
     }
 
+    /// Dispatcher method. See [crate::Db::set_hnsw_deferred_upkeep].
+    pub fn set_hnsw_deferred_upkeep(&self, on: bool) {
+        match self {
+            DbInstance::Mem(db) => db.set_hnsw_deferred_upkeep(on),
+            #[cfg(feature = "storage-sqlite")]
+            DbInstance::Sqlite(db) => db.set_hnsw_deferred_upkeep(on),
+            #[cfg(feature = "storage-rocksdb")]
+            DbInstance::RocksDb(db) => db.set_hnsw_deferred_upkeep(on),
+            #[cfg(feature = "storage-new-rocksdb")]
+            DbInstance::NewRocksDb(db) => db.set_hnsw_deferred_upkeep(on),
+            #[cfg(feature = "storage-sled")]
+            DbInstance::Sled(db) => db.set_hnsw_deferred_upkeep(on),
+            #[cfg(feature = "storage-tikv")]
+            DbInstance::TiKv(db) => db.set_hnsw_deferred_upkeep(on),
+        }
+    }
+
+    /// Dispatcher method. See [crate::Db::drain_hnsw_pending].
+    pub fn drain_hnsw_pending(&self, max_rows: Option<usize>) -> Result<usize> {
+        match self {
+            DbInstance::Mem(db) => db.drain_hnsw_pending(max_rows),
+            #[cfg(feature = "storage-sqlite")]
+            DbInstance::Sqlite(db) => db.drain_hnsw_pending(max_rows),
+            #[cfg(feature = "storage-rocksdb")]
+            DbInstance::RocksDb(db) => db.drain_hnsw_pending(max_rows),
+            #[cfg(feature = "storage-new-rocksdb")]
+            DbInstance::NewRocksDb(db) => db.drain_hnsw_pending(max_rows),
+            #[cfg(feature = "storage-sled")]
+            DbInstance::Sled(db) => db.drain_hnsw_pending(max_rows),
+            #[cfg(feature = "storage-tikv")]
+            DbInstance::TiKv(db) => db.drain_hnsw_pending(max_rows),
+        }
+    }
+
     /// Dispatcher method.  See [crate::Db::get_fixed_rules].
     pub fn get_fixed_rules(&self) -> BTreeMap<String, Arc<Box<dyn FixedRule>>> {
         match self {

@@ -540,6 +540,9 @@ impl SessionTx<'_> {
             if has_attached {
                 let filters = Self::make_hnsw_filters(&current_handle)?;
                 for (idx_name, (idx_handle, manifest)) in &current_handle.hnsw_indices {
+                    if manifest.deferred_maintenance {
+                        continue;
+                    }
                     let filter = filters.get(idx_name);
                     let mut vec_cache = VectorCache::new(manifest.distance);
                     let mut presearch_map = BTreeMap::new();
@@ -662,6 +665,8 @@ impl SessionTx<'_> {
         &mut self,
         touched: &BTreeMap<u64, TouchedRelation>,
         prewarm: &mut PrewarmedTtHnsw,
+        commit_tt: i64,
+        force_sync: bool,
     ) -> Result<()> {
         let _t = timer(Counter::TtMaintain, Counter::TtMaintainNs);
         for entry in touched.values() {
@@ -707,6 +712,12 @@ impl SessionTx<'_> {
             }
             for (name, (index, manifest)) in &handle.hnsw_indices {
                 let filter = filters.get(name);
+                if manifest.deferred_maintenance && !force_sync {
+                    self.maintain_tt_hnsw_deferred(
+                        manifest, handle, index, filter, &mut stack, &changes, commit_tt,
+                    )?;
+                    continue;
+                }
                 let mut removed = Vec::new();
                 let mut inserted = Vec::new();
                 for (old, new) in &changes {

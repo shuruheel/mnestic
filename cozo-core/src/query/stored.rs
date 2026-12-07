@@ -590,23 +590,26 @@ impl<'a> SessionTx<'a> {
                     let old_vec = old.to_vec();
                     vec_cache.evict_row(idx_manifest, relation_store, &old_vec);
                 }
-                self.hnsw_put_with_cache(
+                self.hnsw_put_deferred_or_sync(
                     idx_manifest,
                     relation_store,
                     idx_handle,
                     filter,
                     stack,
+                    old,
                     new_kv,
-                    vec_cache,
+                    Some(vec_cache),
                 )?;
             } else {
-                self.hnsw_put(
+                self.hnsw_put_deferred_or_sync(
                     idx_manifest,
                     relation_store,
                     idx_handle,
                     filter,
                     stack,
+                    old,
                     new_kv,
+                    None,
                 )?;
             }
         }
@@ -643,13 +646,15 @@ impl<'a> SessionTx<'a> {
                     continue;
                 }
             }
-            self.hnsw_put(
+            self.hnsw_put_deferred_or_sync(
                 idx_manifest,
                 relation_store,
                 idx_handle,
                 filter,
                 stack,
+                old,
                 new_kv,
+                None,
             )?;
         }
         Ok(())
@@ -664,13 +669,15 @@ impl<'a> SessionTx<'a> {
     ) -> Result<()> {
         for (name, (idx_handle, idx_manifest)) in relation_store.hnsw_indices.iter() {
             let filter = hnsw_filters.get(name);
-            self.hnsw_put(
+            self.hnsw_put_deferred_or_sync(
                 idx_manifest,
                 relation_store,
                 idx_handle,
                 filter,
                 stack,
+                None,
                 new_kv,
+                None,
             )?;
         }
         Ok(())
@@ -2242,7 +2249,12 @@ impl<'a> SessionTx<'a> {
                     }
                     if has_hnsw_indices {
                         for (idx_handle, manifest) in relation_store.hnsw_indices.values() {
-                            self.hnsw_remove(manifest, relation_store, idx_handle, &tup)?;
+                            self.hnsw_remove_deferred_or_sync(
+                                manifest,
+                                relation_store,
+                                idx_handle,
+                                &tup,
+                            )?;
                         }
                     }
                     if need_to_collect {

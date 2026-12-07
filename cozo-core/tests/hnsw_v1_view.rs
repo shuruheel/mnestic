@@ -351,3 +351,72 @@ fn entry_point_row_is_found_by_bound_keys_on_both_layouts() {
         }
     });
 }
+
+#[test]
+fn deferred_index_reads_the_graph_and_skips_pending_records() {
+    with_backends(|db| {
+        db.set_hnsw_deferred_upkeep(false);
+        let n = 40;
+        run(db, ":create pts {g: Int, id: String => emb: <F32; 4>}");
+        let rows: Vec<String> = (0..n as i64)
+            .map(|i| format!("[{}, 'p{i}', {}]", i % 3, vec_lit(i, 4)))
+            .collect();
+        run(
+            db,
+            &format!(
+                "?[g, id, emb] <- [{}] :put pts {{g, id => emb}}",
+                rows.join(",")
+            ),
+        );
+        run(
+            db,
+            "::hnsw create pts:idx { dim: 4, m: 4, dtype: F32, fields: [emb], \
+             distance: L2, ef_construction: 32, deferred_maintenance: true }",
+        );
+        assert_eq!(layout_of(db, "pts"), 2);
+        check_view(db, "pts:idx", &["g", "id"], n);
+
+        // With upkeep off the inserts stay PENDING and the view never shows a
+        // PENDING record; the deletes of graph rows are synchronous.
+        let more: Vec<String> = (n as i64..n as i64 + 10)
+            .map(|i| format!("[{}, 'p{i}', {}]", i % 3, vec_lit(i, 4)))
+            .collect();
+        run(
+            db,
+            &format!(
+                "?[g, id, emb] <- [{}] :put pts {{g, id => emb}}",
+                more.join(",")
+            ),
+        );
+        run(db, "?[g, id] <- [[0, 'p0'], [1, 'p1']] :rm pts {g, id}");
+        check_view(db, "pts:idx", &["g", "id"], n - 2);
+        let pending_new = run(
+            db,
+            &format!(
+                "?[fr_id] := *pts:idx{{layer: 0, fr_g: 1, fr_id}}, fr_id == 'p{}'",
+                n + 1
+            ),
+        );
+        assert!(
+            pending_new.rows.is_empty(),
+            "a pending row is not in the graph"
+        );
+        // Searches see the pending rows all the same (read-your-writes). `vec_lit`
+        // repeats every 31 ids, so p10 shares p41's vector: ask for both.
+        let hits = run(
+            db,
+            &format!(
+                "?[id] := ~pts:idx{{id | query: {}, k: 2, ef: 32}}",
+                vec_lit(n as i64 + 1, 4)
+            ),
+        );
+        let ids: BTreeSet<_> = hits.rows.iter().map(|r| r[0].clone()).collect();
+        assert!(
+            ids.contains(&DataValue::from(format!("p{}", n + 1))),
+            "{ids:?}"
+        );
+
+        assert_eq!(db.drain_hnsw_pending(None).unwrap(), 10);
+        check_view(db, "pts:idx", &["g", "id"], n + 10 - 2);
+    });
+}
