@@ -36,13 +36,52 @@ fn put_line_points(db: &DbInstance, n: i64) {
 }
 
 fn nearest_ids(db: &DbInstance, q: f64, k: usize) -> Vec<i64> {
+    nearest_ids_ef(db, q, k, 80)
+}
+
+fn nearest_ids_ef(db: &DbInstance, q: f64, k: usize, ef: usize) -> Vec<i64> {
     let res = run(
         db,
         &format!(
-            "?[id, dist] := ~pts:idx{{ id | query: vec([{q}, 0.0]), k: {k}, ef: 80, bind_distance: dist }} :order dist"
+            "?[id, dist] := ~pts:idx{{ id | query: vec([{q}, 0.0]), k: {k}, ef: {ef}, bind_distance: dist }} :order dist"
         ),
     );
     res.rows.iter().map(|r| r[0].get_int().unwrap()).collect()
+}
+
+/// Membership, not recall: with `ef` at least the number of indexed vectors the
+/// beam never prunes, so the search visits every vertex reachable from the
+/// entry point. A row is "in the index" iff this finds it.
+const EXHAUSTIVE_EF: usize = 20_000;
+
+/// Every id the index can reach, sorted.
+fn indexed_ids(db: &DbInstance) -> Vec<i64> {
+    let mut ids = nearest_ids_ef(db, 0.0, EXHAUSTIVE_EF, EXHAUSTIVE_EF);
+    ids.sort_unstable();
+    ids
+}
+
+/// Every id in the base relation, sorted.
+fn base_ids(db: &DbInstance) -> Vec<i64> {
+    let res = run(db, "?[id] := *pts{id}");
+    let mut ids: Vec<i64> = res.rows.iter().map(|r| r[0].get_int().unwrap()).collect();
+    ids.sort_unstable();
+    ids
+}
+
+/// The exact nearest indexed vector to `x` and its distance (exhaustive search).
+fn exact_nearest(db: &DbInstance, x: f64) -> (i64, f64) {
+    let res = run(
+        db,
+        &format!(
+            "?[id, dist] := ~pts:idx{{ id | query: vec([{x}, 0.0]), k: 1, ef: {EXHAUSTIVE_EF}, bind_distance: dist }}"
+        ),
+    );
+    let row = res
+        .rows
+        .first()
+        .expect("exhaustive search returned nothing");
+    (row[0].get_int().unwrap(), row[1].get_float().unwrap())
 }
 
 /// The index built via the SST-ingest publish path must be queryable and
@@ -173,19 +212,130 @@ fn concurrent_inserts_during_build_are_all_indexed() {
         }
     });
 
-    // Every concurrently-inserted point must be findable as its own nearest
-    // neighbour — i.e. it made it into the index by one path or another.
+    // Every concurrently-inserted point must be in the index, by one path or
+    // another. This checks membership with an exhaustive search, not k=1 recall
+    // at ef 80: the parallel bulk build of 5000 collinear points, inserted in
+    // key order on a loaded machine, leaves short stretches of the chain that a
+    // narrow beam misses although every vertex is present and reachable. Those
+    // recall misses made this test flaky; they are not lost rows.
     for &id in &extra {
-        let ids = nearest_ids(&db, id as f64, 1);
         assert_eq!(
-            ids.first().copied(),
-            Some(id),
-            "concurrently-inserted id {id} is missing from the index (got {ids:?})"
+            exact_nearest(&db, id as f64),
+            (id, 0.0),
+            "concurrently-inserted id {id} is missing from the index"
         );
     }
-    // And an original point is still correctly indexed.
-    let ids = nearest_ids(&db, 2500.0, 1);
-    assert_eq!(ids.first().copied(), Some(2500));
+    // And an original point is still indexed.
+    assert_eq!(exact_nearest(&db, 2500.0), (2500, 0.0));
+    // Nothing extra, nothing missing: the index holds exactly the base rows.
+    assert_eq!(indexed_ids(&db), base_ids(&db));
+}
+
+/// The phase boundaries of the non-blocking build, made deterministic with the
+/// `test-hooks` fence. Rows inserted, updated, and deleted (a) after the empty
+/// index relation exists but before the bulk-build snapshot, and (b) after the
+/// bulk graph is ingested but before the Phase-D reconcile, must all leave the
+/// published index holding exactly the base relation's current vectors: no
+/// missing row, no deleted row, no stale vector.
+#[cfg(feature = "test-hooks")]
+#[test]
+fn writes_in_each_build_window_are_reconciled() {
+    use std::sync::{mpsc, Arc, Mutex};
+    use std::time::Duration;
+
+    let dir = tempfile::tempdir().unwrap();
+    let db = DbInstance::new("rocksdb", dir.path().join("db").to_str().unwrap(), "").unwrap();
+    run(&db, ":create pts { id: Int => emb: <F32; 2> }");
+    put_line_points(&db, 300);
+
+    // The build thread parks at each fence until the main thread has written.
+    let (arrive, arrived) = mpsc::sync_channel::<&'static str>(1);
+    let (release, released) = mpsc::sync_channel::<()>(1);
+    let released = Mutex::new(released);
+    {
+        let DbInstance::RocksDb(inner) = &db else {
+            unreachable!()
+        };
+        inner.set_tt_index_build_fence_for_tests(Some(Arc::new(move |at| {
+            let stage = match at {
+                "hnsw_before_snapshot" => "hnsw_before_snapshot",
+                "hnsw_before_reconcile" => "hnsw_before_reconcile",
+                _ => return,
+            };
+            arrive.send(stage).unwrap();
+            released
+                .lock()
+                .unwrap()
+                .recv_timeout(Duration::from_secs(60))
+                .expect("fence release");
+        })));
+    }
+
+    std::thread::scope(|s| {
+        let build = s.spawn(|| {
+            db.run_script(
+                "::hnsw create pts:idx { dim: 2, m: 16, dtype: F32, fields: [emb], distance: L2, ef_construction: 50 }",
+                BTreeMap::new(),
+                ScriptMutability::Mutable,
+            )
+        });
+        let wait = |want: &str| {
+            let got = arrived
+                .recv_timeout(Duration::from_secs(60))
+                .expect("build reached fence");
+            assert_eq!(got, want);
+        };
+
+        // (a) Before the snapshot: the bulk build must see these.
+        wait("hnsw_before_snapshot");
+        run(
+            &db,
+            "?[id, emb] <- [[1000, [1000.0, 0.0]], [10, [2000.0, 0.0]]] :put pts { id => emb }",
+        );
+        run(&db, "?[id] <- [[20]] :rm pts { id }");
+        release.send(()).unwrap();
+
+        // (b) After ingest, before reconcile: Phase D must fold these in,
+        // including a row the bulk graph holds with a now-stale vector, a row
+        // the bulk graph holds that no longer exists, and a re-insert of a row
+        // deleted in window (a).
+        wait("hnsw_before_reconcile");
+        run(
+            &db,
+            "?[id, emb] <- [[1001, [1001.0, 0.0]], [30, [3000.0, 0.0]], [20, [4000.0, 0.0]], [1000, [5000.0, 0.0]]] :put pts { id => emb }",
+        );
+        run(&db, "?[id] <- [[40], [10]] :rm pts { id }");
+        release.send(()).unwrap();
+
+        build.join().unwrap().expect("index build failed");
+    });
+    {
+        let DbInstance::RocksDb(inner) = &db else {
+            unreachable!()
+        };
+        inner.set_tt_index_build_fence_for_tests(None);
+    }
+
+    assert_eq!(indexed_ids(&db), base_ids(&db), "index and base diverge");
+    for (id, x) in [(1001, 1001.0), (30, 3000.0), (20, 4000.0), (1000, 5000.0)] {
+        assert_eq!(
+            exact_nearest(&db, x),
+            (id, 0.0),
+            "id {id} not indexed at {x}"
+        );
+    }
+    // Stale positions must not still resolve to the moved rows.
+    for (id, x) in [(30, 30.0), (1000, 1000.0)] {
+        assert_ne!(
+            exact_nearest(&db, x),
+            (id, 0.0),
+            "id {id} still indexed at stale {x}"
+        );
+    }
+    // Unmoved bulk-built rows are intact.
+    for id in [0, 150, 299] {
+        assert_eq!(exact_nearest(&db, id as f64), (id, 0.0));
+    }
 }
 
 /// Drop + recreate (the "rebuild" path, since cozo has no in-place rebuild): the

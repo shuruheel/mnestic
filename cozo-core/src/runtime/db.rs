@@ -1144,6 +1144,10 @@ impl<'s, S: Storage<'s>> Db<S> {
     }
 
     /// Install a test fence after snapshot registration or detached backfill.
+    /// The non-blocking HNSW build also calls it, with no lock held, at
+    /// `hnsw_before_snapshot` (before the bulk-build snapshot) and
+    /// `hnsw_before_reconcile` (after the bulk graph is ingested, before the
+    /// Phase-D reconcile and publication).
     #[cfg(feature = "test-hooks")]
     pub fn set_tt_index_build_fence_for_tests(&self, fence: Option<Arc<dyn Fn(&str) + Send + Sync>>) {
         *self.tt_index_build_fence.lock().unwrap() = fence;
@@ -3563,6 +3567,9 @@ impl<'s, S: Storage<'s>> Db<S> {
         } else {
             Some(&filter)
         };
+        // Test seam: no lock held; the build snapshot has not been taken yet.
+        #[cfg(feature = "test-hooks")]
+        self.run_tt_index_build_fence("hnsw_before_snapshot");
 
         // PHASE B/C — NO lock: scan + build the graph in the in-RAM temp store,
         // then bulk-publish it into the live store via SST ingest. Every vector
@@ -3589,6 +3596,10 @@ impl<'s, S: Storage<'s>> Db<S> {
                 .ingest_sorted(tx.temp_store_tx.range_scan(&lower, &upper))?;
             snapshot_tuples
         };
+        // Test seam: no lock held; the bulk graph is ingested but unpublished,
+        // so writes here must be folded in by the Phase-D reconcile.
+        #[cfg(feature = "test-hooks")]
+        self.run_tt_index_build_fence("hnsw_before_reconcile");
 
         // PHASE D — brief write lock: reconcile mutations from the unlocked
         // window, then publish the metadata. Data is already live (ingested);
