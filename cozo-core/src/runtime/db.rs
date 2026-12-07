@@ -1144,6 +1144,10 @@ impl<'s, S: Storage<'s>> Db<S> {
     }
 
     /// Install a test fence after snapshot registration or detached backfill.
+    /// The non-blocking HNSW build also calls it, with no lock held, at
+    /// `hnsw_before_snapshot` (before the bulk-build snapshot) and
+    /// `hnsw_before_reconcile` (after the bulk graph is ingested, before the
+    /// Phase-D reconcile and publication).
     #[cfg(feature = "test-hooks")]
     pub fn set_tt_index_build_fence_for_tests(&self, fence: Option<Arc<dyn Fn(&str) + Send + Sync>>) {
         *self.tt_index_build_fence.lock().unwrap() = fence;
@@ -2102,6 +2106,31 @@ impl<'s, S: Storage<'s>> Db<S> {
             Writer::TriG(w) => w.finish().into_diagnostic()?,
         };
         String::from_utf8(bytes).into_diagnostic()
+    }
+    /// Check one HNSW index for structural damage without changing anything:
+    /// the same as running `::hnsw verify <relation>:<index> { limit: N }`
+    /// (mnestic fork, issue #56). Runs on a read transaction and honours the
+    /// Db default query timeout and memory budget. Returns the summary row
+    /// first, then one row per finding (at most `limit`, default 100); the
+    /// columns are `index, severity, code, layer, vertex, other, detail,
+    /// action, stats`.
+    pub fn verify_hnsw_index(
+        &'s self,
+        relation: &str,
+        index: &str,
+        limit: Option<usize>,
+    ) -> Result<NamedRows> {
+        let op = SysOp::VerifyVectorIndex {
+            relation: crate::data::symb::Symbol::new(relation, SourceSpan(0, 0)),
+            index: crate::data::symb::Symbol::new(index, SourceSpan(0, 0)),
+            limit: limit.unwrap_or(crate::parse::sys::HNSW_VERIFY_DEFAULT_LIMIT),
+        };
+        self.run_sys_op(
+            op,
+            true,
+            self.effective_outer_deadline(None),
+            self.effective_outer_mem_limit(None),
+        )
     }
     /// Import relations. The argument `data` accepts data in the shape of
     /// what was returned by [Self::export_relations].
@@ -3563,6 +3592,9 @@ impl<'s, S: Storage<'s>> Db<S> {
         } else {
             Some(&filter)
         };
+        // Test seam: no lock held; the build snapshot has not been taken yet.
+        #[cfg(feature = "test-hooks")]
+        self.run_tt_index_build_fence("hnsw_before_snapshot");
 
         // PHASE B/C — NO lock: scan + build the graph in the in-RAM temp store,
         // then bulk-publish it into the live store via SST ingest. Every vector
@@ -3589,6 +3621,10 @@ impl<'s, S: Storage<'s>> Db<S> {
                 .ingest_sorted(tx.temp_store_tx.range_scan(&lower, &upper))?;
             snapshot_tuples
         };
+        // Test seam: no lock held; the bulk graph is ingested but unpublished,
+        // so writes here must be folded in by the Phase-D reconcile.
+        #[cfg(feature = "test-hooks")]
+        self.run_tt_index_build_fence("hnsw_before_reconcile");
 
         // PHASE D — brief write lock: reconcile mutations from the unlocked
         // window, then publish the metadata. Data is already live (ingested);
@@ -4351,6 +4387,57 @@ impl<'s, S: Storage<'s>> Db<S> {
                 let (headers, rows) = crate::runtime::reindex::reindex_rows(reports);
                 Ok(NamedRows::new(headers, rows))
             }
+            SysOp::VerifyVectorIndex {
+                relation,
+                index,
+                limit,
+            } => {
+                // Read-only by construction: no relation locks, no writes.
+                // Standalone, `run_sys_op` runs it on a read transaction
+                // whatever the script's mutability. (mnestic fork, #56)
+                ensure!(
+                    *limit <= crate::parse::sys::HNSW_VERIFY_MAX_LIMIT,
+                    "Invalid limit: {} (must be between 0 and {})",
+                    limit,
+                    crate::parse::sys::HNSW_VERIFY_MAX_LIMIT
+                );
+                let base = tx.get_relation(relation, false)?;
+                let Some((idx_handle, manifest)) = base.hnsw_indices.get(&index.name) else {
+                    #[derive(Debug, Error, Diagnostic)]
+                    #[error("Relation '{0}' has no HNSW index named '{1}'")]
+                    #[diagnostic(code(eval::hnsw_index_not_found))]
+                    #[diagnostic(help("{2}"))]
+                    struct HnswIndexNotFound(String, String, String);
+                    let known = base.hnsw_indices.keys().join(", ");
+                    bail!(HnswIndexNotFound(
+                        base.name.to_string(),
+                        index.name.to_string(),
+                        if known.is_empty() {
+                            "the relation has no HNSW index; `::indices <relation>` lists \
+                             its indexes"
+                                .to_string()
+                        } else {
+                            format!("its HNSW indexes: {known}")
+                        }
+                    ));
+                };
+                let full_name = format!("{}:{}", base.name, index.name);
+                // Same access rule as reading the index relation: the lower of
+                // the base relation's and the index's access levels.
+                tx.get_relation_for_read(&full_name, "verifying an HNSW index")?;
+                let filters = SessionTx::make_hnsw_filters(&base)?;
+                let poison = crate::runtime::hnsw::verify::sysop_poison(tx);
+                let report = tx.hnsw_integrity_check(
+                    &base,
+                    idx_handle,
+                    manifest,
+                    filters.get(&index.name),
+                    &Default::default(),
+                    *limit,
+                    &poison,
+                )?;
+                Ok(report.into_named_rows(&full_name))
+            }
             SysOp::RepairCorrupt(rel_name) => {
                 if read_only {
                     bail!("Cannot repair relation in read-only mode");
@@ -4607,6 +4694,9 @@ impl<'s, S: Storage<'s>> Db<S> {
         outer_deadline: Option<Instant>,
         outer_mem_limit: Option<usize>,
     ) -> Result<NamedRows> {
+        // `::hnsw verify` never writes: give it a read transaction and no
+        // writer admission even when the script is mutable.
+        let read_only = read_only || matches!(op, SysOp::VerifyVectorIndex { .. });
         // ::warnings, ::running and ::kill touch only in-memory state, so
         // they dispatch before any transaction is opened: on mem/sqlite a
         // write tx takes a store-wide lock that queues behind every running

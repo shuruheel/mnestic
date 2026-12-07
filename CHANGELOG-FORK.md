@@ -5,6 +5,32 @@ provenance and licensing.
 
 ## Unreleased
 
+### Added
+
+- **`::hnsw verify <relation>:<index>` checks a vector index for damage
+  without changing it** (#56). It reports what is wrong instead of stopping at
+  the first problem: one row per finding, with a stable code
+  (`hnsw.missing_vertex`, `hnsw.dangling_neighbour`, `hnsw.layer_gap`,
+  `hnsw.undecodable`, …), a severity, the layer and vertex concerned, a short
+  explanation, and the recommended action (`reindex`, or `inspect` for records
+  it does not recognise, which may come from a newer engine). A summary row
+  comes first, with the index's size, its entry point, how many vertices
+  search cannot reach, how many rows were checked, and the time taken; on a
+  healthy index it is the only row and reads `clean`. It finds the damage
+  behind "Cannot find compound key for HNSW" (cozodb/cozo#232), vectors that
+  bulk imports left out of the index or changed under it (cozodb/cozo#231),
+  broken reverse edges that make the next `:rm` fail or corrupt the graph,
+  unreadable records, a manifest that does not match the stored layout, and
+  records it does not recognise. `{ limit: N }` caps the findings returned
+  (default 100, at most 100,000; the summary still counts all of them, and its
+  recommended action accounts for the findings left out). The check runs on a
+  read snapshot, takes no write locks, works in read-only scripts, needs the
+  same access as reading the index, and stops with the usual error when the
+  query's time or memory budget runs out. Layout-1 indexes get a shorter check
+  and a note that `::reindex` upgrades them. From Rust,
+  `DbInstance::verify_hnsw_index` returns the same rows. Stale stored edge
+  distances are not detected yet.
+
 ### Fixed
 
 - **A bulk-built HNSW index could leave rows that no search returns.**
@@ -25,9 +51,8 @@ provenance and licensing.
   build came out strongly connected, so a search with `ef` at least the row
   count returned every row. It is not a guarantee: a saturated structure with
   no detours (e.g. a complete bipartite block at the degree cap) would defeat
-  the pass. On `hnsw_ab`
-  (100,000 clustered 384-dim vectors, `ef_construction: 50`, RocksDB, mean of
-  4 runs over 2 seeds): `m: 16` build 6.40 s → 6.75 s (+5.5%, 0.08 s of it
+  the pass. On `hnsw_ab` (100,000 clustered 384-dim vectors,
+  `ef_construction: 50`, RocksDB, mean of 4 runs over 2 seeds): `m: 16` build 6.40 s → 6.75 s (+5.5%, 0.08 s of it
   the connectivity pass), recall@10 unchanged within noise; `m: 4` build
   3.44 s → 3.79 s, recall@10 at `ef: 128` 0.573 → 0.626. Upper-layer
   repairs often fail at `m: 2` (degree cap 2) and over many identical
