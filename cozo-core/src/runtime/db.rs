@@ -4384,6 +4384,12 @@ impl<'s, S: Storage<'s>> Db<S> {
                 // Read-only by construction: no relation locks, no writes.
                 // Standalone, `run_sys_op` runs it on a read transaction
                 // whatever the script's mutability. (mnestic fork, #56)
+                ensure!(
+                    *limit <= crate::parse::sys::HNSW_VERIFY_MAX_LIMIT,
+                    "Invalid limit: {} (must be between 0 and {})",
+                    limit,
+                    crate::parse::sys::HNSW_VERIFY_MAX_LIMIT
+                );
                 let base = tx.get_relation(relation, false)?;
                 let Some((idx_handle, manifest)) = base.hnsw_indices.get(&index.name) else {
                     #[derive(Debug, Error, Diagnostic)]

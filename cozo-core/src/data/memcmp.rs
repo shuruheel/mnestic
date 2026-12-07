@@ -404,14 +404,16 @@ pub(crate) fn checked_key_value_len(bs: &[u8]) -> Option<usize> {
             IS_APPROX_INT => (rest.len() >= 17).then_some(17)?,
             _ => return None,
         },
-        STR_TAG | BYTES_TAG => group_len(rest)?,
-        JSON_TAG | REGEX_TAG => {
+        BYTES_TAG => group_len(rest)?,
+        STR_TAG | JSON_TAG | REGEX_TAG => {
             let n = group_len(rest)?;
             let (bytes, _) = decode_bytes(&rest[..n]);
-            let ok = if *tag == JSON_TAG {
-                serde_json::from_slice::<serde_json::Value>(&bytes).is_ok()
-            } else {
-                std::str::from_utf8(&bytes).is_ok_and(|s| Regex::from_str(s).is_ok())
+            // The decoder builds strings with `from_utf8_unchecked` and
+            // unwraps JSON and regex parses: check what it assumes.
+            let ok = match *tag {
+                JSON_TAG => serde_json::from_slice::<serde_json::Value>(&bytes).is_ok(),
+                REGEX_TAG => std::str::from_utf8(&bytes).is_ok_and(|s| Regex::from_str(s).is_ok()),
+                _ => std::str::from_utf8(&bytes).is_ok(),
             };
             if !ok {
                 return None;

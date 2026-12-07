@@ -1106,6 +1106,143 @@ fn d16_unknown_subspace_record() {
     });
 }
 
+/// D17 (PR #133 review): a `diverse_prefix` neighbour entry whose tuple key
+/// is intact (its base row exists) but whose field/sub-index suffix is
+/// damaged. The prefix check used to hand it to the vector fetch, which
+/// panicked decoding the suffix. Now every entry is checked first: the entry
+/// is `undecodable`, its REV row no longer matches a forward edge
+/// (`rev_extra`), and the prefix check skips the record.
+#[test]
+fn d17_damaged_neighbour_entry_suffix() {
+    for_each_backend(HNSW_LAYOUT_V2, |name, db| {
+        let g = graph(db);
+        let ((layer, src), rec) = g
+            .out
+            .iter()
+            .find(|(_, r)| r.diverse_prefix_valid() && r.diverse_prefix > 0)
+            .map(|(k, r)| (*k, r.clone()))
+            .expect("a record with a diverse prefix");
+        let mut rec = rec;
+        let e = &mut rec.entries[0];
+        e.key_bytes.truncate(e.tuple_key_len as usize);
+        e.key_bytes.push(0xEE);
+        write(db, |tx| put_out(tx, g.idx_id, layer, src, &rec));
+        expect_codes(db, &[UNDECODABLE, REV_EXTRA]);
+        let out = sysop_verify(db);
+        assert!(
+            out.rows[1..]
+                .iter()
+                .any(|r| r[2] == DataValue::from(UNDECODABLE)
+                    && matches!(r[5], DataValue::Bytes(_))
+                    && r[6].get_str().unwrap().contains("neighbour entry")),
+            "[{name}] {:?}",
+            out.rows
+        );
+        reindex_heals(db);
+    });
+}
+
+/// D18 (PR #133 review): a key in a layout-v1 index whose leading value is
+/// truncated. The v1 pass used the relation scan, whose key decoder panicked.
+/// Now a raw visit checks every key, reports it and checks the rest.
+#[test]
+fn d18_damaged_v1_index_key() {
+    for_each_backend(HNSW_LAYOUT_V1, |name, db| {
+        let idx_id = read(db, |tx| handles(tx).1.id);
+        write(db, |tx| {
+            let mut k = idx_id.0.to_be_bytes().to_vec();
+            // Number tag, then 2 of the 9 bytes a number needs.
+            k.extend_from_slice(&[0x05, 0x7f, 0xff]);
+            tx.store_tx.put(&k, &[]).unwrap();
+        });
+        expect_codes(db, &[UNDECODABLE]);
+        let out = sysop_verify(db);
+        assert_eq!(summary_stats(&out)["layer0_vertices"], N, "[{name}]");
+        reindex_heals(db);
+    });
+}
+
+/// D19 (PR #133 review): malformed keys under defined tags are damage
+/// (`undecodable`, action `reindex`), not data from a newer engine
+/// (`unknown_subspace`, action `inspect`): an `OUT` key with no vertex part,
+/// a canary-tag key with trailing bytes, and a key whose leading value does
+/// not decode.
+#[test]
+fn d19_malformed_keys_under_defined_tags() {
+    use crate::data::memcmp::MemCmpEncoder;
+    for variant in ["out_without_vertex", "canary_trailing", "bad_tag_bytes"] {
+        for_each_backend(HNSW_LAYOUT_V2, |name, db| {
+            let g = graph(db);
+            let mut k = g.idx_id.0.to_be_bytes().to_vec();
+            match variant {
+                "out_without_vertex" => k.encode_datavalue(&DataValue::from(0i64)),
+                "canary_trailing" => {
+                    k.encode_datavalue(&DataValue::from(1i64));
+                    k.encode_datavalue(&DataValue::from(5i64));
+                }
+                _ => k.extend_from_slice(&[0x05, 0x7f, 0xff]),
+            }
+            write(db, |tx| tx.store_tx.put(&k, &[0xAB; 4]).unwrap());
+            expect_codes(db, &[UNDECODABLE]);
+            let out = sysop_verify(db);
+            assert_eq!(
+                out.rows[0][7],
+                DataValue::from("reindex"),
+                "[{name} {variant}]"
+            );
+            reindex_heals(db);
+        });
+    }
+}
+
+/// `checked_key_value_len` accepts exactly what the key decoder can decode
+/// without panicking.
+#[test]
+fn checked_key_value_len_rejects_malformed_encodings() {
+    use crate::data::memcmp::{checked_key_value_len, MemCmpEncoder};
+    let enc = |v: DataValue| {
+        let mut b = vec![];
+        b.encode_datavalue(&v);
+        b
+    };
+    for v in [
+        DataValue::from(7i64),
+        DataValue::from(1.5f64),
+        DataValue::from(i64::MAX),
+        DataValue::from("héllo, a string longer than one group"),
+        DataValue::Bytes(vec![0, 1, 2, 255]),
+        DataValue::List(vec![DataValue::from(1i64), DataValue::from("x")]),
+        DataValue::Null,
+        dv(&[1.0, 2.0]),
+    ] {
+        let b = enc(v.clone());
+        assert_eq!(checked_key_value_len(&b), Some(b.len()), "{v:?}");
+        let mut longer = b.clone();
+        longer.extend_from_slice(&[0x05]);
+        assert_eq!(checked_key_value_len(&longer), Some(b.len()), "{v:?}");
+        for cut in 0..b.len() {
+            if matches!(v, DataValue::Null) {
+                break;
+            }
+            assert_eq!(checked_key_value_len(&b[..cut]), None, "{v:?} cut at {cut}");
+        }
+    }
+    // Invalid UTF-8 in a string: the decoder would build a `str` from it.
+    let mut bad = enc(DataValue::from("abc"));
+    bad[1] = 0xC3;
+    bad[2] = 0x28;
+    assert_eq!(checked_key_value_len(&bad), None);
+    let mut as_bytes = bad.clone();
+    as_bytes[0] = enc(DataValue::Bytes(vec![]))[0];
+    assert_eq!(checked_key_value_len(&as_bytes), Some(as_bytes.len()));
+    // Unknown tags and an unknown number subtag.
+    assert_eq!(checked_key_value_len(&[0xEE]), None);
+    assert_eq!(
+        checked_key_value_len(&[0x05, 0, 0, 0, 0, 0, 0, 0, 0, 0x77]),
+        None
+    );
+}
+
 /// The `::hnsw verify` surface: result limit and truncation, options,
 /// missing relation or index, access level, mutable and imperative scripts,
 /// the Rust method, and the per-call time and memory budgets.
@@ -1353,3 +1490,5 @@ fn bulk_build_reachability_rate() {
     }
     eprintln!("[probe] m=8 cosine bulk create runs with unreachable vertices: {bad2}/100");
 }
+
+mod workloads;

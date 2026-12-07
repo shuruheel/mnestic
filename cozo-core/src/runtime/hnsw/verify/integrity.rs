@@ -24,7 +24,7 @@
 use super::*;
 use crate::data::json::JsonValue;
 use crate::data::memcmp::checked_key_value_len;
-use crate::data::tuple::ENCODED_KEY_MIN_LEN;
+use crate::data::tuple::{decode_values_from_key_bytes, ENCODED_KEY_MIN_LEN};
 use crate::data::value::DataValue;
 use crate::runtime::db::{MemBudget, Poison};
 use crate::NamedRows;
@@ -57,15 +57,17 @@ impl Severity {
     }
 }
 
-/// Recommended action for a finding.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// Recommended action for a finding. Ordered by strength: when findings
+/// disagree, the summary recommends the strongest (`inspect` wins, because
+/// `::reindex` would discard data it may not understand).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub(crate) enum Action {
+    /// Nothing to do.
+    None,
     /// `::reindex <relation>` rebuilds the index and clears the damage.
     Reindex,
     /// Needs a human decision (e.g. data possibly written by a newer engine).
     Inspect,
-    /// Nothing to do.
-    None,
 }
 
 impl Action {
@@ -181,6 +183,9 @@ pub(crate) struct HnswIntegrityReport {
     pub(crate) warnings: usize,
     pub(crate) infos: usize,
     pub(crate) limit: usize,
+    /// Strongest action over all error and warning findings, returned or
+    /// not: `inspect` over `reindex` over `none`.
+    pub(crate) action: Action,
     pub(crate) elapsed: Duration,
 }
 
@@ -210,17 +215,7 @@ impl HnswIntegrityReport {
                 self.findings_total
             ));
         }
-        let action = if self
-            .findings
-            .iter()
-            .any(|f| f.severity != Severity::Info && f.action == Action::Inspect)
-        {
-            Action::Inspect
-        } else if self.errors + self.warnings > 0 {
-            Action::Reindex
-        } else {
-            Action::None
-        };
+        let action = self.action;
         let stats = json!({
             "status": status,
             "layout_version": self.layout_version,
@@ -293,6 +288,9 @@ struct Collector<'p> {
     by_severity: [usize; 3],
     poison: &'p Poison,
     ticks: usize,
+    action: Action,
+    /// Estimated bytes of `kept`, charged to the memory budget.
+    kept_bytes: usize,
 }
 
 const POISON_CHECK_EVERY: usize = 1024;
@@ -314,7 +312,14 @@ impl<'p> Collector<'p> {
             by_severity: [0; 3],
             poison,
             ticks: 0,
+            action: Action::None,
+            kept_bytes: 0,
         }
+    }
+
+    /// Estimated heap bytes of a kept finding (memory budget).
+    fn finding_bytes(f: &HnswFinding) -> usize {
+        std::mem::size_of::<HnswFinding>() + f.detail.len() + 3 * f.order.len() + 64
     }
 
     /// Kill, timeout and memory-budget check, every `POISON_CHECK_EVERY` calls.
@@ -385,7 +390,10 @@ impl<'p> Collector<'p> {
         });
         self.total += 1;
         self.by_severity[severity as usize] += 1;
-        self.kept.push(HnswFinding {
+        if severity != Severity::Info {
+            self.action = self.action.max(action);
+        }
+        let finding = HnswFinding {
             severity,
             code: c,
             action,
@@ -394,7 +402,11 @@ impl<'p> Collector<'p> {
             other,
             detail,
             order,
-        });
+        };
+        let bytes = Self::finding_bytes(&finding);
+        self.kept_bytes += bytes;
+        self.charge(bytes);
+        self.kept.push(finding);
         if self.kept.len() > self.limit.saturating_mul(2).max(1024) {
             self.compact();
         }
@@ -405,14 +417,30 @@ impl<'p> Collector<'p> {
             (a.severity, a.code, a.layer, &a.order, &a.detail)
                 .cmp(&(b.severity, b.code, b.layer, &b.order, &b.detail))
         });
-        self.kept.truncate(self.limit);
+        if self.kept.len() > self.limit {
+            let freed: usize = self.kept[self.limit..]
+                .iter()
+                .map(Self::finding_bytes)
+                .sum();
+            self.kept.truncate(self.limit);
+            self.release(freed);
+        }
+    }
+
+    fn release(&mut self, bytes: usize) {
+        self.kept_bytes -= bytes;
+        if let Some(mem) = &self.poison.mem {
+            mem.debit(bytes);
+        }
     }
 
     /// Drop every finding so far (a layout mismatch makes them meaningless).
     fn clear(&mut self) {
         self.kept.clear();
+        self.release(self.kept_bytes);
         self.total = 0;
         self.by_severity = [0; 3];
+        self.action = Action::None;
     }
 
     fn finish(mut self, mut report: HnswIntegrityReport, started: Instant) -> HnswIntegrityReport {
@@ -423,6 +451,7 @@ impl<'p> Collector<'p> {
         report.warnings = self.by_severity[1];
         report.infos = self.by_severity[2];
         report.limit = self.limit;
+        report.action = self.action;
         report.elapsed = started.elapsed();
         report
     }
@@ -444,6 +473,17 @@ fn strict_ck(raw: &[u8], key_len: usize) -> Option<CompoundKey> {
         return None;
     }
     layout_v2::decode_compound_key(raw, key_len).ok()
+}
+
+/// A neighbour entry's key bytes are a well-formed vertex key: `key_len`
+/// values ending at `tuple_key_len`, then integer field and sub-index values,
+/// nothing after. Cheap (no allocation); never panics.
+fn entry_ok(e: &layout_v2::V2NeighbourEntry, key_len: usize) -> bool {
+    let kb = e.key_bytes.as_slice();
+    let tlen = e.tuple_key_len as usize;
+    checked_values_len(kb, key_len) == Some(tlen)
+        && checked_values_len(&kb[tlen..], 2) == Some(kb.len() - tlen)
+        && layout_v2::decode_field_and_sub(&kb[tlen..]).is_ok()
 }
 
 /// Split the part of a `REV` key after its tag into `(layer, dst, src)`.
@@ -473,6 +513,11 @@ fn check_diverse_prefix(
     (layer, raw): (i64, &[u8]),
     col: &mut Collector<'_>,
 ) -> bool {
+    // The vector fetch decodes the entries' keys (and panics on damaged
+    // bytes); damaged entries are reported by the adjacency pass instead.
+    if !prefix.iter().all(|e| entry_ok(e, col.key_len)) {
+        return false;
+    }
     let keys: Vec<(Vec<u8>, u16)> = prefix
         .iter()
         .map(|e| (e.key_bytes.clone(), e.tuple_key_len))
@@ -552,6 +597,7 @@ fn empty_report(layout_version: u8) -> HnswIntegrityReport {
         warnings: 0,
         infos: 0,
         limit: 0,
+        action: Action::None,
         elapsed: Duration::ZERO,
     }
 }
@@ -631,6 +677,10 @@ fn reachability_findings<V>(
     let Some(l0) = layers.get(&0) else {
         return Ok((0, 0));
     };
+    // The in-degree, orphan and BFS sets below hold one slice per vertex.
+    let set_bytes = 32 * (2 * l0.len() + layers.values().map(|m| m.len()).sum::<usize>());
+    col.charge(set_bytes);
+    col.poison.check()?;
     let mut orphan_keys: FxHashSet<&[u8]> = FxHashSet::default();
     if l0.len() > 1 {
         let mut in_deg: FxHashSet<&[u8]> = FxHashSet::default();
@@ -678,6 +728,9 @@ fn reachability_findings<V>(
                 );
             }
         }
+    }
+    if let Some(mem) = &col.poison.mem {
+        mem.debit(set_bytes);
     }
     Ok((orphan_keys.len(), unreachable))
 }
@@ -746,11 +799,11 @@ impl SessionTx<'_> {
             rep.index_records_checked += 1;
             let tail = &k[ENCODED_KEY_MIN_LEN.min(k.len())..];
             // Key bytes may be damaged: check the encoding before decoding.
-            let tag = checked_key_value_len(tail).and_then(|n| {
-                let (tag, rest) = DataValue::decode_from_key(&tail[..n]);
-                debug_assert!(rest.is_empty());
-                tag.get_int().map(|t| (t, &tail[n..]))
-            });
+            let decoded = checked_key_value_len(tail)
+                .map(|n| (DataValue::decode_from_key(&tail[..n]).0, &tail[n..]));
+            let tag = decoded
+                .as_ref()
+                .and_then(|(t, rest)| t.get_int().map(|t| (t, *rest)));
             match tag {
                 // ---- OUT(layer, vertex)
                 Some((layer, raw)) if layer <= 0 && !raw.is_empty() => {
@@ -826,6 +879,16 @@ impl SessionTx<'_> {
                     let mut seen_nbs: FxHashSet<&[u8]> = FxHashSet::default();
                     let mut edge_bytes = 0usize;
                     for e in &rec.entries {
+                        if !entry_ok(e, key_len) {
+                            col.add(
+                                code::UNDECODABLE,
+                                Some(layer),
+                                Some(VRef::Raw(raw)),
+                                Some(VRef::Raw(&e.key_bytes)),
+                                "neighbour entry key does not decode to a vertex key".to_string(),
+                            );
+                            continue;
+                        }
                         if e.key_bytes.as_slice() == raw {
                             col.add(
                                 code::MALFORMED_ADJACENCY,
@@ -955,7 +1018,32 @@ impl SessionTx<'_> {
                         );
                     }
                 }
-                // ---- anything else
+                // ---- a defined tag with a malformed key: an OUT key with no
+                // vertex part, or a canary-tag key with trailing bytes.
+                Some((t, _)) if t <= layout_v2::V2_CANARY_TAG => {
+                    col.add(
+                        code::UNDECODABLE,
+                        (t <= 0).then_some(t),
+                        None,
+                        None,
+                        if t <= 0 {
+                            "OUT key has no vertex part".to_string()
+                        } else {
+                            "canary-tag key has trailing bytes".to_string()
+                        },
+                    );
+                }
+                // ---- the key's leading value does not decode at all
+                None if decoded.is_none() => {
+                    col.add(
+                        code::UNDECODABLE,
+                        None,
+                        None,
+                        None,
+                        format!("index key does not decode ({} bytes)", k.len()),
+                    );
+                }
+                // ---- a genuinely undefined tag
                 other => {
                     col.add(
                         code::UNKNOWN_SUBSPACE,
@@ -966,9 +1054,10 @@ impl SessionTx<'_> {
                             "record under an undefined key tag {} ({} key bytes, {} value \
                              bytes); possibly written by a newer engine; reads of the index \
                              relation fail on it",
-                            match other {
-                                Some((t, _)) => t.to_string(),
-                                None => "(none)".to_string(),
+                            match (other, &decoded) {
+                                (Some((t, _)), _) => t.to_string(),
+                                (None, Some((t, _))) => format!("{t:?}"),
+                                (None, None) => "(none)".to_string(),
                             },
                             k.len(),
                             v.len()
@@ -1219,35 +1308,47 @@ impl SessionTx<'_> {
                 vals[key_len + 1].get_int()? as i32,
             ))
         };
-        for row in idx.scan_bounded_prefix(
-            self,
-            &[],
-            &[DataValue::from(i64::MIN)],
-            &[DataValue::from(1)],
-        ) {
+        // A raw visit, not `scan_bounded_prefix`: the relation decoder panics
+        // on damaged key bytes, so every key is checked before decoding and a
+        // bad row does not end the scan.
+        let key_arity = 2 * key_len + 5;
+        let lo = idx.id.0.to_be_bytes().to_vec();
+        let hi = idx.id.next().0.to_be_bytes().to_vec();
+        self.idx_range_visit(idx, &lo, &hi, &mut |k, v| {
             col.tick()?;
             rep.index_records_checked += 1;
-            let row = match row {
-                Ok(r) => r,
+            let tail = &k[ENCODED_KEY_MIN_LEN.min(k.len())..];
+            if checked_values_len(tail, key_arity) != Some(tail.len()) {
+                col.add(
+                    code::UNDECODABLE,
+                    None,
+                    None,
+                    None,
+                    format!("index row key does not decode ({} bytes)", k.len()),
+                );
+                return Ok(true);
+            }
+            let mut row = decode_values_from_key_bytes(tail, arity);
+            match try_decode_val_only(k, v) {
+                Ok(vals) => row.extend(vals),
                 Err(e) => {
-                    // The scan cannot be resumed past a decode failure.
                     col.add(
                         code::UNDECODABLE,
+                        row[0].get_int(),
                         None,
                         None,
-                        None,
-                        format!("index row does not decode: {e}"),
+                        format!("index row value does not decode: {e}"),
                     );
-                    break;
+                    return Ok(true);
                 }
-            };
+            }
             // The layer-1 row is the v1 canary (null keys), not a vertex.
-            if row.first().and_then(|l| l.get_int()) == Some(1) {
-                continue;
+            if row[0].get_int() == Some(1) {
+                return Ok(true);
             }
             let parsed = (row.len() >= arity)
                 .then(|| {
-                    let layer = row[0].get_int()?;
+                    let layer = row[0].get_int().filter(|l| *l <= 0)?;
                     let fr = ck_of(&row[1..key_len + 3])?;
                     let to = ck_of(&row[key_len + 3..2 * key_len + 5])?;
                     let ignore = row[2 * key_len + 7].get_bool()?;
@@ -1262,7 +1363,7 @@ impl SessionTx<'_> {
                     None,
                     format!("index row has an unexpected shape ({} fields)", row.len()),
                 );
-                continue;
+                return Ok(true);
             };
             let (fr_raw, _) = layout_v2::encode_compound_key(&fr)?;
             if first.is_none() {
@@ -1291,7 +1392,8 @@ impl SessionTx<'_> {
                 vx.out.push((to_raw, false));
                 rep.edges += 1;
             }
-        }
+            Ok(true)
+        })?;
         col.poison.check()?;
 
         for (&layer, adj) in &layers {

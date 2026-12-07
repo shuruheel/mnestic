@@ -116,6 +116,8 @@ pub(crate) struct StoredQueryParam {
 
 /// Default `limit` of `::hnsw verify` (findings returned; mnestic fork).
 pub(crate) const HNSW_VERIFY_DEFAULT_LIMIT: usize = 100;
+/// Largest `limit` `::hnsw verify` accepts: bounds the findings it holds.
+pub(crate) const HNSW_VERIFY_MAX_LIMIT: usize = 100_000;
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct FtsIndexConfig {
@@ -905,7 +907,12 @@ pub(crate) fn parse_sys(
                                     .eval_to_const()?
                                     .get_int()
                                     .ok_or_else(|| miette!("Invalid limit: {}", opt_val_str))?;
-                                ensure!(v >= 0, "Invalid limit: {} (must not be negative)", v);
+                                ensure!(
+                                    (0..=HNSW_VERIFY_MAX_LIMIT as i64).contains(&v),
+                                    "Invalid limit: {} (must be between 0 and {})",
+                                    v,
+                                    HNSW_VERIFY_MAX_LIMIT
+                                );
                                 limit = v as usize;
                             }
                             other => bail!(

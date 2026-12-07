@@ -1,6 +1,6 @@
 # HNSW Integrity Verification (issue #56, phase 1)
 
-**Status:** v2, 2026-12-07. Phase 1 surface decided (§4.1) and implemented on branch `feat/hnsw-integrity-verify`: `::hnsw verify <relation>:<index>` (§6). Phase 2 (repair, §8) not started.
+**Status:** v3, 2026-12-07. Phase 1 surface decided (§4.1) and implemented on branch `feat/hnsw-integrity-verify` (PR #133): `::hnsw verify <relation>:<index>` (§6). v3 folds in the PR review: two decoder panics (D17, D18), malformed defined-tag keys (D19), the summary action under `limit`, the `limit` cap. Phase 2 (repair, §8) not started.
 **Tracks:** GitHub `shuruheel/mnestic#56` (phase 1: failure corpus, pinned invariants, read-only surface).
 **Grounding commit:** `main` `7426043c` (0.21.0, layout v2 default) plus branch `feat/hnsw-integrity-verify`.
 **Code:** `cozo-core/src/runtime/hnsw/verify/integrity.rs` (the check), `verify.rs` (test wrapper and the pre-#56 verifiers, kept test-only as the corpus baseline), `parse/sys.rs` + `cozoscript.pest` (`index_verify`), `runtime/db.rs` (`SysOp::VerifyVectorIndex`, `Db::verify_hnsw_index`).
@@ -118,6 +118,11 @@ Pinned by `expect_codes` in every corpus case (mem, SQLite, RocksDB): the listed
 | D14 | none | not detected (§5 deep tier) |
 | D15 (both directions) | `hnsw.layout_mismatch` | replaces every other finding |
 | D16 | `hnsw.unknown_subspace` (action `inspect`) | |
+| D17 damaged suffix of a `diverse_prefix` neighbour entry (PR #133 review) | `hnsw.undecodable`, `hnsw.rev_extra` | used to panic the check in the vector fetch; entries are now validated before any decode |
+| D18 truncated key in a layout-v1 index (review) | `hnsw.undecodable` | used to panic the v1 scan; v1 now uses a raw visit and continues |
+| D19 malformed keys under defined tags: `OUT` key with no vertex part, canary-tag key with trailing bytes, undecodable leading value (review) | `hnsw.undecodable` (action `reindex`) | were reported as `unknown_subspace` / `inspect` |
+
+Healthy workloads (`corpus/workloads.rs`, from the review's probes; SQLite and RocksDB): random puts, replaces and deletes on both layouts and every distance, list-of-vector, filtered, composite-key, `Validity` and transaction-time relations, concurrent writers, builds during writes, delete-heavy runs and tiny or emptied indexes report no error finding (orphan and unreachable warnings are tolerated, F1).
 
 ---
 
@@ -194,7 +199,7 @@ Proposed bounds (not implemented):
 ::hnsw verify <relation>:<index> { limit: <int> }
 ```
 
-`limit` (default 100, `$param` allowed, must be ≥ 0) caps the finding rows returned; the summary still counts all findings. No other option is accepted. It also works as an imperative statement (`{::hnsw verify pts:idx}`). Rust: `DbInstance::verify_hnsw_index(relation, index, limit: Option<usize>) -> Result<NamedRows>`.
+`limit` (default 100, `$param` allowed, 0 to 100,000; the cap bounds the findings held in memory) caps the finding rows returned; the summary still counts all findings. No other option is accepted. It also works as an imperative statement (`{::hnsw verify pts:idx}`). Rust: `DbInstance::verify_hnsw_index(relation, index, limit: Option<usize>) -> Result<NamedRows>`.
 
 Execution: standalone, it always runs on a read transaction (RocksDB: pinned snapshot) with no writer admission and no relation locks, whatever the script's mutability, so it works under `ScriptMutability::Immutable`. Inside an imperative script it runs on that script's transaction and sees its uncommitted writes. It never writes. Access: the same rule as reading `<relation>:<index>` (`get_relation_for_read`: the lower of the base relation's and the index's access levels must be at least `read_only`). Errors: unknown relation → `Cannot find requested stored relation`; no HNSW index of that name (including FTS, LSH and B-tree index names) → `eval::hnsw_index_not_found`, whose help lists the relation's HNSW indexes; `hidden` → `tx::insufficient_access_level`. Budgets: the per-call timeout, the Db default timeout and memory budget, and cancellation abort it with the usual `eval::timeout` / `eval::mem_budget_exceeded` (no partial result). `::kill` cannot reach it: sysops are not registered in `::running`.
 
@@ -211,7 +216,7 @@ Fixed columns, in order:
 | `vertex` | List or Null | `[[key…], field_name, sub_index]` of the vertex (`sub_index` −1 for a plain vector column); raw `Bytes` when the stored key does not decode | Null |
 | `other` | List or Null | second vertex (destination of an edge finding), same shape | Null |
 | `detail` | String | one sentence | `clean`, or `N error(s), M warning(s)`, plus `; showing K of T findings (raise `limit` to see more)` when truncated |
-| `action` | String | `reindex` (run `::reindex <relation>`), `inspect` (needs a human decision), `none` | `none` when clean, `inspect` if any finding says so, else `reindex` |
+| `action` | String | `reindex` (run `::reindex <relation>`), `inspect` (needs a human decision), `none` | the strongest action over all error and warning findings, including those cut by `limit`: `inspect` over `reindex` over `none` |
 | `stats` | Json or Null | Null | object below |
 
 The summary row is always first; finding rows follow, errors first, then warnings, then info, each ordered by code, layer and vertex key (deterministic).
@@ -242,9 +247,11 @@ Summary `stats` keys: `status` (`clean` \| `warnings` \| `errors`), `layout_vers
 
 Changes from the draft (v1 of this doc): the `repair` column became `action` with today's remedies (phase 2's `local` does not exist yet); `stats` carries the summary; `hnsw.malformed_adjacency`, `hnsw.diverse_prefix_invalid` and `hnsw.limited_verification` were added; `hnsw.stale_distance` (D14) is not emitted (deep tier not built); `hnsw.unreachable` is reported only for vertices that are not orphans; the W4 `pending_*` codes wait for W4 (§7).
 
-Layout v1 checks: v2 records under a v1 manifest (the v2 canary key or any `REV` row → `layout_mismatch`), then one scan of the index rows: vertex rows (`from = to`) and live edges; degree cap; dangling edges; layer contiguity; base parity (presence both ways and the stored hash); reachability. A row that does not decode ends the scan (the row iterator cannot resume) with one `hnsw.undecodable`.
+Layout v1 checks: v2 records under a v1 manifest (the v2 canary key or any `REV` row → `layout_mismatch`), then one raw visit of the index rows: vertex rows (`from = to`) and live edges; degree cap; dangling edges; layer contiguity; base parity (presence both ways and the stored hash); reachability. A row whose key or value does not decode is one `hnsw.undecodable` and the visit continues.
 
-Decode failures are per-record findings, not aborts. Every key byte string is checked with `memcmp::checked_key_value_len` before decoding, because the engine's key decoder panics on malformed bytes (found with D10: the truncated `REV` key panicked the strict decode).
+Decode failures are per-record findings, not aborts. Every key byte string, including each neighbour entry inside an `OUT` record, is checked with `memcmp::checked_key_value_len` before decoding, because the engine's key decoder panics on malformed bytes (found with D10, and by the PR #133 review with D17 and D18). The checker also rejects string values that are not UTF-8 (the decoder builds them with `from_utf8_unchecked`) and JSON or regex values that do not parse. Only a key whose leading tag decodes to a value no layout defines is `hnsw.unknown_subspace`; a malformed key under a defined tag is `hnsw.undecodable` (D19).
+
+Memory: the vertex map, every kept finding (debited when `limit` truncation drops it) and the reachability sets are charged to the query memory budget.
 
 ## 7. Deferred maintenance (W4) `PENDING` records
 
