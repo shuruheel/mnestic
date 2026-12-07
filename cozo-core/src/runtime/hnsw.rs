@@ -2560,9 +2560,11 @@ impl SessionTx<'_> {
             }
             if std::env::var_os("MNESTIC_BUILD_PROFILE").is_some() {
                 eprintln!(
-                    "hnsw v2 bulk build: {} nodes, graph {:?}, serialise {:?}",
+                    "hnsw v2 bulk build: {} nodes, graph {:?} ({} edges repaired in {:?}), serialise {:?}",
                     graph.metas.len(),
                     insert_elapsed,
+                    graph.repaired_edges,
+                    graph.repair_elapsed,
                     build_start.elapsed() - insert_elapsed
                 );
             }
@@ -2646,9 +2648,11 @@ impl SessionTx<'_> {
         }
         if std::env::var_os("MNESTIC_BUILD_PROFILE").is_some() {
             eprintln!(
-                "hnsw bulk build: {} nodes, graph {:?}, serialise {:?}",
+                "hnsw bulk build: {} nodes, graph {:?} ({} edges repaired in {:?}), serialise {:?}",
                 graph.metas.len(),
                 insert_elapsed,
+                graph.repaired_edges,
+                graph.repair_elapsed,
                 build_start.elapsed() - insert_elapsed
             );
         }
