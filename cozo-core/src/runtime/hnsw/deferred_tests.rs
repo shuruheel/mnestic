@@ -814,27 +814,39 @@ fn review_tt_drain_deadlock_on(engine: &str, path: &str) {
     {
         let db_c = db.clone();
         let d = done_tx.clone();
+        let pr = progress.clone();
         std::thread::spawn(move || {
             for _ in 0..3000 {
                 if std::env::var("REVIEW_NO_DRAIN").is_ok() {
                     continue;
                 }
                 db_c.drain_hnsw_pending(Some(8)).unwrap();
+                pr.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             }
             let _ = d.send("drainer");
         });
     }
-    for _ in 0..3 {
-        let who = match done_rx.recv_timeout(std::time::Duration::from_secs(30)) {
-            Ok(w) => w,
-            Err(_) => {
-                let a = progress.load(std::sync::atomic::Ordering::Relaxed);
-                std::thread::sleep(std::time::Duration::from_secs(10));
-                let b = progress.load(std::sync::atomic::Ordering::Relaxed);
-                panic!("deadlock: writer commits stuck at {a} -> {b} over 10 s (of 6000)");
+    // A deadlock is no progress at all, not a slow run: a loaded CI runner
+    // can take well over 30 s for these 9,000 operations. Fail only when
+    // neither the writers nor the drainer complete anything for 20 s.
+    let mut finished = 0;
+    let mut last = progress.load(std::sync::atomic::Ordering::Relaxed);
+    while finished < 3 {
+        match done_rx.recv_timeout(std::time::Duration::from_secs(20)) {
+            Ok(who) => {
+                eprintln!("{who} finished");
+                finished += 1;
             }
-        };
-        eprintln!("{who} finished");
+            Err(_) => {
+                let now = progress.load(std::sync::atomic::Ordering::Relaxed);
+                assert!(
+                    now > last,
+                    "deadlock: no writer commit or drain completed in 20 s \
+                     ({now} of 9000 operations done)"
+                );
+                last = now;
+            }
+        }
     }
 }
 
