@@ -68,6 +68,37 @@ impl Drop for TestHnswLayoutGuard {
     }
 }
 
+#[cfg(test)]
+std::thread_local! {
+    static TEST_LEVEL_RNG: std::cell::RefCell<Option<rand::rngs::StdRng>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// Test-only thread-local guard that makes `get_random_level` draw from a
+/// seeded RNG, so graph shapes (and the regressions that depend on them)
+/// replay deterministically.
+#[cfg(test)]
+pub(crate) struct TestHnswLevelSeedGuard {
+    prev: Option<rand::rngs::StdRng>,
+}
+
+#[cfg(test)]
+impl TestHnswLevelSeedGuard {
+    pub(crate) fn set(seed: u64) -> Self {
+        use rand::SeedableRng;
+        let prev =
+            TEST_LEVEL_RNG.with(|c| c.replace(Some(rand::rngs::StdRng::seed_from_u64(seed))));
+        Self { prev }
+    }
+}
+
+#[cfg(test)]
+impl Drop for TestHnswLevelSeedGuard {
+    fn drop(&mut self) {
+        TEST_LEVEL_RNG.with(|c| *c.borrow_mut() = self.prev.take());
+    }
+}
+
 pub(crate) const HNSW_DEFAULT_PENDING_CAP: u32 = 512;
 pub(crate) const HNSW_MAX_PENDING_CAP: u32 = 4096;
 
@@ -298,9 +329,22 @@ impl HnswIndexManifest {
         Ok(self.layout_version == HNSW_LAYOUT_V2)
     }
 
+    /// A uniform draw in `[0, 1)`; from the seeded test RNG when a
+    /// `TestHnswLevelSeedGuard` is active on this thread.
+    fn uniform_level_draw() -> f64 {
+        #[cfg(test)]
+        {
+            let seeded =
+                TEST_LEVEL_RNG.with(|c| c.borrow_mut().as_mut().map(|rng| rng.gen_range(0.0..1.0)));
+            if let Some(u) = seeded {
+                return u;
+            }
+        }
+        rand::thread_rng().gen_range(0.0..1.0)
+    }
+
     pub(crate) fn get_random_level(&self) -> i64 {
-        let mut rng = rand::thread_rng();
-        let uniform_num: f64 = rng.gen_range(0.0..1.0);
+        let uniform_num = Self::uniform_level_draw();
         let r = -uniform_num.ln() * self.level_multiplier;
         // the level is the largest integer smaller than r
         -(r.floor() as i64)
@@ -326,6 +370,8 @@ mod deferred_invariant_tests;
 mod deferred_review_tests;
 #[cfg(test)]
 mod deferred_tests;
+#[cfg(test)]
+mod removal_reachability_tests;
 pub(crate) mod kernels;
 pub(crate) mod layout_v2;
 mod repair;

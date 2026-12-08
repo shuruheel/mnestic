@@ -873,23 +873,16 @@ impl SessionTx<'_> {
                     ) {
                         Ok(plan) => plan,
                         Err(err) => match repair::repair_limit_reason(&err) {
-                            Some(reason) => {
-                                repair::emit_repair_fallback(
-                                    &orig_table.name,
-                                    "removal",
-                                    layer,
-                                    reason,
-                                );
-                                self.hnsw_plan_reconnect_fallback_v2(
-                                    &compound_key,
-                                    layer,
-                                    &out_rec,
-                                    &rev_raw,
-                                    orig_table,
-                                    idx_table,
-                                    vec_cache,
-                                )?
-                            }
+                            Some(_) => self.hnsw_plan_remove_connect_or_fallback_v2(
+                                &compound_key,
+                                layer,
+                                &out_rec,
+                                &rev_raw,
+                                manifest,
+                                orig_table,
+                                idx_table,
+                                vec_cache,
+                            )?,
                             None => return Err(err),
                         },
                     }
@@ -907,23 +900,16 @@ impl SessionTx<'_> {
                 ) {
                     Ok(plan) => plan,
                     Err(err) => match repair::repair_limit_reason(&err) {
-                        Some(reason) => {
-                            repair::emit_repair_fallback(
-                                &orig_table.name,
-                                "removal",
-                                layer,
-                                reason,
-                            );
-                            self.hnsw_plan_reconnect_fallback_v2(
-                                &compound_key,
-                                layer,
-                                &out_rec,
-                                &rev_raw,
-                                orig_table,
-                                idx_table,
-                                vec_cache,
-                            )?
-                        }
+                        Some(_) => self.hnsw_plan_remove_connect_or_fallback_v2(
+                            &compound_key,
+                            layer,
+                            &out_rec,
+                            &rev_raw,
+                            manifest,
+                            orig_table,
+                            idx_table,
+                            vec_cache,
+                        )?,
                         None => return Err(err),
                     },
                 }
@@ -995,6 +981,53 @@ impl SessionTx<'_> {
                     let rev_del =
                         layout_v2::encode_rev_key_raw(idx_table.id, layer, &node_bytes, u_bytes);
                     self.idx_del(idx_table, &rev_del)?;
+                }
+            }
+
+            // 3b. Connectivity-plan edges from vertices that do not link to the
+            //     removed vertex (`hnsw_plan_remove_connect_v2`), in canonical
+            //     ascending `key_bytes` order.
+            let mut other_sources: Vec<(Vec<u8>, Vec<(Vec<u8>, u16, f64)>)> =
+                bypasses_by_src.into_iter().collect();
+            other_sources.sort_by(|a, b| a.0.cmp(&b.0));
+            for (u_bytes, bypasses) in other_sources {
+                if u_bytes == node_bytes {
+                    bail!("HNSW v2 internal error: removal plan links from the removed vertex");
+                }
+                let u_out_key = layout_v2::encode_out_key_raw(idx_table.id, layer, &u_bytes);
+                let Some(val_bytes) = self.idx_get(idx_table, &u_out_key)? else {
+                    bail!("HNSW v2 internal error: removal plan links from a missing vertex");
+                };
+                let mut u_rec = V2VertexRecord::decode(&val_bytes)?;
+                let mut added_any = false;
+                for (v_bytes, v_tlen, dist) in bypasses {
+                    if u_rec.find_entry(&v_bytes).is_none() {
+                        u_rec.entries.push(V2NeighbourEntry {
+                            dist,
+                            tuple_key_len: v_tlen,
+                            key_bytes: v_bytes.clone(),
+                        });
+                        let rev_add =
+                            layout_v2::encode_rev_key_raw(idx_table.id, layer, &v_bytes, &u_bytes);
+                        self.idx_put(idx_table, &rev_add, &[])?;
+                        added_any = true;
+                    }
+                }
+                if !added_any {
+                    continue;
+                }
+                if u_rec.entries.len() > cap {
+                    bail!(
+                        "HNSW v2 internal error: removal connectivity produced degree {} > cap {}",
+                        u_rec.entries.len(),
+                        cap
+                    );
+                }
+                u_rec.sort_entries();
+                u_rec.clear_diverse_prefix();
+                self.idx_put(idx_table, &u_out_key, &u_rec.encode()?)?;
+                if let Some(touched) = touched_neighbours.as_deref_mut() {
+                    touched.insert(layout_v2::decode_compound_key(&u_bytes, key_len)?);
                 }
             }
 
