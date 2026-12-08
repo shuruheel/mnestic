@@ -7,7 +7,7 @@ provenance and licensing.
 
 Vector indexes that stay whole, and say so when they are not. An HNSW index
 can now defer graph maintenance for new rows, which makes a single-row insert
-of a new key about 9× cheaper at 40,000 rows and 31× at 400,000, while every
+of a new key about 10× cheaper at 40,000 rows and 49× at 400,000, while every
 committed row stays visible to the next search. `::hnsw verify` checks an
 index for damage without changing it, and damaged index bytes now fail an
 operation with an error instead of panicking the process. Inserts, deletes and
@@ -24,17 +24,18 @@ loses a race with a concurrent writer fails with one retryable code,
 
 | Measurement | Before | After |
 |---|---:|---:|
-| Single-row insert of a new key, 40k rows, p50 (synchronous → deferred) | 2.68 ms | 0.31 ms |
-| Single-row insert of a new key, 400k rows, p50 (synchronous → deferred) | 15.5 ms | 0.50 ms |
-| Single-row replace of an indexed row, 400k rows, p50 (synchronous → deferred) | 18.0 ms | 2.88 ms |
+| Single-row insert of a new key, 40k rows, p50 (synchronous → deferred) | 2.43 ms | 0.25 ms |
+| Single-row insert of a new key, 400k rows, p50 (synchronous → deferred) | 22.9 ms | 0.47 ms |
+| Single-row replace of an indexed row, 400k rows, p50 (synchronous → deferred) | 24.8 ms | 5.26 ms |
 | Single-row removals that cut rows off layer 0, 69,000-removal sweep (v2, `m` 2–4) | 8 | 0 |
 | Recall@10 at `ef: 64`, parallel bulk build, rows in cluster order | 0.806 | 0.943 |
 
 The latency rows are `examples/hnsw_deferred_latency.rs` (release build,
 RocksDB, 384-dim clustered vectors, Cosine, `m: 16`, `ef_construction: 50`,
-`pending_cap: 512`, 1,000 back-to-back single-row scripts per phase, the
-background drain running, load average 2.8–5.6 on a shared machine). Deletes
-cost the same either way. The recall row is `hnsw_ab` with `order=sorted`
+`pending_cap: 512`, 1,000 back-to-back single-row scripts per phase with the
+synchronous and deferred relations alternating, the background drain running,
+each run started with the 1-minute load average below 3; 40k is the median of
+3 runs, 400k one run). Deletes cost the same either way. The recall row is `hnsw_ab` with `order=sorted`
 (100,000 clustered 384-dim vectors, `ef_construction: 50`, RocksDB, 8 builds
 over 2 seeds); with rows in random order recall is unchanged.
 
@@ -98,9 +99,12 @@ No storage version change; existing databases open without migration.
   written in the same transaction as the row, and are folded into the graph
   later. Every search reads the pending list exactly, so a committed row is
   found by the next search (read-your-writes, inside a transaction too). On
-  the lead table's workload, a new-key insert drops from 2.68 to 0.31 ms (p50,
-  40k rows) and from 15.5 to 0.50 ms (400k); replacing a row's vectors from
-  3.36 to 1.07 ms and from 18.0 to 2.88 ms. Under a sustained 20 writes/s with
+  the lead table's workload, a new-key insert drops from 2.43 to 0.25 ms (p50,
+  40k rows) and from 22.9 to 0.47 ms (400k); replacing a row's vectors from
+  3.56 to 1.07 ms and from 24.8 to 5.26 ms. Query p99 under 20 writes/s rose
+  1.10× at 400k (1.20× with the pending list full); scanning a full default
+  pending list adds 0.06 ms to a 384-dim search and 0.89 ms at 1,536 dims;
+  recall@10 stays within the run-to-run noise of synchronous builds. Under a sustained 20 writes/s with
   the background drain running, the slowest write at 400k rows was 19.9 ms and
   the drain kept the list at about one row; a synchronous drain folded 618
   rows/s at 40k and 88 rows/s at 400k.
@@ -373,11 +377,15 @@ No storage version change; existing databases open without migration.
 
 ### Known limitations
 
-- **Deferred maintenance:** its write latency is measured (above); query
-  latency with a full pending list under writes, and recall against
-  synchronous maintenance, are not yet
-  (`docs/specs/hnsw-deferred-maintenance.md` §9). It stays opt-in. Only
-  inserts are deferred. An explicit `drain_hnsw_pending` can wait for the
+- **Deferred maintenance** stays opt-in. Its gate passes on the engine's own
+  benchmarks (`docs/specs/hnsw-deferred-maintenance.md` §9.2); the reference
+  benchmark waits for this release. Only inserts are deferred. Writes paced
+  with idle time between them cost about 0.6 ms each at 40k rows (a relation
+  with no index costs 0.53 ms the same way: a woken thread runs on cold
+  caches). A writer that writes back-to-back to one relation while the
+  background worker drains it waits on the drain (p50 1.95 ms at 40k), so
+  deferral helps bursts and paced writers, not a writer that saturates one
+  relation. An explicit `drain_hnsw_pending` can wait for the
   worker's current round before it gets an index, and after
   `set_hnsw_deferred_upkeep(false)` returns, one sub-batch already running (at
   most 32 rows, about 20 ms) can still commit. The wasm32 caller-thread path
