@@ -1679,12 +1679,202 @@ impl SessionTx<'_> {
         Ok(selected)
     }
 
-    /// Orphan guard for insertion (0.19.2). Called when every neighbour of a
-    /// newly inserted vertex declined or pruned its link back on `layer`.
-    /// Tries the neighbours nearest first: one with spare degree simply takes
-    /// the link; a full one swaps out its farthest edge whose target keeps
-    /// another active in-edge, so its degree stays at `cap` and no other vertex
-    /// is orphaned in exchange. Returns whether a link was restored.
+    /// Layout v2 orphan guard for insertion. Called when every neighbour of a
+    /// newly inserted vertex `x` declined or pruned its link back on `layer`.
+    /// Gives `x` an in-link without making any other vertex unreachable:
+    ///
+    /// 1. a neighbour with spare degree takes the link, nearest first;
+    /// 2. else a full neighbour `n` swaps out its farthest edge `n -> y` that a
+    ///    detour replaces: `x -> y` (so `n -> x -> y`), or an edge `w -> y`
+    ///    from another out-neighbour of `n` or of `x`;
+    /// 3. else a bounded forward search from the neighbours over stored edges
+    ///    finds a vertex with spare degree, which takes the link.
+    ///
+    /// Through 0.21.0 step 2 swapped out any edge whose target kept another
+    /// in-edge, which is not reachability: the other in-edge could come from a
+    /// vertex only that edge reached. Returns whether a link was restored;
+    /// when none was, `x` stays without an in-link on `layer` (the caller
+    /// warns) and no existing path is lost.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn hnsw_restore_in_link_v2(
+        &mut self,
+        inserted_bytes: &[u8],
+        inserted_tlen: u16,
+        q: &Vector,
+        x_out: &[layout_v2::V2NeighbourEntry],
+        layer: i64,
+        cap: usize,
+        table: &RelationHandle,
+        orig: &RelationHandle,
+        cache: &mut VectorCache<'_, '_>,
+    ) -> Result<bool> {
+        let mut by_distance: Vec<&layout_v2::V2NeighbourEntry> = x_out.iter().collect();
+        by_distance.sort_by(|a, b| a.sort_key().cmp(&b.sort_key()));
+        let out_keys: Vec<Vec<u8>> = by_distance
+            .iter()
+            .map(|e| layout_v2::encode_out_key_raw(table.id, layer, &e.key_bytes))
+            .collect();
+        let mut recs = Vec::with_capacity(by_distance.len());
+        for opt_val in self.idx_multi_get(table, &out_keys)? {
+            let Some(val_bytes) = opt_val else {
+                bail!("corrupt HNSW v2 index: missing neighbour OUT record");
+            };
+            recs.push(layout_v2::V2VertexRecord::decode(&val_bytes)?);
+        }
+        if recs.iter().any(|r| r.find_entry(inserted_bytes).is_some()) {
+            return Ok(true);
+        }
+        // 1. Spare degree.
+        for (i, e) in by_distance.iter().enumerate() {
+            if recs[i].entries.len() < cap {
+                let rec = recs[i].clone();
+                self.v2_link_inserted(
+                    table,
+                    layer,
+                    &out_keys[i],
+                    &e.key_bytes,
+                    rec,
+                    None,
+                    e.dist,
+                    inserted_bytes,
+                    inserted_tlen,
+                )?;
+                return Ok(true);
+            }
+        }
+        // 2. Swap out an edge a detour replaces.
+        let x_targets: FxHashSet<&[u8]> = x_out.iter().map(|e| e.key_bytes.as_slice()).collect();
+        let mut rows_left = MAX_WITNESS_ROWS;
+        'neighbours: for (i, e) in by_distance.iter().enumerate() {
+            let n = e.key_bytes.as_slice();
+            for cand in recs[i].entries.iter().rev() {
+                let y = cand.key_bytes.as_slice();
+                let mut detour = x_targets.contains(y);
+                if !detour {
+                    let first_hops = recs[i]
+                        .entries
+                        .iter()
+                        .map(|w| w.key_bytes.as_slice())
+                        .chain(x_targets.iter().copied())
+                        .filter(|&w| w != y && w != n);
+                    for w in first_hops {
+                        if rows_left == 0 {
+                            break 'neighbours;
+                        }
+                        rows_left -= 1;
+                        let rev = layout_v2::encode_rev_key_raw(table.id, layer, y, w);
+                        if self.idx_exists(table, &rev)? {
+                            detour = true;
+                            break;
+                        }
+                    }
+                }
+                if detour {
+                    let y = y.to_vec();
+                    let rec = recs[i].clone();
+                    self.v2_link_inserted(
+                        table,
+                        layer,
+                        &out_keys[i],
+                        n,
+                        rec,
+                        Some(&y),
+                        e.dist,
+                        inserted_bytes,
+                        inserted_tlen,
+                    )?;
+                    return Ok(true);
+                }
+            }
+        }
+        // 3. A vertex with spare degree that the neighbours reach.
+        let mut rows_left = MAX_WITNESS_ROWS;
+        let mut seen: FxHashSet<Vec<u8>> =
+            by_distance.iter().map(|e| e.key_bytes.clone()).collect();
+        let mut queue: std::collections::VecDeque<(Vec<u8>, u16)> = recs
+            .iter()
+            .flat_map(|r| r.entries.iter())
+            .map(|e| (e.key_bytes.clone(), e.tuple_key_len))
+            .collect();
+        while let Some((z, z_tlen)) = queue.pop_front() {
+            if z.as_slice() == inserted_bytes || !seen.insert(z.clone()) {
+                continue;
+            }
+            if seen.len() > MAX_WITNESS_VERTICES || rows_left == 0 {
+                break;
+            }
+            rows_left -= 1;
+            let z_out_key = layout_v2::encode_out_key_raw(table.id, layer, &z);
+            let Some(val_bytes) = self.idx_get(table, &z_out_key)? else {
+                continue;
+            };
+            let rec = layout_v2::V2VertexRecord::decode(&val_bytes)?;
+            if rec.entries.len() < cap && rec.find_entry(inserted_bytes).is_none() {
+                // A relay whose vector cannot be read (a row removed earlier
+                // in this statement) is skipped.
+                if cache
+                    .ensure_raw_keys(&[(z.clone(), z_tlen)], orig, self)
+                    .is_ok()
+                {
+                    let dist = cache.dist(q, cache.get_raw_key(&z));
+                    self.v2_link_inserted(
+                        table,
+                        layer,
+                        &z_out_key,
+                        &z,
+                        rec,
+                        None,
+                        dist,
+                        inserted_bytes,
+                        inserted_tlen,
+                    )?;
+                    return Ok(true);
+                }
+            }
+            queue.extend(
+                rec.entries
+                    .iter()
+                    .map(|e| (e.key_bytes.clone(), e.tuple_key_len)),
+            );
+        }
+        Ok(false)
+    }
+
+    /// Link `src -> inserted` in `src`'s `OUT` record `rec` (at `out_key`),
+    /// first removing `src -> drop` when given, and update `REV`.
+    #[allow(clippy::too_many_arguments)]
+    fn v2_link_inserted(
+        &mut self,
+        table: &RelationHandle,
+        layer: i64,
+        out_key: &[u8],
+        src: &[u8],
+        mut rec: layout_v2::V2VertexRecord,
+        drop: Option<&[u8]>,
+        dist: f64,
+        inserted_bytes: &[u8],
+        inserted_tlen: u16,
+    ) -> Result<()> {
+        if let Some(y) = drop {
+            rec.remove_entry(y);
+            let old_rev = layout_v2::encode_rev_key_raw(table.id, layer, y, src);
+            self.idx_del(table, &old_rev)?;
+        }
+        rec.insert_non_shrinking(dist, inserted_tlen, inserted_bytes.to_vec());
+        rec.clear_diverse_prefix();
+        self.idx_put(table, out_key, &rec.encode()?)?;
+        let rev = layout_v2::encode_rev_key_raw(table.id, layer, inserted_bytes, src);
+        self.idx_put(table, &rev, &[])?;
+        Ok(())
+    }
+
+    /// Orphan guard for insertion on layout v1 (0.19.2). Called when every
+    /// neighbour of a newly inserted vertex declined or pruned its link back
+    /// on `layer`. Tries the neighbours nearest first: one with spare degree
+    /// simply takes the link; a full one swaps out its farthest edge whose
+    /// target keeps another active in-edge, so its degree stays at `cap` and
+    /// no other vertex is orphaned in exchange. Returns whether a link was
+    /// restored.
     pub(super) fn hnsw_restore_in_link(
         &mut self,
         inserted: &CompoundKey,
@@ -1692,69 +1882,7 @@ impl SessionTx<'_> {
         layer: i64,
         cap: usize,
         table: &RelationHandle,
-        is_v2: bool,
     ) -> Result<bool> {
-        if is_v2 {
-            let (inserted_bytes, inserted_tlen) = layout_v2::encode_compound_key(inserted)?;
-            let key_len = inserted.0.len();
-            for (n, dist) in neighbours {
-                let (n_bytes, _) = layout_v2::encode_compound_key(n)?;
-                let out_key = layout_v2::encode_out_key_raw(table.id, layer, &n_bytes);
-                let Some(val_bytes) = self.idx_get(table, &out_key)? else {
-                    bail!("corrupt HNSW v2 index: missing neighbour OUT record");
-                };
-                let mut rec = layout_v2::V2VertexRecord::decode(&val_bytes)?;
-                if rec.find_entry(&inserted_bytes).is_some() {
-                    return Ok(true);
-                }
-                if rec.entries.len() < cap {
-                    rec.insert_non_shrinking(*dist, inserted_tlen, inserted_bytes.clone());
-                    rec.clear_diverse_prefix();
-                    let encoded = rec.encode()?;
-                    self.idx_put(table, &out_key, &encoded)?;
-                    let rev_key = layout_v2::encode_rev_key_raw(
-                        table.id,
-                        layer,
-                        &inserted_bytes,
-                        &n_bytes,
-                    );
-                    self.idx_put(table, &rev_key, &[])?;
-                    return Ok(true);
-                }
-                // `rec.entries` is sorted ascending by `(dist, key_bytes)`, so
-                // iterating in reverse checks farthest neighbours first.
-                let mut swap_target: Option<Vec<u8>> = None;
-                for entry in rec.entries.iter().rev() {
-                    if entry.key_bytes == inserted_bytes {
-                        continue;
-                    }
-                    let y = layout_v2::decode_compound_key(&entry.key_bytes, key_len)?;
-                    if self.has_other_live_in(table, layer, &y, &[n], true)? {
-                        swap_target = Some(entry.key_bytes.clone());
-                        break;
-                    }
-                }
-                if let Some(y_bytes) = swap_target {
-                    rec.remove_entry(&y_bytes);
-                    rec.insert_non_shrinking(*dist, inserted_tlen, inserted_bytes.clone());
-                    rec.clear_diverse_prefix();
-                    let encoded = rec.encode()?;
-                    self.idx_put(table, &out_key, &encoded)?;
-                    let old_rev =
-                        layout_v2::encode_rev_key_raw(table.id, layer, &y_bytes, &n_bytes);
-                    self.idx_del(table, &old_rev)?;
-                    let new_rev = layout_v2::encode_rev_key_raw(
-                        table.id,
-                        layer,
-                        &inserted_bytes,
-                        &n_bytes,
-                    );
-                    self.idx_put(table, &new_rev, &[])?;
-                    return Ok(true);
-                }
-            }
-            return Ok(false);
-        }
         for (n, dist) in neighbours {
             let mut rows = usize::MAX;
             let outgoing = match self.repair_neighbours_with_budget(table, layer, n, &mut rows) {

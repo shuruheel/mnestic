@@ -1906,7 +1906,6 @@ impl SessionTx<'_> {
                         current_level,
                         m_max,
                         idx_table,
-                        false,
                     )?;
                 }
             }
