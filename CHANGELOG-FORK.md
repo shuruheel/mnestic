@@ -5,221 +5,195 @@ provenance and licensing.
 
 ## Unreleased
 
+Vector indexes that stay whole, and say so when they are not. An HNSW index
+can now defer graph maintenance for new rows, which makes a single-row insert
+of a new key about 10× cheaper at 40,000 rows and 49× at 400,000, while every
+committed row stays visible to the next search. `::hnsw verify` checks an
+index for damage without changing it, and damaged index bytes now fail an
+operation with an error instead of panicking the process. Inserts, deletes and
+bulk builds no longer leave rows that no search returns, and parallel bulk
+builds of ordered data search at least as well as serial ones. A write that
+loses a race with a concurrent writer fails with one retryable code,
+`tx::conflict`.
+
+```
+::hnsw create docs:vec { dim: 384, dtype: F32, fields: [v], distance: Cosine,
+                         m: 16, ef_construction: 50, deferred_maintenance: true }
+::hnsw verify docs:vec
+```
+
+| Measurement | Before | After |
+|---|---:|---:|
+| Single-row insert of a new key, 40k rows, p50 (synchronous → deferred) | 2.43 ms | 0.25 ms |
+| Single-row insert of a new key, 400k rows, p50 (synchronous → deferred) | 22.9 ms | 0.47 ms |
+| Single-row replace of an indexed row, 400k rows, p50 (synchronous → deferred) | 24.8 ms | 5.26 ms |
+| Single-row removals that cut rows off layer 0, 69,000-removal sweep (v2, `m` 2–4) | 8 | 0 |
+| Recall@10 at `ef: 64`, parallel bulk build, rows in cluster order | 0.806 | 0.943 |
+
+The latency rows are `examples/hnsw_deferred_latency.rs` (release build,
+RocksDB, 384-dim clustered vectors, Cosine, `m: 16`, `ef_construction: 50`,
+`pending_cap: 512`, 1,000 back-to-back single-row scripts per phase with the
+synchronous and deferred relations alternating, the background drain running,
+each run started with the 1-minute load average below 3; 40k is the median of
+3 runs, 400k one run). Deletes cost the same either way. The recall row is `hnsw_ab` with `order=sorted`
+(100,000 clustered 384-dim vectors, `ef_construction: 50`, RocksDB, 8 builds
+over 2 seeds); with rows in random order recall is unchanged.
+
+**Before upgrading:**
+
+- **An index created with `deferred_maintenance: true` cannot be opened by
+  0.21.0 or earlier.** It is stored as HNSW layout 3, which they refuse
+  ("unsupported HNSW layout version 3; upgrade mnestic"). Before going back to
+  0.21.0, drain (`drain_hnsw_pending(None)`) and drop every deferred index, or
+  recreate it without the option. Indexes created without it are stored
+  exactly as before.
+- **Write conflicts fail with a different error.** On RocksDB, a write that
+  loses a race with a concurrent writer used to fail with a raw `rocksdb::kBusy`
+  or `kTimedOut` status, or with a message saying the HNSW index was corrupt.
+  It now fails with `tx::conflict`. The same writes fail as before; code that
+  matched on the old text should check `cozo::is_tx_conflict(&err)` and retry.
+- **A damaged HNSW index returns an error instead of panicking.** Searches,
+  writes, drains, Datalog reads of the index relation and exports fail with
+  `hnsw::index_damaged`; a host that caught the panic now gets an `Err`.
+- **`::hnsw verify` may flag indexes that earlier releases built.** Its
+  reachability check follows layer-0 edges only, as search does once it
+  reaches layer 0, so `hnsw.unreachable` and the summary's `unreachable` count
+  rows that even an exhaustive search cannot return. Bulk builds, inserts and
+  deletes in 0.21.0 and earlier could leave such rows (see Fixed). `::reindex`
+  rebuilds the index with the fixed builder.
+
+No storage version change; existing databases open without migration.
+
 ### Added
 
 - **`::hnsw verify <relation>:<index>` checks a vector index for damage
-  without changing it** (#56). It reports what is wrong instead of stopping at
-  the first problem: one row per finding, with a stable code
+  without changing it** (#56). It reports everything it finds instead of
+  stopping at the first problem: one row per finding, with a stable code
   (`hnsw.missing_vertex`, `hnsw.dangling_neighbour`, `hnsw.layer_gap`,
   `hnsw.undecodable`, …), a severity, the layer and vertex concerned, a short
   explanation, and the recommended action (`reindex`, or `inspect` for records
   it does not recognise, which may come from a newer engine). A summary row
   comes first, with the index's size, its entry point, how many vertices
   search cannot reach, how many rows were checked, and the time taken; on a
-  healthy index it is the only row and reads `clean`. It finds the damage
-  behind "Cannot find compound key for HNSW" (cozodb/cozo#232), vectors that
-  bulk imports left out of the index or changed under it (cozodb/cozo#231),
-  broken reverse edges that make the next `:rm` fail or corrupt the graph,
-  unreadable records, a manifest that does not match the stored layout, and
-  records it does not recognise. `{ limit: N }` caps the findings returned
-  (default 100, at most 100,000; the summary still counts all of them, and its
-  recommended action accounts for the findings left out). The check runs on a
-  read snapshot, takes no write locks, works in read-only scripts, needs the
-  same access as reading the index, and stops with the usual error when the
-  query's time or memory budget runs out. Layout-1 indexes get a shorter check
-  and a note that `::reindex` upgrades them. From Rust,
-  `DbInstance::verify_hnsw_index` returns the same rows. Stale stored edge
-  distances are not detected yet.
+  healthy index it is the only row and reads `clean`.
+  - It finds the damage behind "Cannot find compound key for HNSW"
+    (cozodb/cozo#232), vectors that bulk imports left out of the index or
+    changed under it (cozodb/cozo#231), broken reverse edges that make the
+    next `:rm` fail or corrupt the graph, unreadable records, a manifest that
+    does not match the stored layout, and records it does not recognise.
+  - Reachability is a walk from the entry point over layer-0 edges only,
+    matching what search explores once it reaches layer 0.
+  - `{ limit: N }` caps the findings returned (default 100, at most 100,000).
+    The summary still counts all of them, and its recommended action accounts
+    for the findings left out.
+  - The check runs on a read snapshot, takes no write locks, works in
+    read-only scripts, needs the same access as reading the index, and stops
+    with the usual error when the query's time or memory budget runs out.
+  - Layout-1 indexes get a shorter check and a note that `::reindex` upgrades
+    them.
+  - From Rust, `DbInstance::verify_hnsw_index` returns the same rows.
 
 - **Deferred HNSW maintenance (opt-in, per index).** `::hnsw create rel:idx
   { …, deferred_maintenance: true }` makes inserting a row with a new key
   cheap: the row's vectors go into a small pending list inside the index,
   written in the same transaction as the row, and are folded into the graph
   later. Every search reads the pending list exactly, so a committed row is
-  found by the next search (read-your-writes, inside a transaction too).
-  - `pending_cap` (default 512, at most 4096) bounds the list. When it is
-    full, a write inserts into the graph synchronously, as without the
-    option; results never change, only the cost of that write.
-  - The list is folded into the graph in the background, by one worker
-    thread per database that starts the first time a deferred index has
-    pending rows and stops when the database is dropped. It works in short
+  found by the next search (read-your-writes, inside a transaction too). On
+  the lead table's workload, a new-key insert drops from 2.43 to 0.25 ms (p50,
+  40k rows) and from 22.9 to 0.47 ms (400k); replacing a row's vectors from
+  3.56 to 1.07 ms and from 24.8 to 5.26 ms. Query p99 under 20 writes/s rose
+  1.10× at 400k (1.20× with the pending list full); scanning a full default
+  pending list adds 0.06 ms to a 384-dim search and 0.89 ms at 1,536 dims;
+  recall@10 stays within the run-to-run noise of synchronous builds. Under a sustained 20 writes/s with
+  the background drain running, the slowest write at 400k rows was 19.9 ms and
+  the drain kept the list at about one row; a synchronous drain folded 618
+  rows/s at 40k and 88 rows/s at 400k.
+  - `pending_cap` (default 512, 1 to 4,096) bounds the list. When it is full,
+    a write inserts into the graph synchronously, as without the option;
+    results never change, only the cost of that write. Every search also
+    scores each pending row, so a larger cap costs search time. Giving
+    `pending_cap` without `deferred_maintenance: true` is an error.
+  - The list is folded into the graph in the background by one worker thread
+    per database, which starts the first time a deferred index has pending
+    rows and stops when the database is dropped. It works in short
     transactions (at most 32 rows, 16 on transaction-time relations, and
-    about 20 ms each), so a writer waits for at most one of them; a script
-    never pays for a drain. `Db::set_hnsw_deferred_upkeep(false)` turns it
-    off, and turning it back on resumes a drain it interrupted;
-    `Db::drain_hnsw_pending(max_rows)` drains synchronously on your
-    schedule, and the worker finishes whatever such a call leaves pending.
-    A drain that fails or panics is logged and backs that index off for
-    30 s; it never stops the worker or reaches a script. On wasm32, without threads, the
+    about 20 ms each), so a writer waits for at most one of them and a script
+    never pays for a drain. A sub-batch that loses a race with a writer ends
+    quietly and its rows stay pending; it recognises that case by the same
+    storage-status check as `tx::conflict`, not by the message text. A
+    drain that fails or panics is logged and backs that index off for 30 s;
+    it never stops the worker or reaches a script.
+  - `Db::set_hnsw_deferred_upkeep(false)` turns the worker off, and turning it
+    back on resumes a drain it interrupted. `Db::drain_hnsw_pending(max_rows)`
+    drains synchronously on your schedule and returns the number of rows it
+    folded in; the worker finishes whatever such a call leaves pending. Both
+    are on `DbInstance` too.
+  - Without a worker (wasm32, or a `Db` built with `Db::new` directly) the
     drain runs after scripts on the caller's thread once the list reaches
     half the cap.
   - Only inserts are deferred. Deleting a row that is in the graph, or a row
     leaving the index's `filter`, removes it synchronously (the cost of a
     delete today). Replacing a row's vectors removes the old vectors
-    synchronously and defers the new ones. Changing a row that is still
-    pending only rewrites its pending entry.
-  - `::indices` shows `deferred_maintenance` and `pending_cap`; `::reindex`
-    keeps both and empties the list. `::hnsw verify` checks the list too: a
+    synchronously and defers the new ones. Changing or deleting a row that
+    is still pending only rewrites or deletes its pending entry.
+  - `::indices` shows `deferred_maintenance` and `pending_cap` for every HNSW
+    index (`false` and `0` without the option); `::reindex` keeps both and
+    empties the list. `::hnsw verify` checks the list too: a
     row both in the graph and in the list, an entry that no longer matches
-    its row or whose row is gone, entries on an index without the option,
-    and more entries than the cap are reported (`hnsw.pending_*` codes), and
-    the summary counts `pending_records`. The option needs layout v2 and is
-    set at create time only.
+    its row or whose row is gone, entries on an index without the option, and
+    more entries than the cap are reported (`hnsw.pending_*` codes), and the
+    summary counts `pending_records`.
+  - The option needs layout v2 and is set at create time only.
 
-  **Downgrade:** a deferred index is stored as HNSW layout 3, which 0.21.0
-  and earlier refuse to open ("unsupported HNSW layout version 3"). Before
-  going back to 0.21.0, drain (`drain_hnsw_pending(None)`) and drop every
-  deferred index, or recreate it without `deferred_maintenance`.
+### Changed
+
+- **A write that loses a race with a concurrent writer fails with one
+  retryable code, `tx::conflict`, instead of a raw RocksDB status or a message
+  that says the index is corrupt.** On RocksDB, writers of one relation run
+  concurrently. When eight threads issued single-row `:put`/`:rm` scripts
+  against a relation with an HNSW index, about half failed with
+  `rocksdb::kBusy` (some with `kTimedOut`), and 1–2% failed with "corrupt HNSW
+  v2 index: missing predecessor OUT record for REV", "missing OUT record on
+  layer 0", "missing forward edge for REV", "Cannot find compound key for
+  HNSW v2" or "Indexed vector not found". All of them rolled back cleanly and
+  the index still verified: reads inside a write transaction see the latest
+  committed data (only its writes are checked against its snapshot), so index
+  maintenance could see another transaction's commit halfway.
+  - Single and imperative scripts, multi-statement and governed transactions,
+    system ops, `import_relations`, `import_relations_with_history`,
+    `import_from_backup` and `drain_hnsw_pending` now report such a failure as
+    `TxConflict` (code `tx::conflict`, "transaction conflict with a concurrent
+    writer; retry (cause)").
+  - That covers RocksDB `Busy` (validation or deadlock, not `kLockLimit`),
+    `TimedOut` and `TryAgain`; the same statuses from the `newrocksdb`
+    backend; TiKV write conflicts, deadlocks, key errors TiKV marks retryable
+    and unresolved locks (not an undetermined commit); and an index record
+    that points at a missing one when another transaction committed while
+    this one ran. With no other commit in that time, a missing record is
+    damage and keeps its own message.
+  - Only the error changes: the same writes fail as before. The cause is kept
+    as text; the original error value is not, so match on the code, not on
+    the cause.
+  - **Retry the whole script or transaction on `tx::conflict`; the engine
+    does not, since a script can have side effects.** Bound the retries: in a
+    busy database (any other commit, including background HNSW upkeep,
+    counts), real index damage met by a multi-statement or governed
+    transaction is also reported as `tx::conflict`, with the damage in the
+    cause; if it repeats, run `::hnsw verify`.
+  - From Rust, `cozo::is_tx_conflict(&err)` checks for it and
+    `cozo::TX_CONFLICT_CODE` names the code. The Python binding reports it as
+    `kind == "conflict"`, `retryable == True`, `maybe_committed == False`, and
+    `run_governed` tries the function up to `max_attempts` times (default 3)
+    within its `timeout`.
+  - Measured (`tests/write_conflict_errors.rs`, 8 threads × 200 ops, 256 keys,
+    debug build): HNSW synchronous 717–757 `kBusy` and 16–34 "corrupt" per run
+    before, all `tx::conflict` after (about 38 of them half-seen commits);
+    deferred maintenance 88–294 and 6–14 before, all `tx::conflict` after;
+    FTS-only and no-index relations 11–27 `kBusy` before, all `tx::conflict`
+    after; transaction-time relations, whose index maintenance is serialized,
+    none either way. Every HNSW index verifies after each run.
 
 ### Fixed
-
-- **Deleting or replacing a row could leave other rows that no search
-  returns (layout v2).** When the path-preserving repair of a removed vertex
-  could not fit its bypass edges under the degree cap, the removal fell back
-  to one replacement edge per in-neighbour and a `hnsw.repair_fallback`
-  warning. At a vertex bridging two clusters that cut the far cluster off the
-  entry point, so an exhaustive search (`k` and `ef` above the row count)
-  missed committed rows until `::reindex`. Found by a randomized fuzz of
-  deferred maintenance (`m: 3`, `ef_construction: 8`: one removal left 6 to
-  10 rows unreachable in 30 of 40 replays); it was not specific to deferred
-  maintenance. The exact plan was the problem more often than the cap: it
-  prunes its bypasses by distance alone, so they piled up on one in-neighbour
-  while others had room. A removal that hits a repair limit now first tries a
-  degree-aware plan: it links the strongly connected components of the
-  removed vertex's neighbours in a cycle and reaches every remaining
-  out-neighbour component from a vertex with spare degree, nearest first,
-  searching a bounded distance beyond the neighbourhood when no neighbour has
-  room. It only adds edges within the cap, so every path between surviving
-  vertices survives. Over 69,000 single-row deletes and replaces on small
-  random and clustered data at `m` 2 to 4 (plain and transaction-time
-  relations), 8 removals had left rows unreachable on layer 0 (4 in 1,448 on
-  clustered 2-d data at `m: 2`) and removal fallbacks fell from 70 to 8, none
-  of them on layer 0; afterwards none did. The one-edge fallback remains for
-  when the bounded search finds no vertex with spare degree. Single-row
-  synchronous delete latency is unchanged within noise (`hnsw_deferred_latency`,
-  RocksDB, 40,000 384-dim rows, `m: 16`: median p50 of five runs 0.96 ms
-  before and after, on a heavily loaded host). Layout 1 removals and
-  insertion fallbacks, which can still cut reachability at very small `m`,
-  are unchanged. `runtime/hnsw/repair.rs` (`hnsw_plan_remove_connect_v2`);
-  guarded by
-  `hnsw::removal_reachability_tests::removal_never_disconnects_layer0_seeded`
-  and `delete_heavy_churn_keeps_every_row_reachable`.
-
-- **Inserting a row could leave other rows that no search returns (layout
-  v2).** When every neighbour of a new vertex was at the degree cap and
-  declined its link back, the insertion's orphan guard made a full neighbour
-  swap out its farthest edge whose target "kept another in-edge". That
-  in-edge could come from a vertex only the swapped-out edge reached, so a
-  whole loop of rows could drop off layer 0 and out of exhaustive search
-  until `::reindex`. On small random and clustered data (plain and
-  transaction-time relations, `m` 2 to 4), 17 of about 236,000 inserts
-  (counting the insert half of replaces) did this, all at `m: 2`: about 1 in
-  4,600 there. The layout v2 guard
-  now swaps out only an edge a detour replaces (the new vertex's own link
-  to the target, or a link to it from another out-neighbour of either
-  vertex), and otherwise links the new vertex from the first vertex with
-  spare degree a bounded forward search from its neighbours reaches. If
-  that finds nothing either, the new vertex stays without an in-link on that
-  layer and the insert emits a `hnsw.repair_fallback` warning; no existing
-  path is lost. Afterwards the same runs showed no insert or removal that
-  cut layer 0. Single-row synchronous insert latency is unchanged within
-  noise (`hnsw_deferred_latency`, RocksDB, 40,000 384-dim rows, `m: 16`,
-  four rounds running the two builds side by side: p50 4.20 ms before,
-  4.30 ms after, round differences of both signs within ±0.31 ms). The
-  orphan guard runs only when every neighbour declined, which `m: 16`
-  almost never meets. Layout 1 keeps the old swap.
-  `runtime/hnsw/repair.rs` (`hnsw_restore_in_link_v2`); guarded by
-  `hnsw::removal_reachability_tests::insert_never_disconnects_layer0_seeded`.
-
-- **`::hnsw verify` under-reported unreachable rows.** Its reachability walk
-  from the entry point also followed upper-layer edges, but search explores
-  only layer-0 edges once it reaches layer 0, so rows that only an upper-layer
-  edge led to were reported reachable. The walk now uses layer 0 only, as the
-  verification spec describes; the removal failure above was invisible to it
-  in most runs.
-
-- **Damaged HNSW index bytes panicked searches and writes instead of
-  failing them.** The memcmp key decoder panics on malformed bytes, and every
-  ordinary reader of an HNSW index decoded stored bytes with it unchecked.
-  These readers were search (plain, filtered and hybrid), `:put` and `:rm`
-  maintenance, the deferred drain, a Datalog read of the index relation, and
-  export. `::hnsw verify` had already been fixed (D17, D18), but the
-  operations it diagnoses had not. On the integrity corpus
-  (`runtime/hnsw/verify/corpus/panics.rs`: 22 damage classes, 17 operations,
-  mem, SQLite and RocksDB), 16 classes panicked at least one operation (69
-  operation × class cells) on both layouts. The damage included a neighbour
-  entry with a damaged field/sub-index suffix or tuple key, a truncated `REV`
-  key, an `OUT`, `REV`, `PENDING` or canary entry-point key whose value bytes
-  do not decode, and damaged v1 edge keys. Stored bytes are now checked with
-  `memcmp::checked_key_value_len` where they enter decoding: the `layout_v2`
-  key and entry decoders, `decode_edge_destination`, the search's batched
-  neighbour fetch (once per vertex fetched), and the v1-shaped read view. That
-  view now also serves layout-v1 index relations, so v1 reads and exports are
-  checked as well. The v1 entry-point and self-row scans are checked too.
-  Each of these operations now fails with `hnsw::index_damaged`:
-  `HNSW index pts:idx is damaged: undecodable …`, with the help text "run
-  `::hnsw verify pts:idx` to list the damage, then `::reindex pts`".
-  Healthy indexes behave as before, and `::reindex` still heals every class.
-  Search pays for one check per neighbour vector it fetches. On 40,000
-  random 384-dim vectors (RocksDB, `m: 16`, `k: 10`, `ef: 64`), a query
-  fetches about 1,955 vectors, and the check plus the checked field/sub-index
-  decode add about 17 ns each, so about 33 µs per query, or 0.6% of the
-  5.5 ms p50. Wall-clock A/B runs with identical results (p50 5.39 ms before,
-  5.64 ms after; medians of 9 rounds) stayed inside the noise of the loaded
-  host. `runtime/hnsw/damage.rs`; guarded by
-  `hnsw::verify::corpus::panics`.
-
-- **A write that loses a race with a concurrent writer now fails with one
-  retryable code, `tx::conflict`, instead of a raw RocksDB status or a
-  message that says the index is corrupt.** On RocksDB, writers of one
-  relation run concurrently. When eight threads issued single-row
-  `:put`/`:rm` scripts against a relation with an HNSW index, about half
-  failed with `rocksdb::kBusy` (some with `kTimedOut`), and 1–2% failed with
-  "corrupt HNSW v2 index: missing predecessor OUT record for REV", "missing
-  OUT record on layer 0", "missing forward edge for REV", "Cannot find
-  compound key for HNSW v2" or "Indexed vector not found". All of them rolled
-  back cleanly and the index still verified: reads inside a write
-  transaction see the latest committed data (only its writes are checked
-  against its snapshot), so index maintenance could see another
-  transaction's commit halfway.
-
-  Single and imperative scripts, multi-statement and governed transactions,
-  system ops, `import_relations`, `import_relations_with_history`,
-  `import_from_backup` and `drain_hnsw_pending` now report such a failure as
-  `TxConflict` (code `tx::conflict`, "transaction conflict with a concurrent
-  writer; retry (cause)"). That covers RocksDB `Busy` (validation or
-  deadlock, not `kLockLimit`), `TimedOut` and `TryAgain`; the same statuses
-  from the `newrocksdb` backend; TiKV write conflicts, deadlocks, key errors
-  TiKV marks retryable and unresolved locks (not an undetermined commit);
-  and an index record that points at a missing one when another transaction
-  committed while this one ran. With no other commit in that time, a missing
-  record is damage and keeps its own message. The cause is kept as text: the
-  original error value is not, so match on the code, not on the cause.
-
-  **Callers should retry the whole script or transaction on
-  `tx::conflict`; the engine does not, since a script can have side
-  effects.** Bound the retries: in a busy database (any other commit,
-  including background HNSW upkeep, counts), real index damage met by a
-  multi-statement or governed transaction is also reported as
-  `tx::conflict`, with the damage in the cause; if it repeats, run
-  `::hnsw verify`. From Rust, `cozo::is_tx_conflict(&err)` checks for it and
-  `cozo::TX_CONFLICT_CODE` names the code. The Python binding reports it as
-  `kind == "conflict"`, `retryable == True`, `maybe_committed == False`, and
-  `run_governed` retries it at most `max_attempts` times (default 3) within
-  its `timeout`. The deferred-HNSW drain decides which errors end a
-  sub-batch quietly by the same storage-status check instead of looking for
-  "conflict" or "timed out" in the message. Only the error changes: the
-  same writes fail as before.
-
-  Measured (`tests/write_conflict_errors.rs`, 8 threads × 200 ops, 256 keys,
-  debug build): HNSW synchronous 717–757 `kBusy` and 16–34 "corrupt" per run
-  before, all `tx::conflict` after (about 38 of them half-seen commits);
-  deferred maintenance 88–294 and 6–14 before, all `tx::conflict` after;
-  FTS-only and no-index relations 11–27 `kBusy` before, all `tx::conflict`
-  after; transaction-time relations, whose index maintenance is serialized,
-  none either way. Every HNSW index verifies after each run.
-  `docs/specs/write-transaction-snapshot-reads.md` (draft) proposes making
-  write-transaction reads consistent, which removes the half-seen commits.
 
 - **A bulk-built HNSW index could leave rows that no search returns.**
   `::hnsw create` over existing rows, `::reindex`, and the transaction-time
@@ -230,62 +204,208 @@ provenance and licensing.
   was the one that could lose rows. Both layouts were affected. On 48 random
   8-dim vectors, layer-0 vertices were unreachable from the entry point after
   ~5% of builds at `m: 4` and ~65% at `m: 2`; parallel builds were worse at
-  every `m` (55 of 200 builds of 2,000 vectors at `m: 16` and 8 threads). The
-  builder now removes a rejected link only while a 2-hop detour or another
-  link into its target survives, and a final pass links any vertex that is
-  unreachable from the entry point, or cannot reach it, through a
-  cap-respecting edge. In the tests (random vectors at `m` 2 to 16, serial and
-  parallel, both layouts; identical vectors at `m: 16`) layer 0 of every bulk
-  build came out strongly connected, so a search with `ef` at least the row
-  count returned every row. It is not a guarantee: a saturated structure with
-  no detours (e.g. a complete bipartite block at the degree cap) would defeat
-  the pass. On `hnsw_ab` (100,000 clustered 384-dim vectors,
-  `ef_construction: 50`, RocksDB, mean of 4 runs over 2 seeds): `m: 16` build 6.40 s → 6.75 s (+5.5%, 0.08 s of it
-  the connectivity pass), recall@10 unchanged within noise; `m: 4` build
-  3.44 s → 3.79 s, recall@10 at `ef: 128` 0.573 → 0.626. Upper-layer
-  repairs often fail at `m: 2` (degree cap 2) and over many identical
-  vectors; that costs descent quality, not layer-0 reachability. A tail that
-  cannot take a link is skipped for the rest of its layer, vertices that
-  cannot reach the entry point are handled per strongly connected component
-  (sinks first), and each layer costs time in proportion to its own vertices,
-  so the pass stays linear when repairs fail en masse (random vectors at
-  `m: 2`: 0.26 s of repair for 160,000 vectors against 6.8 s of insertion).
-  `runtime/hnsw_build.rs`; guarded by
-  `hnsw_build::tests::bulk_build_is_strongly_connected_at_small_m`,
-  `hnsw_build::tests::repair_work_is_linear` and
-  `hnsw::verify::tests::bulk_build_reaches_every_row_at_small_m`.
+  every `m` (55 of 200 builds of 2,000 vectors at `m: 16` and 8 threads).
+  - The builder now removes a rejected link only while a 2-hop detour or
+    another link into its target survives, and a final pass links any vertex
+    that is unreachable from the entry point, or cannot reach it, through a
+    cap-respecting edge. In the tests (random vectors at `m` 2 to 16, serial
+    and parallel, both layouts; identical vectors at `m: 16`) layer 0 of every
+    bulk build came out strongly connected, so a search with `ef` at least the
+    row count returned every row.
+  - It is not a guarantee: a saturated structure with no detours (e.g. a
+    complete bipartite block at the degree cap) would defeat the pass.
+    Upper-layer repairs often fail at `m: 2` (degree cap 2) and over many
+    identical vectors; that costs descent quality, not layer-0 reachability.
+  - Cost, on `hnsw_ab` (100,000 clustered 384-dim vectors, `ef_construction:
+    50`, RocksDB, mean of 4 runs over 2 seeds): `m: 16` build 6.40 s → 6.75 s
+    (+5.5%, 0.08 s of it the connectivity pass), recall@10 unchanged within
+    noise; `m: 4` build 3.44 s → 3.79 s, recall@10 at `ef: 128` 0.573 → 0.626.
+    The pass stays linear when repairs fail en masse (random vectors at
+    `m: 2`: 0.26 s of repair for 160,000 vectors against 6.8 s of insertion):
+    a tail that cannot take a link is skipped for the rest of its layer,
+    vertices that cannot reach the entry point are handled per strongly
+    connected component (sinks first), and each layer costs time in
+    proportion to its own vertices.
+  - `runtime/hnsw_build.rs`; guarded by
+    `hnsw_build::tests::bulk_build_is_strongly_connected_at_small_m`,
+    `hnsw_build::tests::repair_work_is_linear` and
+    `hnsw::verify::tests::bulk_build_reaches_every_row_at_small_m`.
 
 - **Parallel HNSW bulk builds searched worse than serial ones on ordered
   data.** When keys follow position (time-ordered or pre-sorted rows), the
   flat builder's workers insert spatial neighbours at the same moment, and
-  two things went wrong that a serial build never meets. A worker writes a
-  node's links top layer first, so another worker's descent (a beam of 1)
-  could land on a node still being inserted, find nothing below it, and
-  link its own node at the edge of the inserted region: on 5,050 points on
-  a line (`x = key`, `m: 16`, `ef_construction: 50`) a k = 1 self-search at
-  `ef: 80` missed rows in 9 of 240 builds on 12 threads (495 rows), with or
-  without 12 extra busy loops, against 0 of 240 serially. Searches above
-  layer 0 now skip nodes still being inserted: 0 of 240, and 0 in 600 more
-  builds with stalls injected after taking a node, before its search, or
-  between choosing and writing its links. And a node joins the graph only
-  once its links are written, so concurrent inserts could not find each
-  other and each linked to older, farther nodes. Each worker now announces the node it is
-  inserting, and a node also links to the announced ones that the
-  neighbour selection keeps, on top of the links it selected from its
-  search. On `hnsw_ab` with keys running cluster by cluster (`order=sorted`;
-  100,000 clustered 384-dim vectors, `m: 16`, `ef_construction: 50`,
-  RocksDB, 8 builds over 2 seeds), recall@10 went from 0.667 / 0.760 /
-  0.806 / 0.834 at `ef` 16 / 32 / 64 / 128 (a serial build: 0.692 / 0.779 /
-  0.823 / 0.840) to 0.763 / 0.889 / 0.943 / 0.966, for a longer build there
-  (median 6.41 s → 7.45 s, +16%: the extra links). With rows in random order
-  recall is unchanged within noise (0.787 / 0.908 / 0.970 / 0.989 before,
-  0.787 / 0.914 / 0.974 / 0.989 after) and so is build time (median of 8 at
-  load 3-6 on 12 cores: 7.66 s → 7.44 s). `runtime/hnsw_build.rs`; guarded by
-  `hnsw_build::tests::descent_skips_nodes_still_being_inserted`,
-  `hnsw_build::tests::parallel_build_of_a_line_finds_every_point` and
-  `hnsw_build::tests::insertion_links_to_a_concurrent_peer`;
-  `probe_ordered_build_quality` measures it, and `hnsw_ab` takes
-  `order=sorted`.
+  two things went wrong that a serial build never meets.
+  - A worker writes a node's links top layer first, so another worker's
+    descent (a beam of 1) could land on a node still being inserted, find
+    nothing below it, and link its own node at the edge of the inserted
+    region. On 5,050 points on a line (`x = key`, `m: 16`,
+    `ef_construction: 50`), a k = 1 self-search at `ef: 80` missed rows in 9
+    of 240 builds on 12 threads (495 rows), with or without 12 extra busy
+    loops, against 0 of 240 serially. Searches above layer 0 now skip nodes
+    still being inserted: 0 of 240, and 0 in 600 more builds with stalls
+    injected after taking a node, before its search, or between choosing and
+    writing its links.
+  - A node joined the graph only once its links were written, so concurrent
+    inserts could not find each other and each linked to older, farther
+    nodes. Each worker now announces the node it is inserting, and a node
+    also links to the announced ones that the neighbour selection keeps, on
+    top of the links it selected from its search.
+  - On `hnsw_ab` with keys running cluster by cluster (`order=sorted`;
+    100,000 clustered 384-dim vectors, `m: 16`, `ef_construction: 50`,
+    RocksDB, 8 builds over 2 seeds), recall@10 went from 0.667 / 0.760 /
+    0.806 / 0.834 at `ef` 16 / 32 / 64 / 128 (a serial build: 0.692 / 0.779
+    / 0.823 / 0.840) to 0.763 / 0.889 / 0.943 / 0.966. The build takes longer
+    there: median 6.41 s → 7.45 s (+16%, measured at a higher host load; the
+    extra links cost about 4% in memory-only runs). With rows in random order
+    recall is unchanged within noise (0.787 / 0.908 / 0.970 / 0.989 before,
+    0.787 / 0.914 / 0.974 / 0.989 after) and so is build time (median of 8
+    at load 3–6 on 12 cores: 7.66 s → 7.44 s).
+  - `runtime/hnsw_build.rs`; guarded by
+    `hnsw_build::tests::descent_skips_nodes_still_being_inserted`,
+    `hnsw_build::tests::parallel_build_of_a_line_finds_every_point` and
+    `hnsw_build::tests::insertion_links_to_a_concurrent_peer`;
+    `probe_ordered_build_quality` measures it, and `hnsw_ab` takes
+    `order=sorted`.
+
+- **Deleting or replacing a row could leave other rows that no search
+  returns (layout v2).** When the path-preserving repair of a removed vertex
+  could not fit its bypass edges under the degree cap, the removal fell back
+  to one replacement edge per in-neighbour and a `hnsw.repair_fallback`
+  warning. At a vertex bridging two clusters that cut the far cluster off the
+  entry point, so an exhaustive search (`k` and `ef` above the row count)
+  missed committed rows until `::reindex`. Over 69,000 single-row deletes and
+  replaces on small random and clustered data at `m` 2 to 4 (plain and
+  transaction-time relations), 8 removals left rows unreachable on layer 0 (4
+  in 1,448 on clustered 2-d data at `m: 2`), and in a randomized fuzz (`m: 3`,
+  `ef_construction: 8`) one removal left 6 to 10 rows unreachable in 30 of 40
+  replays.
+  - The exact plan was the problem more often than the cap: it prunes its
+    bypasses by distance alone, so they piled up on one in-neighbour while
+    others had room. A removal that hits a repair limit now first tries a
+    degree-aware plan: it links the strongly connected components of the
+    removed vertex's neighbours in a cycle and reaches every remaining
+    out-neighbour component from a vertex with spare degree, nearest first,
+    searching a bounded distance beyond the neighbourhood when no neighbour
+    has room. It only adds edges within the cap, so every path between
+    surviving vertices survives.
+  - Afterwards no removal in the same runs left a row unreachable, and
+    removal fallbacks fell from 70 to 8, none of them on layer 0. The
+    one-edge fallback remains for when the bounded search finds no vertex
+    with spare degree.
+  - Single-row synchronous delete latency is unchanged within noise
+    (`hnsw_deferred_latency`, RocksDB, 40,000 384-dim rows, `m: 16`: median
+    p50 of five runs 0.96 ms before and after, on a heavily loaded host).
+  - `runtime/hnsw/repair.rs` (`hnsw_plan_remove_connect_v2`); guarded by
+    `hnsw::removal_reachability_tests::removal_never_disconnects_layer0_seeded`
+    and `delete_heavy_churn_keeps_every_row_reachable`.
+
+- **Inserting a row could leave other rows that no search returns (layout
+  v2).** When every neighbour of a new vertex was at the degree cap and
+  declined its link back, the insertion's orphan guard made a full neighbour
+  swap out its farthest edge whose target "kept another in-edge". That
+  in-edge could come from a vertex only the swapped-out edge reached, so a
+  whole loop of rows could drop off layer 0 and out of exhaustive search
+  until `::reindex`. On small random and clustered data (plain and
+  transaction-time relations, `m` 2 to 4), 17 of about 236,000 inserts
+  (counting the insert half of replaces) did this, all at `m: 2`: about 1 in
+  4,600 there.
+  - The guard now swaps out only an edge a detour replaces (the new vertex's
+    own link to the target, or a link to it from another out-neighbour of
+    either vertex), and otherwise links the new vertex from the first vertex
+    with spare degree that a bounded forward search from its neighbours
+    reaches. If that finds nothing either, the new vertex stays without an
+    in-link on that layer and the insert emits a `hnsw.repair_fallback`
+    warning; no existing path is lost. Afterwards the same runs showed no
+    insert or removal that cut layer 0.
+  - Single-row synchronous insert latency is unchanged within noise
+    (`hnsw_deferred_latency`, RocksDB, 40,000 384-dim rows, `m: 16`, four
+    rounds running the two builds side by side: p50 4.20 ms before, 4.30 ms
+    after, round differences of both signs within ±0.31 ms). The guard runs
+    only when every neighbour declined, which `m: 16` almost never meets.
+  - `runtime/hnsw/repair.rs` (`hnsw_restore_in_link_v2`); guarded by
+    `hnsw::removal_reachability_tests::insert_never_disconnects_layer0_seeded`.
+
+- **Damaged HNSW index bytes panicked searches and writes instead of
+  failing them.** The memcmp key decoder panics on malformed bytes, and every
+  ordinary reader of an HNSW index decoded stored bytes with it unchecked:
+  search (plain, filtered and hybrid), `:put` and `:rm` maintenance, the
+  deferred drain, a Datalog read of the index relation, and export. On the
+  integrity corpus (22 damage classes, 17 operations, mem, SQLite and
+  RocksDB), 16 classes panicked at least one operation (69 operation × class
+  cells) on both layouts. The damage included a neighbour entry with a
+  damaged field/sub-index suffix or tuple key, a truncated `REV` key, an
+  `OUT`, `REV`, `PENDING` or canary entry-point key whose value bytes do not
+  decode, and damaged v1 edge keys.
+  - Each of these operations now fails with `hnsw::index_damaged`:
+    `HNSW index pts:idx is damaged: undecodable …`, with the help text "run
+    `::hnsw verify pts:idx` to list the damage, then `::reindex pts` to
+    rebuild the index". Healthy indexes behave as before, and `::reindex`
+    still heals every class.
+  - Stored bytes are checked with `memcmp::checked_key_value_len` where they
+    enter decoding: the `layout_v2` key and entry decoders,
+    `decode_edge_destination`, the search's batched neighbour fetch (once per
+    vertex fetched), and the v1-shaped read view. That view now also serves
+    layout-v1 index relations, so v1 reads and exports are checked as well.
+    The v1 entry-point and self-row scans are checked too.
+  - Search pays for one check per neighbour vector it fetches. On 40,000
+    random 384-dim vectors (RocksDB, `m: 16`, `k: 10`, `ef: 64`), a query
+    fetches about 1,955 vectors, and the check plus the checked
+    field/sub-index decode add about 17 ns each, so about 33 µs per query, or
+    0.6% of the 5.5 ms p50. Wall-clock A/B runs with identical results (p50
+    5.39 ms before, 5.64 ms after; medians of 9 rounds) stayed inside the
+    noise of the loaded host.
+  - `runtime/hnsw/damage.rs`; guarded by `hnsw::verify::corpus::panics`
+    (`runtime/hnsw/verify/corpus/panics.rs`).
+
+### API and compatibility
+
+- New public items: `cozo::TxConflict`, `cozo::is_tx_conflict` and
+  `cozo::TX_CONFLICT_CODE`; `verify_hnsw_index(relation, index, limit)`,
+  `drain_hnsw_pending(max_rows) -> Result<usize>` and
+  `set_hnsw_deferred_upkeep(on)` on `Db` and `DbInstance`.
+- `cozo::parse::sys::HnswIndexConfig` has two new public fields,
+  `deferred_maintenance: bool` and `pending_cap: u32` (0 when the option is
+  off), and `cozo::parse::sys::SysOp` a new variant, `VerifyVectorIndex`.
+  Code that builds the struct with a literal or matches `SysOp` exhaustively
+  must add them.
+- Python: `tx::conflict` arrives as `MnesticError` with `kind == "conflict"`
+  and `retryable == True`. `::hnsw verify` and `deferred_maintenance` work
+  through scripts; `drain_hnsw_pending` and `set_hnsw_deferred_upkeep` are
+  Rust-only.
+- No storage version change. Deferred indexes are stored as HNSW layout 3,
+  which 0.21.0 and earlier refuse; see Before upgrading.
+
+### Known limitations
+
+- **Deferred maintenance** stays opt-in. Its gate passes on the engine's own
+  benchmarks (`docs/specs/hnsw-deferred-maintenance.md` §9.2); the reference
+  benchmark waits for this release. Only inserts are deferred. Writes paced
+  with idle time between them cost about 0.6 ms each at 40k rows (a relation
+  with no index costs 0.53 ms the same way: a woken thread runs on cold
+  caches). A writer that writes back-to-back to one relation while the
+  background worker drains it waits on the drain (p50 1.95 ms at 40k), so
+  deferral helps bursts and paced writers, not a writer that saturates one
+  relation. An explicit `drain_hnsw_pending` can wait for the
+  worker's current round before it gets an index, and after
+  `set_hnsw_deferred_upkeep(false)` returns, one sub-batch already running (at
+  most 32 rows, about 20 ms) can still commit. The wasm32 caller-thread path
+  is compiled but not tested.
+- **`::hnsw verify`** does not detect stale stored edge distances. Its damage
+  corpus uses a plain relation with one vector column and no filter;
+  transaction-time relations, list-of-vector columns and filtered indexes are
+  covered only by healthy-index tests.
+- **Damaged bytes:** values that decode but have the wrong type (e.g. a
+  non-integer v1 layer) are not covered, and damaged keys in ordinary
+  (non-index) relations still panic the generic decoder.
+- **Reachability:** layout 1 removals and insertion fallbacks, which can
+  still cut reachability at very small `m`, are unchanged; `::reindex`
+  upgrades an index to v2. Parallel bulk builds cost one extra distance per
+  concurrent insert per layer, which grows with the thread count; not
+  measured above 12 cores.
+- **`tx::conflict`:** write-transaction reads still see other transactions'
+  commits halfway; the conflict is reported, not prevented.
+  `docs/specs/write-transaction-snapshot-reads.md` (draft) proposes making
+  write-transaction reads consistent, which removes the half-seen commits.
 
 ## 0.21.0 — 2026-12-06
 
