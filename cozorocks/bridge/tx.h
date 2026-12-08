@@ -57,13 +57,33 @@ struct TxBridge {
     }
 
     inline unique_ptr<IterBridge> iterator() const {
-        return make_unique<IterBridge>(&*tx);
+        auto it = make_unique<IterBridge>(&*tx);
+        it->bind_tx_snapshot = snapshot_reads;
+        return it;
     };
+
+    // Snapshot-consistent reads (mnestic fork): when on, every read through
+    // this transaction (get, exists, multi_get, iterators) is bound to the
+    // transaction's own snapshot, so it sees the snapshot plus its own
+    // writes instead of whatever other transactions committed since. The
+    // snapshot pointer is refreshed at every point it can change (start,
+    // set_snapshot, clear_snapshot), never kept across ClearSnapshot.
+    bool snapshot_reads = false;
+
+    inline void set_snapshot_reads(bool val) {
+        snapshot_reads = val;
+        refresh_read_snapshot();
+    }
+
+    inline void refresh_read_snapshot() {
+        r_opts->snapshot = (snapshot_reads && tx != nullptr) ? tx->GetSnapshot() : nullptr;
+    }
 
     inline void set_snapshot(bool val) {
         if (tx != nullptr) {
             if (val) {
                 tx->SetSnapshot();
+                refresh_read_snapshot();
             }
         } else if (o_tx_opts != nullptr) {
             o_tx_opts->set_snapshot = val;
@@ -74,6 +94,7 @@ struct TxBridge {
 
     inline void clear_snapshot() {
         tx->ClearSnapshot();
+        refresh_read_snapshot();
     }
 
     [[nodiscard]] inline DB *get_db() const {

@@ -380,7 +380,10 @@ impl Storage<'_> for RocksDbStorage {
         } else {
             RocksTxInner::Snap(self.db.snapshot_read())
         };
-        Ok(RocksDbTx { inner })
+        Ok(RocksDbTx {
+            inner,
+            reads_pinned: false,
+        })
     }
 
     fn set_durable_writes(&self, durable: bool) -> bool {
@@ -474,6 +477,9 @@ impl Drop for StagingSst {
 
 pub struct RocksDbTx {
     inner: RocksTxInner,
+    /// Reads are bound to the transaction's snapshot (mnestic fork,
+    /// `pin_reads_to_snapshot`).
+    reads_pinned: bool,
 }
 
 enum RocksTxInner {
@@ -571,10 +577,26 @@ impl<'s> StoreTx<'s> for RocksDbTx {
 
     fn read_skew_possible(&self) -> bool {
         match &self.inner {
-            // Write-transaction reads are not pinned to the snapshot (only
-            // writes are validated against it), so any commit since the
-            // begin may have been seen halfway.
-            RocksTxInner::Txn(_, db, begin_seq) => db.latest_sequence_number() != *begin_seq,
+            // Unpinned write-transaction reads see the latest commit (only
+            // writes are validated against the snapshot), so any commit
+            // since the begin may have been seen halfway. Pinned reads see
+            // the snapshot; after a transaction-time `clear_snapshot` they
+            // read the latest state inside the serialized commit section.
+            RocksTxInner::Txn(_, db, begin_seq) => {
+                !self.reads_pinned && db.latest_sequence_number() != *begin_seq
+            }
+            RocksTxInner::Snap(_) => false,
+        }
+    }
+
+    fn pin_reads_to_snapshot(&mut self) -> bool {
+        match &mut self.inner {
+            RocksTxInner::Txn(tx, ..) => {
+                tx.set_snapshot_reads(true);
+                self.reads_pinned = true;
+                true
+            }
+            // Already a snapshot reader.
             RocksTxInner::Snap(_) => false,
         }
     }
@@ -1181,6 +1203,52 @@ mod tests {
         assert!(open.read_skew_possible());
         assert!(!reader.read_skew_possible());
         assert!(!db.db.transact(true)?.read_skew_possible());
+        Ok(())
+    }
+
+    /// A write transaction with pinned reads sees its snapshot plus its own
+    /// writes, through point reads, `multi_get` and iterators alike, and the
+    /// latest state once `put_externally_serialized` clears the snapshot.
+    /// An unpinned one sees another transaction's later commit.
+    #[test]
+    fn pinned_write_transaction_reads_its_snapshot() -> Result<()> {
+        let (_dir, db) = setup_test_db()?;
+        let mut seed = db.db.transact(true)?;
+        seed.put(&mg_key(1), b"old")?;
+        seed.put(&mg_key(2), b"old")?;
+        seed.commit()?;
+
+        let mut pinned = db.db.transact(true)?;
+        assert!(pinned.pin_reads_to_snapshot());
+        let unpinned = db.db.transact(true)?;
+        pinned.put(&mg_key(3), b"mine")?;
+
+        let mut other = db.db.transact(true)?;
+        other.put(&mg_key(1), b"new")?;
+        other.del(&mg_key(2))?;
+        other.commit()?;
+
+        assert_eq!(pinned.get(&mg_key(1), false)?, Some(b"old".to_vec()));
+        assert_eq!(
+            pinned.multi_get(&[mg_key(1), mg_key(2), mg_key(3)], false)?,
+            vec![Some(b"old".to_vec()), Some(b"old".to_vec()), Some(b"mine".to_vec())]
+        );
+        let scanned: Vec<_> = pinned
+            .range_scan(&mg_key(0), &mg_key(10))
+            .map(|kv| kv.map(|(_, v)| v))
+            .collect::<Result<_>>()?;
+        assert_eq!(scanned, vec![b"old".to_vec(), b"old".to_vec(), b"mine".to_vec()]);
+        assert!(!pinned.read_skew_possible(), "pinned reads cannot mix states");
+        assert_eq!(unpinned.get(&mg_key(1), false)?, Some(b"new".to_vec()));
+        assert!(unpinned.read_skew_possible());
+
+        // The transaction-time commit section clears the snapshot; reads
+        // follow it to the latest state.
+        pinned.put_externally_serialized(&mg_key(4), b"hwm")?;
+        assert_eq!(pinned.get(&mg_key(1), false)?, Some(b"new".to_vec()));
+        assert_eq!(pinned.get(&mg_key(2), false)?, None);
+        assert_eq!(pinned.get(&mg_key(3), false)?, Some(b"mine".to_vec()));
+        pinned.commit()?;
         Ok(())
     }
 

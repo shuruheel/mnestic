@@ -103,6 +103,28 @@ provenance and licensing.
   `tx::conflict` after; transaction-time relations, whose commits are
   serialized, none either way.
 
+- **Writing scripts on RocksDB read one consistent state.** A single or
+  imperative script's write transaction now reads at its own snapshot (plus
+  its own writes) instead of whatever other transactions committed while it
+  ran, so HNSW and FTS maintenance never sees another commit halfway; a race
+  shows up when a write is validated, as `tx::conflict` caused by a RocksDB
+  conflict status. In the eight-writer workload above, script failures caused
+  by a half-seen commit went from 6–34 per run to 0, with the same number of
+  conflicts and successes as before. Writes are still validated against the
+  same snapshot, so a key a script writes reads the same as before;
+  read-your-own-writes holds; the transaction-time commit section still reads
+  the latest state after it clears the snapshot. No measurable cost: at
+  40,000 rows a single writer did 16,900 vs 16,700 puts/s without an index
+  and 377 vs 383 with HNSW (medians of 8 alternating release runs); eight
+  writers varied 2× between runs either way on a shared host. Multi-statement
+  and governed transactions, system ops and `import_relations` keep their
+  current reads, because their transaction opens before the relation
+  admission a statement waits on; they rely on the classification above.
+  `docs/specs/write-transaction-snapshot-reads.md` has the measurements and a
+  draft for extending it to them. New bridge calls
+  `TxBuilder::snapshot_reads` and `Tx::set_snapshot_reads` in
+  `mnestic-rocks`, which must be published before `mnestic`.
+
 - **A bulk-built HNSW index could leave rows that no search returns.**
   `::hnsw create` over existing rows, `::reindex`, and the transaction-time
   index build construct the graph with the flat in-RAM builder, whose

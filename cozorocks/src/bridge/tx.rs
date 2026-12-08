@@ -56,6 +56,16 @@ impl TxBuilder {
         self.inner.pin_mut().set_snapshot(val);
         self
     }
+    /// Bind every read of the transaction (point reads, `multi_get`,
+    /// iterators) to its snapshot (mnestic fork). Reads then see the
+    /// snapshot plus the transaction's own writes, never another
+    /// transaction's later commit. Has no effect while no snapshot is set,
+    /// and follows `clear_snapshot` (reads see the latest data afterwards).
+    #[inline]
+    pub fn snapshot_reads(mut self, val: bool) -> Self {
+        self.inner.pin_mut().set_snapshot_reads(val);
+        self
+    }
     #[inline]
     pub fn sync(mut self, val: bool) -> Self {
         set_w_opts_sync(self.inner.pin_mut().get_w_opts(), val);
@@ -102,6 +112,13 @@ impl Tx {
     #[inline]
     pub fn clear_snapshot(&mut self) {
         self.inner.pin_mut().clear_snapshot()
+    }
+    /// Turn snapshot-bound reads on or off for a started transaction
+    /// (mnestic fork); see [`TxBuilder::snapshot_reads`]. Iterators already
+    /// created keep the binding they started with.
+    #[inline]
+    pub fn set_snapshot_reads(&mut self, val: bool) {
+        self.inner.pin_mut().set_snapshot_reads(val)
     }
     #[inline]
     pub fn put(&self, key: &[u8], val: &[u8]) -> Result<(), RocksDbStatus> {

@@ -18,4 +18,5 @@ void TxBridge::start() {
         tx.reset(txn);
     }
     assert(tx);
+    refresh_read_snapshot();
 }

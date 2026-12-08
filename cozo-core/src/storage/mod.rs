@@ -156,6 +156,19 @@ pub trait StoreTx<'s>: Sync {
         false
     }
 
+    /// Bind every later read of this write transaction to its snapshot
+    /// (mnestic fork): reads see the state when it began plus its own
+    /// writes, never another transaction's later commit, so a conflict
+    /// surfaces when a write is validated instead of as an inconsistent
+    /// read. Returns whether the backend did so. Only call it on a
+    /// transaction opened after the script's relation admission, so the
+    /// snapshot postdates any exclusive index change it waited for. Default:
+    /// nothing to do (backends with serialized writers already read a
+    /// consistent state).
+    fn pin_reads_to_snapshot(&mut self) -> bool {
+        false
+    }
+
     /// Should return true if the engine supports parallel put, false otherwise.
     fn supports_par_put(&self) -> bool;
 

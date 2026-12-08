@@ -20,6 +20,9 @@ struct IterBridge {
     Slice lower_bound;
     Slice upper_bound;
     unique_ptr<ReadOptions> r_opts;
+    // Bind the iterator to the transaction's snapshot when it starts
+    // (mnestic fork, snapshot-consistent write-transaction reads).
+    bool bind_tx_snapshot = false;
 
     explicit IterBridge(Transaction *tx_) : db(nullptr), tx(tx_), iter(nullptr), lower_bound(),
                                                                      upper_bound(),
@@ -85,6 +88,9 @@ struct IterBridge {
 
     inline void start() {
         if (db == nullptr) {
+            if (bind_tx_snapshot) {
+                r_opts->snapshot = tx->GetSnapshot();
+            }
             iter.reset(tx->GetIterator(*r_opts));
         } else {
             iter.reset(db->NewIterator(*r_opts));

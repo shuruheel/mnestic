@@ -226,6 +226,7 @@ pub(crate) mod ffi {
         fn start(self: Pin<&mut TxBridge>);
         fn set_snapshot(self: Pin<&mut TxBridge>, val: bool);
         fn clear_snapshot(self: Pin<&mut TxBridge>);
+        fn set_snapshot_reads(self: Pin<&mut TxBridge>, val: bool);
         fn get(
             self: &TxBridge,
             key: &[u8],

@@ -284,7 +284,12 @@ impl<'s, S: Storage<'s>> Db<S> {
         let ret;
         {
             let mut tx = if is_write {
-                self.transact_write()?
+                let mut tx = self.transact_write()?;
+                // Opened after relation admission, so its snapshot is a
+                // consistent view to read from (mnestic fork, see
+                // `StoreTx::pin_reads_to_snapshot`).
+                tx.store_tx.pin_reads_to_snapshot();
+                tx
             } else {
                 self.transact()?
             };

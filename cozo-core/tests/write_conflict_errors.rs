@@ -269,24 +269,31 @@ fn assert_only_conflicts(c: &Counts) {
     assert_eq!(c.ok + c.conflict, THREADS * OPS_PER_THREAD);
 }
 
+/// Single scripts read their transaction's snapshot, so they never see a
+/// concurrent commit halfway: every conflict is a RocksDB conflict status.
+fn assert_script_conflicts(c: &Counts) {
+    assert_only_conflicts(c);
+    assert_eq!(c.conflict_half_seen, 0, "{:?}", c.samples);
+}
+
 #[test]
 fn plain_hnsw_sync() {
-    assert_only_conflicts(&workload(false, Index::HnswSync, Via::Script));
+    assert_script_conflicts(&workload(false, Index::HnswSync, Via::Script));
 }
 
 #[test]
 fn plain_hnsw_deferred() {
-    assert_only_conflicts(&workload(false, Index::HnswDeferred, Via::Script));
+    assert_script_conflicts(&workload(false, Index::HnswDeferred, Via::Script));
 }
 
 #[test]
 fn txtime_hnsw_sync() {
-    assert_only_conflicts(&workload(true, Index::HnswSync, Via::Script));
+    assert_script_conflicts(&workload(true, Index::HnswSync, Via::Script));
 }
 
 #[test]
 fn txtime_hnsw_deferred() {
-    assert_only_conflicts(&workload(true, Index::HnswDeferred, Via::Script));
+    assert_script_conflicts(&workload(true, Index::HnswDeferred, Via::Script));
 }
 
 #[test]
@@ -296,17 +303,17 @@ fn plain_hnsw_sync_multi_transaction() {
 
 #[test]
 fn plain_fts_only() {
-    assert_only_conflicts(&workload(false, Index::Fts, Via::Script));
+    assert_script_conflicts(&workload(false, Index::Fts, Via::Script));
 }
 
 #[test]
 fn plain_no_index() {
-    assert_only_conflicts(&workload(false, Index::None, Via::Script));
+    assert_script_conflicts(&workload(false, Index::None, Via::Script));
 }
 
 #[test]
 fn txtime_no_index() {
-    assert_only_conflicts(&workload(true, Index::None, Via::Script));
+    assert_script_conflicts(&workload(true, Index::None, Via::Script));
 }
 
 /// A storage conflict status surfaces as `tx::conflict` from a
