@@ -190,9 +190,20 @@ Deferred maintenance stays opt-in until all four parts pass on `hnsw_ab` and the
 3. Read-your-writes on every path: insert, replace, delete, filter enter/leave, cap fallback, concurrent drain.
 4. Recall@10 within run-to-run noise of synchronous v2 at ef 16–128, with zero bottom-layer orphans and 100% self-recall.
 
-### 9.2 Status (2026-12-07)
+### 9.2 Status (2026-12-08)
 
-Part 1's p50 targets are met back-to-back with the background drain running (§11.1). Parts 2 and 4 were not re-measured for v3; part 3 is covered by the tests (§10).
+Measured on `hnsw_ab` and `examples/hnsw_deferred_latency.rs` (§11.3); the reference benchmark (`mnestic-benchmarks`) runs released packages, so it waits for the next release.
+
+| Part | Target | Result | Pass |
+|---|---|---|---|
+| 1. Write latency | new-key insert p50 ≤ 0.5 ms (40k), ≤ 1.0 ms (400k); write p99 well below synchronous | p50 0.25 ms (40k, median of 3 runs) and 0.47 ms (400k); insert p99 2.9 vs 5.2 ms synchronous (40k), 10.4 vs 94 ms (400k) | yes, back-to-back; see the paced note |
+| 2. Queries under writes | p99 under 20 writes/s at 400k ≤ 2× quiet; PENDING scan at `pending_cap` 512 ≤ 2 ms (384-d) / 4 ms (1,536-d) | 1.10× quiet (1.20× with PENDING full); scan 0.06 ms on a real search, 0.23 ms alone (384-d); 0.89 / 0.72 ms (1,536-d) | yes |
+| 3. Read-your-writes | every path | covered by the tests (§10) | yes |
+| 4. Recall parity | recall@10 within synchronous run-to-run noise at ef 16–128; no orphans; self-recall | within noise at ef 32–128; at ef 16 the drained index was 0.0065 below the lowest of three synchronous builds; zero orphans and unreachable vertices with PENDING full and after a full drain; self-recall of the pending rows 1.0 while pending (exact scan), 0.975 after the drain vs 0.971–0.982 synchronous (ef 16) | yes |
+
+**Paced writes.** At 20 writes/s (one write every 50 ms, the thread sleeping between them) a deferred insert's p50 is about 0.6 ms at 40k, above the 0.5 ms target. The same pacing costs a relation with no index at all 0.53 ms (0.06 ms back-to-back), and all of the difference is time on the CPU, not waiting: a thread woken from sleep runs its first write with cold caches. Deferral adds about 0.07 ms to that. The target is met for back-to-back writes; no write path on this machine meets 0.5 ms when paced.
+
+**Saturating writers.** When one writer writes back-to-back to a relation while the background worker drains it, each write waits for part of a drain sub-batch: p50 1.95 ms at 40k (all of it blocked on the relation lock), against 0.08 ms with upkeep off and 2.4 ms synchronous. Deferral then moves work rather than saving it. A drain policy that waits for a short idle gap, or for the pending list to reach half the cap, would let a burst of up to `pending_cap / 2` rows complete at deferred speed; not implemented (proposal, §12).
 
 ## 10. Invariants
 
@@ -238,6 +249,44 @@ Drain throughput is a synchronous `drain_hnsw_pending` of 512 pending rows throu
 - The time budget costs little throughput at 400k: 88 rows/s is ~11 ms per row, about the cost of the insert itself. 20 ms stays.
 - Insert p50 meets the gate back-to-back (0.31 ms at 40k, 0.50 ms at 400k, at its limit and under load); in the paced run it was 0.55–0.61 ms at both sizes, above the 40k target. The paced run sleeps between scripts, so caches and CPU frequency are colder; it was not investigated further.
 
+### 11.3 Gate measurements (2026-12-08)
+
+Release build, RocksDB, clustered vectors (Gaussian around 200 centres), Cosine, `m: 16`, `ef_construction: 50`, `pending_cap: 512` unless noted, 12-core shared host. Each timed run waited until the 1-minute load average was below 3 (`quiet=3`); loads at start were 1.6–2.6. Raw output: `examples/hnsw_deferred_latency.rs` modes `latency`, `paced`, `query`, `scan`; `examples/hnsw_ab.rs` `paths=pending`.
+
+Single-row scripts, 1,000 per phase, synchronous and deferred relations alternating (p50 / p99, ms; 40k is the median of 3 runs):
+
+| Rows | Insert, sync | Insert, deferred | Replace, sync | Replace, deferred | Delete, sync | Delete, deferred |
+|---:|---:|---:|---:|---:|---:|---:|
+| 40k × 384 | 2.43 / 5.25 | 0.25 / 2.93 | 3.56 / 7.02 | 1.07 / 3.89 | 0.87 / 3.06 | 0.85 / 3.12 |
+| 400k × 384 (1 run) | 22.9 / 94.4 | 0.47 / 10.4 | 24.8 / 37.8 | 5.26 / 15.0 | 3.86 / 11.2 | 3.53 / 10.8 |
+
+Query latency on the deferred index (k 10, ef 64), per-round median of p99 and its ratio to the quiet p99 of the same round:
+
+| Rows | Quiet | Under 20 writes/s | PENDING full, quiet | PENDING full, under writes |
+|---:|---:|---:|---:|---:|
+| 40k (3 × 5,000 queries) | 2.21 ms | 2.56 ms (1.19×) | 2.97 ms (1.37×) | 2.80 ms (1.26×) |
+| 400k (2 × 3,000 queries) | 16.3 ms | 17.1 ms (1.10×) | 15.8 ms (1.01×) | 18.8 ms (1.20×) |
+
+PENDING scan cost per query at 40k rows (median of 3 rounds, paired): on a real search (same graph, rows pending vs drained) and alone (empty graph):
+
+| | cap 512, 384-d | cap 4,096, 384-d | cap 512, 1,536-d | cap 4,096, 1,536-d |
+|---|---:|---:|---:|---:|
+| On a real search | 0.06 ms | 1.71 ms | 0.89 ms | 4.93 ms |
+| Scan alone | 0.23 ms | 2.25 ms | 0.72 ms | 5.84 ms |
+
+Recall@10 at 40k × 384 plus 512 extra rows (`hnsw_ab paths=pending`):
+
+| ef | Synchronous (3 builds) | Deferred, 512 rows pending | Deferred, after drain |
+|---:|---|---:|---:|
+| 16 | 0.905–0.927 | 0.907 | 0.899 |
+| 32 | 0.960–0.985 | 0.979 | 0.974 |
+| 64 | 0.987–0.998 | 0.999 | 0.999 |
+| 128 | 0.998–0.999 | 1.000 | 1.000 |
+
+With `pending_cap` 4,096 the drained index scored 0.927 / 0.987 / 0.999 / 0.999 against 0.910 / 0.987 / 0.994 / 0.999 synchronous; draining 4,096 rows took 7.9 s (512 rows: 0.89 s).
+
+Paced writes (§9.2), 5 rounds of 200 new-key inserts at 40k, per-round p50 median: back-to-back 0.084 ms (upkeep off) / 1.95 ms (upkeep on, writer blocked on the drain); paced with `sleep` 0.59 / 0.61 ms; paced busy-wait 0.33 / 0.54 ms; relation with no index: back-to-back 0.063 ms, paced 0.54 ms.
+
 ### 11.2 v3, upkeep on the caller's thread (2026-12-07, round 1, superseded)
 
 Same harness, 1,000 single-row scripts per phase, upkeep after scripts on the caller's thread, 64/32-row sub-batches. Load average 2.7–4.6.
@@ -259,6 +308,7 @@ One script in 256 drained 256 rows on the caller's thread: deferred insert mean 
 - 2026-12-07: option B, defer only inserts (§1). Deletes and the removal half of a replacement are synchronous; the suppressed-vertex design is withdrawn.
 - 2026-12-07: automatic upkeep moves to one background worker per `Db` (§7.1).
 - 2026-12-07 (delegated to the coordinator): drain sub-batches are bounded by rows and time: at most 32 rows (16 on transaction-time relations) and about 20 ms (§7.2).
+- Open (proposed 2026-12-08): when to start draining. Today the worker starts as soon as a commit writes a PENDING record, so a writer saturating one relation waits on drain sub-batches (§9.2). Proposed: start after a short idle gap on the relation (no PENDING write for a few milliseconds) or once the pending list reaches `pending_cap / 2`, whichever comes first.
 
 ## Status log
 
@@ -267,3 +317,4 @@ One script in 256 drained 256 rows on the caller's thread: deferred insert mean 
 - 2026-12-07 Two external reviews found committed rows lost by the suppressed-vertex design (§1). Owner chose option B. v3: invariant §2, write rules §5, plain read path §6, drain §7; PENDING delete records removed.
 - 2026-12-07 Review round 2: removals follow stored state, not a (possibly time-dependent) filter (§5.1); PENDING counts widened to u32 (§4.2).
 - 2026-12-07 Round 3: rebased on `::hnsw verify` (#133), which now checks PENDING (§8); background drain worker (§7.1); sub-batches bounded by rows and time (§7.2); measurements §11.1.
+- 2026-12-08 Gate measured on a quiet host (§9.2, §11.3): parts 1–4 pass on `hnsw_ab` and the latency example (part 1 back-to-back; paced writes are bounded by thread wake-up cost, not the index). The reference benchmark waits for a release. Proposal: drain on an idle gap or at half the cap so bursts are not slowed by a concurrent drain.

@@ -15,10 +15,30 @@
 //   paths=inc,tt,bulk which paths to run (`tt` alone is the product's shape:
 //                     run it at dim=1536 with stmt=100)
 //   queries=200       recall queries; 0 skips recall
+//   deferred=true     build every index with `deferred_maintenance: true`
+//   pending_cap=N     the deferred indexes' `pending_cap` (default 512)
 //   order=random      key order of the rows: `random` (centres drawn per row)
 //                     or `sorted` (keys run cluster by cluster, and by the
 //                     first coordinate within one, so the bulk build inserts
 //                     spatial neighbours one after another)
+//
+// `paths=pending` is the W4 recall-parity check (spec
+// `hnsw-deferred-maintenance.md` §9.1 part 4). It bulk-builds two indexes
+// over the same `n` rows, one synchronous and one deferred (`pending_cap`,
+// default 512), turns automatic upkeep off, then inserts the same
+// `pending_cap` new rows into both (`stmt` rows per statement): the
+// synchronous index links them into the graph, the deferred one keeps every
+// one of them in PENDING. It reports recall@10 against brute force over all
+// `n + pending_cap` rows for (a) the synchronous index, (b) the deferred
+// index with its PENDING list full, (c) the deferred index after a full
+// drain; `::hnsw verify` stats (orphans, unreachable, pending records) for
+// each; and self-recall of the rows that were pending (each queried with its
+// own vector, k 10, at ef 16, 64 and 128) before and after the drain. With
+// `sync2=true` it builds a second synchronous index the same way, (a2): the
+// gap between (a) and (a2) is the run-to-run noise of building the graph
+// (the bulk build is parallel and levels are unseeded), the yardstick for
+// (a) against (b) and (c). It ignores
+// `deferred=`.
 //
 // Data: `n` vectors drawn around 200 Gaussian centres, `n/10` replacements and
 // the queries from the same distribution; Cosine distance. Defaults match
@@ -280,6 +300,133 @@ fn recall(
     }
 }
 
+/// Self-recall of `rows`: the share found in the top 10 of a search for
+/// their own vector.
+fn self_recall(db: &DbInstance, rel: &str, rows: &[(i64, Vec<f32>)], ef: usize) -> f64 {
+    let mut hit = 0usize;
+    for (k, v) in rows {
+        let mut p = BTreeMap::new();
+        p.insert(
+            "q".to_string(),
+            DataValue::List(v.iter().map(|x| DataValue::from(*x as f64)).collect()),
+        );
+        let res = db
+            .run_script(
+                &format!("?[k] := ~{rel}:idx{{k | query: vec($q), k: {K}, ef: {ef}}}"),
+                p,
+                ScriptMutability::Immutable,
+            )
+            .unwrap();
+        if res.rows.iter().any(|r| r[0].get_int() == Some(*k)) {
+            hit += 1;
+        }
+    }
+    hit as f64 / rows.len().max(1) as f64
+}
+
+fn self_recall_line(db: &DbInstance, rel: &str, rows: &[(i64, Vec<f32>)], label: &str) {
+    let r: Vec<String> = [16usize, 64, 128]
+        .iter()
+        .map(|&ef| format!("ef{ef}={:.4}", self_recall(db, rel, rows, ef)))
+        .collect();
+    println!("{label} self_recall_new_rows {}", r.join(" "));
+}
+
+/// `::hnsw verify` summary: status, orphans, unreachable, pending records.
+fn verify_line(db: &DbInstance, rel: &str) -> String {
+    let res = db.verify_hnsw_index(rel, "idx", Some(10)).unwrap();
+    let col = res.headers.iter().position(|h| h == "stats").unwrap();
+    match &res.rows[0][col] {
+        DataValue::Json(j) => {
+            let f = |name: &str| j.0.get(name).map_or("?".to_string(), |v| v.to_string());
+            format!(
+                "status={} orphans={} unreachable={} pending_records={} layer0_vertices={}",
+                f("status"),
+                f("orphans"),
+                f("unreachable"),
+                f("pending_records"),
+                f("layer0_vertices")
+            )
+        }
+        other => format!("{other:?}"),
+    }
+}
+
+/// `paths=pending`: recall of a synchronous index, a deferred index with a
+/// full PENDING list, and the same after a drain (see the header).
+#[allow(clippy::too_many_arguments)]
+fn pending_parity(
+    db: &DbInstance,
+    data: &[(i64, Vec<f32>)],
+    extra: &[(i64, Vec<f32>)],
+    queries: &[Vec<f32>],
+    dim: usize,
+    m: usize,
+    efc: usize,
+    cap: u32,
+    stmt: usize,
+    sync2: bool,
+) {
+    println!("loadavg at start: {}", loadavg());
+    let all: BTreeMap<i64, Vec<f32>> = data.iter().chain(extra).cloned().collect();
+    db.set_hnsw_deferred_upkeep(false);
+    let mut arms = vec![("psync", false), ("pdef", true)];
+    if sync2 {
+        arms.push(("psync2", false));
+    }
+    for (rel, deferred) in arms {
+        db.run_script(
+            &format!(":create {rel} {{k: Int => e: <F32; {dim}>}}"),
+            Default::default(),
+            ScriptMutability::Mutable,
+        )
+        .unwrap();
+        for chunk in data.chunks(1000) {
+            put(db, rel, chunk);
+        }
+        let t = Instant::now();
+        create_index(db, rel, dim, m, efc, deferred, deferred.then_some(cap));
+        println!("{rel} build_s={:.2}", t.elapsed().as_secs_f64());
+        let t = Instant::now();
+        for chunk in extra.chunks(stmt) {
+            put(db, rel, chunk);
+        }
+        println!(
+            "{rel} inserted {} new rows in {:.2} s",
+            extra.len(),
+            t.elapsed().as_secs_f64()
+        );
+    }
+    println!("(a) sync           {}", verify_line(db, "psync"));
+    recall(db, "psync", &all, queries, "(a) sync          ");
+    self_recall_line(db, "psync", extra, "(a) sync          ");
+    if sync2 {
+        println!("(a2) sync again    {}", verify_line(db, "psync2"));
+        recall(db, "psync2", &all, queries, "(a2) sync again   ");
+        self_recall_line(db, "psync2", extra, "(a2) sync again   ");
+    }
+    println!("(b) deferred_full  {}", verify_line(db, "pdef"));
+    recall(db, "pdef", &all, queries, "(b) deferred_full ");
+    self_recall_line(db, "pdef", extra, "(b) deferred_full ");
+    let t = Instant::now();
+    let drained = db.drain_hnsw_pending(None).unwrap();
+    println!(
+        "drained {drained} rows in {:.2} s",
+        t.elapsed().as_secs_f64()
+    );
+    println!("(c) drained        {}", verify_line(db, "pdef"));
+    recall(db, "pdef", &all, queries, "(c) drained       ");
+    self_recall_line(db, "pdef", extra, "(c) drained       ");
+    println!("loadavg at end: {}", loadavg());
+}
+
+fn loadavg() -> String {
+    std::fs::read_to_string("/proc/loadavg")
+        .unwrap_or_default()
+        .trim()
+        .to_string()
+}
+
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let (opts, pos): (Vec<&String>, Vec<&String>) = args.iter().partition(|a| a.contains('='));
@@ -349,6 +496,17 @@ fn main() {
         .map(|_| (rng.gen_range(0..n as i64), point(&mut rng)))
         .collect();
     let queries: Vec<Vec<f32>> = (0..n_queries).map(|_| point(&mut rng)).collect();
+    if paths.contains(&"pending") {
+        let cap = pending_cap.unwrap_or(512);
+        let extra: Vec<(i64, Vec<f32>)> = (0..cap as i64)
+            .map(|i| (n as i64 + i, point(&mut rng)))
+            .collect();
+        let dir = tempfile::tempdir().unwrap();
+        let db = DbInstance::new(engine, dir.path().join("db").to_str().unwrap(), "").unwrap();
+        let sync2 = opt("sync2").is_some_and(|s| s == "true" || s == "1");
+        pending_parity(&db, &data, &extra, &queries, dim, m, efc, cap, stmt, sync2);
+        return;
+    }
 
     let dir = tempfile::tempdir().unwrap();
     let db = DbInstance::new(engine, dir.path().join("db").to_str().unwrap(), "").unwrap();
