@@ -39,6 +39,16 @@
 //! unreturnable by any search, most often at small `m` and under parallel
 //! insertion.
 //!
+//! Parallel insertion has two hazards a serial build does not, both worst on
+//! ordered data (keys, and so insertion order, following position), where
+//! concurrent insertions are each other's nearest neighbours. A node joins
+//! the graph only once its links are written, so concurrent insertions
+//! cannot find each other: each worker announces the node it is inserting,
+//! and `add_peer_links` links a node to the announced ones it would have
+//! found. And a node writes its links top layer first, so a search can reach
+//! it on an upper layer while its lists below are still empty: searches above
+//! layer 0 skip nodes still being inserted (`search_level`).
+//!
 //! When shrinking prunes one direction of an edge, the incremental path keeps a
 //! tombstoned row. The bulk builder reconstructs those rows from the finished
 //! adjacency so removal can always find and delete both directions. Search
@@ -48,7 +58,7 @@
 //! cores; 1 = serial insertion in scan order, matching the old build).
 
 use std::cmp::{max, Reverse};
-use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
 use std::sync::{Mutex, RwLock};
 
 use miette::{bail, Result};
@@ -153,6 +163,8 @@ struct RepairScratch {
 }
 
 const UNSEEN: u32 = u32::MAX;
+/// An idle worker's in-flight slot (`build`).
+const NONE: u32 = u32::MAX;
 
 impl RepairScratch {
     fn new(n: usize) -> Self {
@@ -191,6 +203,8 @@ struct SearchBuffers {
     neigh: Vec<u32>,
     sel_candidates: PriorityQueue<u32, Reverse<OrderedFloat<f64>>>,
     sel_discarded: PriorityQueue<u32, Reverse<OrderedFloat<f64>>>,
+    /// peers that qualify as link candidates (`add_peer_links`)
+    peer_cands: Vec<(u32, f64)>,
     shrink: ShrinkScratch,
 }
 
@@ -242,8 +256,48 @@ pub(crate) struct FlatHnswBuilder {
     /// insertion (never above the true count) so a shrink can tell whether
     /// a link is its target's last way in. Not maintained by the repair pass.
     in_degree: Vec<Box<[AtomicU32]>>,
+    /// linked[i]: node i's insertion has written all of its links. Searches
+    /// above layer 0 skip nodes not yet linked (`search_level`).
+    linked: Vec<AtomicBool>,
     entry: RwLock<Option<(u32, i64)>>,
     metas: Vec<NodeMeta>,
+    /// Test hook: every `every`-th node's thread sleeps, as a descheduled
+    /// one would, at the given point of its insertion.
+    #[cfg(test)]
+    stall: Option<Stall>,
+    /// Test hook: build without peer links (`add_peer_links`), as before.
+    #[cfg(test)]
+    no_peers: bool,
+}
+
+#[cfg(test)]
+#[derive(Clone, Copy, Debug)]
+struct Stall {
+    every: u32,
+    pause: std::time::Duration,
+    at: StallAt,
+}
+
+#[cfg(test)]
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum StallAt {
+    /// After taking the node, before announcing it in flight (parallel only).
+    Ticket,
+    /// Before the search.
+    Search,
+    /// Between choosing its layer-0 links and writing them.
+    Link,
+}
+
+impl FlatHnswBuilder {
+    #[cfg(test)]
+    fn stall_at(&self, q: u32, at: StallAt) {
+        if let Some(s) = self.stall {
+            if s.at == at && q % s.every == 0 {
+                std::thread::sleep(s.pause);
+            }
+        }
+    }
 }
 
 #[inline]
@@ -270,8 +324,13 @@ impl FlatHnswBuilder {
             levels: vec![],
             towers: vec![],
             in_degree: vec![],
+            linked: vec![],
             entry: RwLock::new(None),
             metas: vec![],
+            #[cfg(test)]
+            stall: None,
+            #[cfg(test)]
+            no_peers: false,
         }
     }
 
@@ -311,14 +370,14 @@ impl FlatHnswBuilder {
         }
     }
 
-    /// Build the graph. `manifest.get_random_level()` semantics are preserved
-    /// by drawing each node's level up front from the same distribution.
-    pub(crate) fn build(mut self, manifest: &HnswIndexManifest, threads: usize) -> FlatHnswGraph {
+    /// Size the per-node state for nodes at `levels` and seed the graph
+    /// with node 0.
+    fn prepare(&mut self, levels: Vec<i64>) {
         let n = self.metas.len();
         if matches!(self.distance, HnswDistance::Cosine) {
             self.norms_sq = (0..n).map(|i| self.slab.self_dot(i, self.dim)).collect();
         }
-        self.levels = (0..n).map(|_| manifest.get_random_level()).collect();
+        self.levels = levels;
         self.towers = self
             .levels
             .iter()
@@ -329,9 +388,16 @@ impl FlatHnswBuilder {
             .iter()
             .map(|l| (0..=depth_of(*l)).map(|_| AtomicU32::new(0)).collect())
             .collect();
-
+        self.linked = (0..n).map(|i| AtomicBool::new(i == 0)).collect();
         // First node seeds the graph and the entry point, as in the serial path.
         *self.entry.write().unwrap() = Some((0, self.levels[0]));
+    }
+
+    /// Build the graph. `manifest.get_random_level()` semantics are preserved
+    /// by drawing each node's level up front from the same distribution.
+    pub(crate) fn build(mut self, manifest: &HnswIndexManifest, threads: usize) -> FlatHnswGraph {
+        let n = self.metas.len();
+        self.prepare((0..n).map(|_| manifest.get_random_level()).collect());
 
         if n > 1 {
             let threads = threads.max(1).min(n - 1);
@@ -339,19 +405,43 @@ impl FlatHnswBuilder {
             if threads == 1 {
                 let mut bufs = SearchBuffers::default();
                 for i in 1..n {
-                    self.insert(i as u32, &mut bufs);
+                    self.insert(i as u32, &[], &mut bufs);
                 }
             } else {
+                // in_flight[t]: the node worker `t` is inserting, or `NONE`.
+                let in_flight: Vec<AtomicU32> =
+                    (0..threads).map(|_| AtomicU32::new(NONE)).collect();
+                let this = &self;
                 std::thread::scope(|s| {
-                    for _ in 0..threads {
-                        s.spawn(|| {
+                    for t in 0..threads {
+                        let (counter, in_flight) = (&counter, &in_flight);
+                        s.spawn(move || {
                             let mut bufs = SearchBuffers::default();
+                            let mut peers = vec![];
                             loop {
                                 let i = counter.fetch_add(1, Ordering::Relaxed);
                                 if i >= n {
                                     break;
                                 }
-                                self.insert(i as u32, &mut bufs);
+                                #[cfg(test)]
+                                this.stall_at(i as u32, StallAt::Ticket);
+                                // SeqCst store-then-load on both sides: of two
+                                // overlapping insertions, at least one sees the
+                                // other in flight (the store-buffering pattern
+                                // SeqCst forbids). One that has already cleared
+                                // its slot has written all of its links.
+                                in_flight[t].store(i as u32, Ordering::SeqCst);
+                                peers.clear();
+                                peers.extend(
+                                    in_flight
+                                        .iter()
+                                        .enumerate()
+                                        .filter(|&(u, _)| u != t)
+                                        .map(|(_, slot)| slot.load(Ordering::SeqCst))
+                                        .filter(|&p| p != NONE),
+                                );
+                                this.insert(i as u32, &peers, &mut bufs);
+                                in_flight[t].store(NONE, Ordering::SeqCst);
                             }
                         });
                     }
@@ -395,8 +485,12 @@ impl FlatHnswBuilder {
         }
     }
 
-    /// Mirrors `hnsw_put_vector` for the fresh-build case.
-    fn insert(&self, q: u32, bufs: &mut SearchBuffers) {
+    /// Mirrors `hnsw_put_vector` for the fresh-build case. `peers`: nodes
+    /// other workers were inserting when this one started
+    /// (`add_peer_links`).
+    fn insert(&self, q: u32, peers: &[u32], bufs: &mut SearchBuffers) {
+        #[cfg(test)]
+        self.stall_at(q, StallAt::Search);
         let target_level = self.levels[q as usize];
         let (ep_id, ep_top) = self.entry.read().unwrap().expect("entry point must exist");
 
@@ -412,44 +506,49 @@ impl FlatHnswBuilder {
         for level in max(target_level, ep_top)..=0 {
             let m_max = if level == 0 { self.m_max0 } else { self.m_max };
             self.search_level(q, self.ef_construction, level, bufs);
-            let neighbours = self.select_heuristic(
+            let m = self.m_neighbours.min(m_max);
+            let mut neighbours = self.select_heuristic(
                 q,
-                self.m_neighbours.min(m_max),
+                m,
                 level,
                 self.extend_candidates,
+                &[],
                 &bufs.found,
                 &mut bufs.sel_candidates,
                 &mut bufs.sel_discarded,
                 &mut bufs.neigh,
             );
+            #[cfg(test)]
+            let peers = if self.no_peers { &[] } else { peers };
+            if !peers.is_empty() {
+                self.add_peer_links(q, m, level, peers, &mut neighbours, bufs);
+            }
+            #[cfg(test)]
+            if level == 0 {
+                self.stall_at(q, StallAt::Link);
+            }
             {
                 let mut tower = self.towers[q as usize].lock().unwrap();
                 let list = &mut tower[depth_of(level)];
-                if list.is_empty() {
-                    *list = neighbours.clone();
-                    for &(nb, _) in &neighbours {
+                // A concurrent insertion may already have back-linked into
+                // us; replacing the list would sever that edge (and, on
+                // chain-shaped data, break graph connectivity). Merge.
+                for &(nb, dist) in &neighbours {
+                    if !list.iter().any(|&(e, _)| e == nb) {
+                        list.push((nb, dist));
                         self.in_degree[nb as usize][depth_of(level)]
                             .fetch_add(1, Ordering::Relaxed);
                     }
-                } else {
-                    // A concurrent insertion has already back-linked into us;
-                    // replacing the list would sever that edge (and, on
-                    // chain-shaped data, break graph connectivity). Merge.
-                    for &(nb, dist) in &neighbours {
-                        if !list.iter().any(|&(e, _)| e == nb) {
-                            list.push((nb, dist));
-                            self.in_degree[nb as usize][depth_of(level)]
-                                .fetch_add(1, Ordering::Relaxed);
-                        }
-                    }
-                    if list.len() > m_max {
-                        *list = self.shrink_preserving_paths(
-                            list,
-                            m_max,
-                            depth_of(level),
-                            &mut bufs.shrink,
-                        );
-                    }
+                }
+                // Over the cap only with back-links or peer links (a
+                // selection alone never exceeds `m <= m_max`).
+                if list.len() > m_max {
+                    *list = self.shrink_preserving_paths(
+                        list,
+                        m_max,
+                        depth_of(level),
+                        &mut bufs.shrink,
+                    );
                 }
             }
             for &(nb, dist) in &neighbours {
@@ -478,6 +577,7 @@ impl FlatHnswBuilder {
             }
         }
 
+        self.linked[q as usize].store(true, Ordering::Release);
         if target_level < ep_top {
             let mut entry = self.entry.write().unwrap();
             match *entry {
@@ -489,6 +589,14 @@ impl FlatHnswBuilder {
 
     /// Mirrors `hnsw_search_level`: expands `bufs.found` (a max-queue capped at
     /// `ef`) with the closest reachable nodes at `level`.
+    ///
+    /// Above layer 0 it skips nodes whose insertion is still running. One
+    /// writes its links top layer first, so another search can reach it on
+    /// an upper layer while its lists below are still empty; the descent
+    /// (a beam of 1) then stopped there. On ordered data, where the latest
+    /// insertions sit at the edge of the inserted region, a descending
+    /// search that landed on one linked the new node next to that edge,
+    /// far from where it belonged, and no other node linked to it.
     fn search_level(&self, q: u32, ef: usize, level: i64, bufs: &mut SearchBuffers) {
         let d = depth_of(level);
         bufs.visited.clear();
@@ -515,6 +623,9 @@ impl FlatHnswBuilder {
                 if !bufs.visited.insert(nb) {
                     continue;
                 }
+                if d > 0 && !self.linked[nb as usize].load(Ordering::Acquire) {
+                    continue;
+                }
                 let nb_dist = self.dist(q, nb);
                 let (_, OrderedFloat(furthest)) = bufs.found.peek().expect("found is never empty");
                 if bufs.found.len() < ef || distance_is_closer(nb_dist, *furthest) {
@@ -528,12 +639,79 @@ impl FlatHnswBuilder {
         }
     }
 
+    /// Add links to `peers`, the nodes other workers were inserting when
+    /// `q`'s insertion started, on top of `neighbours` (selected from what
+    /// the search found).
+    ///
+    /// The search cannot find a peer: a node joins the graph only when its
+    /// links are written, after its own search. On ordered data (keys, and
+    /// so insertion order, following position) concurrent insertions are
+    /// each other's nearest neighbours, so without this two of them rarely
+    /// linked: each linked to older, farther nodes instead. On 100,000
+    /// clustered 384-dim vectors keyed cluster by cluster, recall@10 at
+    /// ef 128 rose from about 0.83 (serial and parallel alike) to about 0.97.
+    ///
+    /// A peer on this layer is a candidate when it would have made `found`
+    /// (nearer than its farthest, or `found` not full), as it would have had
+    /// it been inserted first; `q` links to the peers that the selection
+    /// over `found` and those candidates keeps. The selection over `found`
+    /// alone is kept whole: a peer may not have linked into the graph yet,
+    /// and dropping a visible link in its favour cut ordered data in two
+    /// until it did (for good, if its own search then landed on the far
+    /// side). Each overlapping pair is covered: the later one to start sees
+    /// the earlier in flight (`build`). It costs one distance per peer per
+    /// layer, and a second selection only when a peer qualifies, which on
+    /// unordered data is rare.
+    fn add_peer_links(
+        &self,
+        q: u32,
+        m: usize,
+        level: i64,
+        peers: &[u32],
+        neighbours: &mut Vec<(u32, f64)>,
+        bufs: &mut SearchBuffers,
+    ) {
+        let d = depth_of(level);
+        let furthest = bufs.found.peek().map(|(_, f)| f.0);
+        let room = bufs.found.len() < self.ef_construction;
+        bufs.peer_cands.clear();
+        for &p in peers {
+            if p == q || depth_of(self.levels[p as usize]) < d || bufs.found.get(&p).is_some() {
+                continue;
+            }
+            let dist = self.dist(q, p);
+            if room || furthest.is_none_or(|f| distance_is_closer(dist, f)) {
+                bufs.peer_cands.push((p, dist));
+            }
+        }
+        if bufs.peer_cands.is_empty() {
+            return;
+        }
+        let chosen = self.select_heuristic(
+            q,
+            m,
+            level,
+            false,
+            &bufs.peer_cands,
+            &bufs.found,
+            &mut bufs.sel_candidates,
+            &mut bufs.sel_discarded,
+            &mut bufs.neigh,
+        );
+        for (p, dist) in chosen {
+            if bufs.peer_cands.iter().any(|e| e.0 == p) && !neighbours.iter().any(|e| e.0 == p) {
+                neighbours.push((p, dist));
+            }
+        }
+    }
+
     /// Mirrors `hnsw_select_neighbours_heuristic`: greedily keep the nearest
     /// candidate unless it is closer to an already-kept node than to the query
     /// (diversity pruning), optionally back-filling from the pruned set.
     /// `q` is the node being inserted, excluded from candidacy; `extend`
     /// carries the manifest's `extend_candidates` (always false for shrinks,
-    /// see `insert`).
+    /// see `insert`); `extra` adds candidates the search could not find
+    /// (`add_peer_links`).
     #[allow(clippy::too_many_arguments)]
     fn select_heuristic(
         &self,
@@ -541,6 +719,7 @@ impl FlatHnswBuilder {
         m: usize,
         level: i64,
         extend: bool,
+        extra: &[(u32, f64)],
         found: &PriorityQueue<u32, OrderedFloat<f64>>,
         candidates: &mut PriorityQueue<u32, Reverse<OrderedFloat<f64>>>,
         discarded: &mut PriorityQueue<u32, Reverse<OrderedFloat<f64>>>,
@@ -549,6 +728,9 @@ impl FlatHnswBuilder {
         candidates.clear();
         for (item, dist) in found.iter() {
             candidates.push(*item, Reverse(*dist));
+        }
+        for &(p, dist) in extra {
+            candidates.push(p, Reverse(OrderedFloat(dist)));
         }
         if extend {
             let d = depth_of(level);
@@ -1180,7 +1362,18 @@ mod tests {
     }
 
     fn build(manifest: &HnswIndexManifest, vecs: &[Vec<f32>], threads: usize) -> FlatHnswGraph {
+        build_stalling(manifest, vecs, threads, None)
+    }
+
+    fn build_stalling(
+        manifest: &HnswIndexManifest,
+        vecs: &[Vec<f32>],
+        threads: usize,
+        stall: Option<Stall>,
+    ) -> FlatHnswGraph {
         let mut b = FlatHnswBuilder::new(manifest);
+        b.stall = stall;
+        b.no_peers = std::env::var("MNESTIC_PROBE_NO_PEERS").is_ok_and(|v| v == "1");
         for (i, v) in vecs.iter().enumerate() {
             b.add_node(
                 NodeMeta {
@@ -1437,5 +1630,332 @@ mod tests {
             failures.is_empty(),
             "repair time grew superlinearly for 4x the vectors: {failures:?}"
         );
+    }
+
+    /// The nearest `k` to `q`, nearest first, searched over the built graph
+    /// the way `hnsw_knn` searches the stored one: greedy descent from the
+    /// entry point through the upper layers, then a beam of `ef` on layer 0.
+    /// L2 only.
+    fn knn(
+        g: &FlatHnswGraph,
+        vecs: &[Vec<f32>],
+        q: &[f32],
+        k: usize,
+        ef: usize,
+    ) -> Vec<(u32, f64)> {
+        let l2 = |i: u32| -> f64 {
+            vecs[i as usize]
+                .iter()
+                .zip(q)
+                .map(|(a, b)| ((a - b) as f64).powi(2))
+                .sum()
+        };
+        let Some((ep, top)) = g.entry else {
+            return vec![];
+        };
+        let mut found: PriorityQueue<u32, OrderedFloat<f64>> = PriorityQueue::new();
+        found.push(ep, OrderedFloat(l2(ep)));
+        for d in (0..=depth_of(top)).rev() {
+            let ef = if d == 0 { ef.max(k) } else { 1 };
+            let mut visited: FxHashSet<u32> = found.iter().map(|(&x, _)| x).collect();
+            let mut cands: PriorityQueue<u32, Reverse<OrderedFloat<f64>>> =
+                found.iter().map(|(&x, &dx)| (x, Reverse(dx))).collect();
+            while let Some((c, Reverse(cd))) = cands.pop() {
+                if cd > *found.peek().unwrap().1 {
+                    break;
+                }
+                for &(nb, _) in &g.towers[c as usize][d] {
+                    if !visited.insert(nb) {
+                        continue;
+                    }
+                    let nd = OrderedFloat(l2(nb));
+                    if found.len() < ef || nd < *found.peek().unwrap().1 {
+                        cands.push(nb, Reverse(nd));
+                        found.push(nb, nd);
+                        if found.len() > ef {
+                            found.pop();
+                        }
+                    }
+                }
+            }
+        }
+        let mut out: Vec<(u32, f64)> = found.into_iter().map(|(x, dx)| (x, dx.0)).collect();
+        out.sort_by(|a, b| {
+            OrderedFloat(a.1)
+                .cmp(&OrderedFloat(b.1))
+                .then(a.0.cmp(&b.0))
+        });
+        out.truncate(k);
+        out
+    }
+
+    /// Vectors whose k = 1 self-search at `ef` returns neither the vector
+    /// nor an identical copy.
+    fn self_search_misses(g: &FlatHnswGraph, vecs: &[Vec<f32>], ef: usize) -> usize {
+        (0..vecs.len())
+            .filter(|&i| {
+                knn(g, vecs, &vecs[i], 1, ef)
+                    .first()
+                    .is_none_or(|e| e.1 > 0.0)
+            })
+            .count()
+    }
+
+    /// Points on a line, `x = i`, in insertion (key) order: the ordered case
+    /// where concurrently inserted vertices are each other's nearest.
+    fn line(n: usize) -> Vec<Vec<f32>> {
+        (0..n).map(|i| vec![i as f32, 0.0]).collect()
+    }
+
+    /// Gaussian clusters in `dim` dimensions, inserted one cluster after
+    /// another (sorted order), each point `copies` times in a row.
+    fn sorted_clusters(
+        rng: &mut StdRng,
+        n: usize,
+        dim: usize,
+        clusters: usize,
+        copies: usize,
+    ) -> Vec<Vec<f32>> {
+        let centres = random_vecs(rng, clusters, dim);
+        let mut out = Vec::with_capacity(n);
+        for (c, centre) in centres.iter().enumerate() {
+            while out.len() < n * (c + 1) / clusters {
+                let p: Vec<f32> = centre
+                    .iter()
+                    .map(|x| x * 4.0 + rng.gen_range(-0.5f32..0.5))
+                    .collect();
+                for _ in 0..copies.min(n - out.len()) {
+                    out.push(p.clone());
+                }
+            }
+        }
+        out
+    }
+
+    /// Recall@10 against brute force over `queries` stored vectors, counting
+    /// a result as a hit when it is no farther than the true 10th nearest
+    /// (so duplicates are interchangeable).
+    fn recall_at_10(g: &FlatHnswGraph, vecs: &[Vec<f32>], queries: usize, ef: usize) -> f64 {
+        let l2 = |a: &[f32], b: &[f32]| -> f64 {
+            a.iter().zip(b).map(|(x, y)| ((x - y) as f64).powi(2)).sum()
+        };
+        let step = (vecs.len() / queries.max(1)).max(1);
+        let (mut hits, mut total) = (0usize, 0usize);
+        for qi in (0..vecs.len()).step_by(step).take(queries) {
+            let q = &vecs[qi];
+            let mut ds: Vec<f64> = vecs.iter().map(|v| l2(q, v)).collect();
+            ds.sort_by(|a, b| a.partial_cmp(b).unwrap());
+            let kth = ds[9.min(ds.len() - 1)];
+            hits += knn(g, vecs, q, 10, ef)
+                .iter()
+                .filter(|e| e.1 <= kth)
+                .count();
+            total += 10.min(vecs.len());
+        }
+        hits as f64 / total as f64
+    }
+
+    /// Search quality of parallel builds on ordered data, against the serial
+    /// build: self-search misses (k = 1, ef 80) on a 5050-point line, and
+    /// recall@10 on sorted clusters with and without duplicates and on
+    /// shuffled ones (`MNESTIC_PROBE_N` vectors, default 20,000, of
+    /// `MNESTIC_PROBE_DIM` dimensions, default 16). Arms come
+    /// from `MNESTIC_PROBE_THREADS` (comma-separated, default `1,0`; 0 = all
+    /// cores), builds per arm from `MNESTIC_PROBE_BUILDS` (default 30), and an
+    /// optional stall from
+    /// `MNESTIC_PROBE_STALL=<every>:<ms>[:ticket|search|link]`. Run in release
+    /// with `--ignored --nocapture`, under CPU load for the loaded arms.
+    /// `MNESTIC_PROBE_NO_PEERS=1` builds without peer links (the old build).
+    #[test]
+    #[ignore]
+    fn probe_ordered_build_quality() {
+        let env = |k: &str| std::env::var(k).ok();
+        let builds: usize = env("MNESTIC_PROBE_BUILDS")
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(30);
+        let arms: Vec<usize> = env("MNESTIC_PROBE_THREADS")
+            .unwrap_or_else(|| "1,0".into())
+            .split(',')
+            .map(|s| s.parse().unwrap())
+            .collect();
+        let stall = env("MNESTIC_PROBE_STALL").map(|s| {
+            let parts: Vec<&str> = s.split(':').collect();
+            Stall {
+                every: parts[0].parse().unwrap(),
+                pause: std::time::Duration::from_millis(parts[1].parse().unwrap()),
+                at: match parts.get(2).copied().unwrap_or("link") {
+                    "ticket" => StallAt::Ticket,
+                    "search" => StallAt::Search,
+                    _ => StallAt::Link,
+                },
+            }
+        });
+        let only = env("MNESTIC_PROBE_DATA");
+        let cores = std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(1);
+        let n: usize = env("MNESTIC_PROBE_N")
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(20_000);
+        let dim: usize = env("MNESTIC_PROBE_DIM")
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(16);
+        let mut rng = StdRng::seed_from_u64(42);
+        let mut shuffled = sorted_clusters(&mut rng, n, dim, 200, 1);
+        rand::seq::SliceRandom::shuffle(&mut shuffled[..], &mut rng);
+        let sets: Vec<(&str, Vec<Vec<f32>>, usize)> = vec![
+            ("line", line(5050), 2),
+            (
+                "sorted-clusters",
+                sorted_clusters(&mut rng, n, dim, 40, 1),
+                dim,
+            ),
+            (
+                "sorted-dups",
+                sorted_clusters(&mut rng, n, dim, 40, 20),
+                dim,
+            ),
+            ("clusters", shuffled, dim),
+        ];
+        for (name, vecs, dim) in &sets {
+            if only.as_deref().is_some_and(|o| o != *name) {
+                continue;
+            }
+            let mut man = manifest(16, *dim, HnswDistance::L2);
+            man.ef_construction = 50;
+            for &t in &arms {
+                let threads = if t == 0 { cores } else { t };
+                let (mut missed, mut bad, mut secs) = (0usize, 0usize, 0f64);
+                let mut recalls = [0f64; 3];
+                for _ in 0..builds {
+                    let start = std::time::Instant::now();
+                    let g = build_stalling(&man, vecs, threads, stall);
+                    secs += start.elapsed().as_secs_f64();
+                    if *name == "line" {
+                        let m = self_search_misses(&g, vecs, 80);
+                        missed += m;
+                        bad += usize::from(m > 0);
+                    } else {
+                        for (r, ef) in recalls.iter_mut().zip([16, 32, 64]) {
+                            *r += recall_at_10(&g, vecs, 300, ef);
+                        }
+                    }
+                }
+                let b = builds as f64;
+                if *name == "line" {
+                    eprintln!(
+                        "[{name}] threads={threads} stall={stall:?}: {bad}/{builds} builds missed, \
+                         {missed} misses; build {:.3}s",
+                        secs / b
+                    );
+                } else {
+                    eprintln!(
+                        "[{name}] threads={threads} stall={stall:?}: recall@10 ef16 {:.4} ef32 {:.4} \
+                         ef64 {:.4}; build {:.3}s",
+                        recalls[0] / b,
+                        recalls[1] / b,
+                        recalls[2] / b,
+                        secs / b
+                    );
+                }
+            }
+        }
+    }
+
+    /// A descending search does not stop on a node whose insertion is still
+    /// running. Points on a line at x = 0..=60; node 0 is on layers 0 to 2,
+    /// nodes 30 and 60 on layers 0 and 1, the rest on layer 0. Nodes 1 to 54
+    /// are inserted; node 60 is mid-insertion, with its layer-1 links
+    /// written and its layer-0 list still empty. Inserting node 55 must link
+    /// it to node 54. Through 0.21.0 the layer-1 descent moved to node 60
+    /// (nearer than node 30), found nothing below it, and linked node 55 to
+    /// node 60 alone.
+    #[test]
+    fn descent_skips_nodes_still_being_inserted() {
+        let man = manifest(16, 2, HnswDistance::L2);
+        let mut b = FlatHnswBuilder::new(&man);
+        for (i, v) in line(61).into_iter().enumerate() {
+            b.add_node(
+                NodeMeta {
+                    key: vec![DataValue::from(i as i64)],
+                    field_idx: 1,
+                    sub_idx: -1,
+                    hash: vec![0; 32],
+                },
+                &Vector::F32(ndarray::Array1::from(v)),
+            )
+            .unwrap();
+        }
+        let mut levels = vec![0i64; 61];
+        levels[0] = -2;
+        levels[30] = -1;
+        levels[60] = -1;
+        b.prepare(levels);
+        let mut bufs = SearchBuffers::default();
+        for i in 1..=54 {
+            b.insert(i, &[], &mut bufs);
+        }
+        let d = b.dist(60, 30);
+        b.towers[60].lock().unwrap()[1].push((30, d));
+        b.towers[30].lock().unwrap()[1].push((60, d));
+        b.insert(55, &[], &mut bufs);
+        let links: Vec<u32> = b.towers[55].lock().unwrap()[0]
+            .iter()
+            .map(|e| e.0)
+            .collect();
+        assert!(links.contains(&54), "node 55 linked to {links:?}");
+    }
+
+    /// A parallel build of ordered data finds every point, as a serial one
+    /// does: k = 1 self-search at ef 80 over 1,500 points on a line, inserted
+    /// in line order by 8 threads, some of them descheduled (injected
+    /// stalls) right after taking a node or between choosing a node's links
+    /// and writing them. End to end and timing-dependent: the old build
+    /// failed it in about half of the runs (a few points unfound per failing
+    /// build); `descent_skips_nodes_still_being_inserted` pins the cause.
+    #[test]
+    fn parallel_build_of_a_line_finds_every_point() {
+        let vecs = line(1500);
+        let mut man = manifest(16, 2, HnswDistance::L2);
+        man.ef_construction = 50;
+        for (at, trials) in [(StallAt::Ticket, 6), (StallAt::Link, 2)] {
+            for trial in 0..trials {
+                let stall = Stall {
+                    every: 7,
+                    pause: std::time::Duration::from_millis(2),
+                    at,
+                };
+                let g = build_stalling(&man, &vecs, 8, Some(stall));
+                let missed = self_search_misses(&g, &vecs, 80);
+                assert_eq!(missed, 0, "{at:?} #{trial}: {missed} points not found");
+            }
+        }
+    }
+
+    /// Concurrent insertions of nearby points link to each other: on 2,000
+    /// points in 40 clusters inserted cluster by cluster, with every
+    /// insertion paused 1 ms before its search so that 8 always overlap
+    /// (on any core count), recall@10 at ef 32 averages at least 0.966 over
+    /// ten builds. On a loaded 12-core host, in a debug build, the mean of
+    /// six builds was 0.978 to 0.987 over five runs with peer links and 0.926
+    /// to 0.962 without (the old build; single builds 0.866 to 0.992). Serial
+    /// builds in release ranged 0.845 to 0.971.
+    #[test]
+    fn overlapping_insertions_of_sorted_clusters_link_to_each_other() {
+        let mut rng = StdRng::seed_from_u64(0xc105);
+        let vecs = sorted_clusters(&mut rng, 2000, 16, 40, 1);
+        let mut man = manifest(16, 16, HnswDistance::L2);
+        man.ef_construction = 50;
+        let stall = Stall {
+            every: 1,
+            pause: std::time::Duration::from_millis(1),
+            at: StallAt::Search,
+        };
+        let builds = 10;
+        let recall: Vec<f64> = (0..builds)
+            .map(|_| recall_at_10(&build_stalling(&man, &vecs, 8, Some(stall)), &vecs, 300, 32))
+            .collect();
+        let mean = recall.iter().sum::<f64>() / builds as f64;
+        assert!(mean >= 0.966, "recall@10 at ef 32 per build: {recall:?}");
     }
 }
