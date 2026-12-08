@@ -46,9 +46,13 @@ provenance and licensing.
     transactions (at most 32 rows, 16 on transaction-time relations, and
     about 20 ms each), so a writer waits for at most one of them; a script
     never pays for a drain. `Db::set_hnsw_deferred_upkeep(false)` turns it
-    off; `Db::drain_hnsw_pending(max_rows)` drains synchronously on your
-    schedule. On wasm32, without threads, the drain runs after scripts on
-    the caller's thread once the list reaches half the cap.
+    off, and turning it back on resumes a drain it interrupted;
+    `Db::drain_hnsw_pending(max_rows)` drains synchronously on your
+    schedule, and the worker finishes whatever such a call leaves pending.
+    A drain that fails or panics is logged and backs that index off for
+    30 s; it never stops the worker or reaches a script. On wasm32, without threads, the
+    drain runs after scripts on the caller's thread once the list reaches
+    half the cap.
   - Only inserts are deferred. Deleting a row that is in the graph, or a row
     leaving the index's `filter`, removes it synchronously (the cost of a
     delete today). Replacing a row's vectors removes the old vectors
@@ -133,6 +137,37 @@ provenance and licensing.
   edge led to were reported reachable. The walk now uses layer 0 only, as the
   verification spec describes; the removal failure above was invisible to it
   in most runs.
+
+- **Damaged HNSW index bytes panicked searches and writes instead of
+  failing them.** The memcmp key decoder panics on malformed bytes, and every
+  ordinary reader of an HNSW index decoded stored bytes with it unchecked.
+  These readers were search (plain, filtered and hybrid), `:put` and `:rm`
+  maintenance, the deferred drain, a Datalog read of the index relation, and
+  export. `::hnsw verify` had already been fixed (D17, D18), but the
+  operations it diagnoses had not. On the integrity corpus
+  (`runtime/hnsw/verify/corpus/panics.rs`: 22 damage classes, 17 operations,
+  mem, SQLite and RocksDB), 16 classes panicked at least one operation (69
+  operation × class cells) on both layouts. The damage included a neighbour
+  entry with a damaged field/sub-index suffix or tuple key, a truncated `REV`
+  key, an `OUT`, `REV`, `PENDING` or canary entry-point key whose value bytes
+  do not decode, and damaged v1 edge keys. Stored bytes are now checked with
+  `memcmp::checked_key_value_len` where they enter decoding: the `layout_v2`
+  key and entry decoders, `decode_edge_destination`, the search's batched
+  neighbour fetch (once per vertex fetched), and the v1-shaped read view. That
+  view now also serves layout-v1 index relations, so v1 reads and exports are
+  checked as well. The v1 entry-point and self-row scans are checked too.
+  Each of these operations now fails with `hnsw::index_damaged`:
+  `HNSW index pts:idx is damaged: undecodable …`, with the help text "run
+  `::hnsw verify pts:idx` to list the damage, then `::reindex pts`".
+  Healthy indexes behave as before, and `::reindex` still heals every class.
+  Search pays for one check per neighbour vector it fetches. On 40,000
+  random 384-dim vectors (RocksDB, `m: 16`, `k: 10`, `ef: 64`), a query
+  fetches about 1,955 vectors, and the check plus the checked field/sub-index
+  decode add about 17 ns each, so about 33 µs per query, or 0.6% of the
+  5.5 ms p50. Wall-clock A/B runs with identical results (p50 5.39 ms before,
+  5.64 ms after; medians of 9 rounds) stayed inside the noise of the loaded
+  host. `runtime/hnsw/damage.rs`; guarded by
+  `hnsw::verify::corpus::panics`.
 
 - **A bulk-built HNSW index could leave rows that no search returns.**
   `::hnsw create` over existing rows, `::reindex`, and the transaction-time

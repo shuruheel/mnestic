@@ -31,7 +31,7 @@ use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use miette::Result;
-use rustc_hash::{FxHashMap, FxHashSet};
+use rustc_hash::FxHashMap;
 
 use crate::runtime::relation::RelationId;
 
@@ -130,11 +130,19 @@ pub(crate) struct DrainGuard<'a> {
 
 impl Drop for DrainGuard<'_> {
     fn drop(&mut self) {
-        self.state
+        let skipped = self
+            .state
             .draining
             .lock()
             .unwrap_or_else(|p| p.into_inner())
-            .remove(&self.id);
+            .remove(&self.id)
+            .unwrap_or(false);
+        // Automatic upkeep found the index busy while this drain ran and
+        // dropped its mark; mark it again, so whatever this drain left
+        // pending is drained without waiting for another write.
+        if skipped {
+            self.state.want(self.id);
+        }
     }
 }
 
@@ -146,8 +154,9 @@ pub(crate) struct HnswDeferredState {
     /// Indexes marked for automatic upkeep after a script commits.
     wanted: Mutex<BTreeSet<RelationId>>,
     any_wanted: AtomicBool,
-    /// Per-index in-process drain exclusion guard.
-    draining: Mutex<FxHashSet<RelationId>>,
+    /// Per-index in-process drain exclusion guard; the flag records that
+    /// automatic upkeep skipped the index while it was held.
+    draining: Mutex<FxHashMap<RelationId, bool>>,
     /// Per-index cap counters.
     counters: Mutex<FxHashMap<RelationId, Arc<PendingCounterEntry>>>,
     /// Backoff timestamps for indexes whose automatic drain failed unexpectedly.
@@ -159,12 +168,19 @@ pub(crate) struct HnswDeferredState {
     stop: AtomicBool,
     /// A background worker can be started for this `Db`.
     background: AtomicBool,
+    /// Test-only: the next drain of any index panics.
+    #[cfg(test)]
+    pub(crate) panic_next_drain: AtomicBool,
 }
 
 impl HnswDeferredState {
     /// Turn automatic after-script upkeep off (`manual = true`) or on (`manual = false`).
     pub(crate) fn set_manual(&self, manual: bool) {
         self.manual.store(manual, Ordering::Release);
+        if !manual {
+            // Resume a drain the off switch interrupted (see `requeue`).
+            self.notify_worker();
+        }
     }
 
     pub(crate) fn is_manual(&self) -> bool {
@@ -214,6 +230,23 @@ impl HnswDeferredState {
             .unwrap_or_else(|p| p.into_inner())
             .insert(id);
         self.any_wanted.store(true, Ordering::Release);
+        self.notify_worker();
+    }
+
+    /// Mark an index again that a round of automatic upkeep did not finish
+    /// (more pending, or the off switch stopped it). Unlike [`Self::want`]
+    /// this keeps the mark while upkeep is off, so turning upkeep back on
+    /// resumes the drain without another write.
+    pub(crate) fn requeue(&self, id: RelationId) {
+        self.wanted
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .insert(id);
+        self.any_wanted.store(true, Ordering::Release);
+        self.notify_worker();
+    }
+
+    fn notify_worker(&self) {
         // Taking the lock orders this notify after a worker's check of
         // `any_wanted`, so the wakeup cannot be lost.
         drop(self.wake_lock.lock().unwrap_or_else(|p| p.into_inner()));
@@ -286,11 +319,28 @@ impl HnswDeferredState {
     /// Acquire per-index drain exclusion, returning `None` if another thread is
     /// already draining `id`.
     pub(crate) fn try_acquire_drain(&self, id: RelationId) -> Option<DrainGuard<'_>> {
-        let mut set = self.draining.lock().unwrap_or_else(|p| p.into_inner());
-        if set.insert(id) {
-            Some(DrainGuard { state: self, id })
-        } else {
-            None
+        self.acquire_drain(id, false)
+    }
+
+    /// [`Self::try_acquire_drain`] for automatic upkeep, which gives up on a
+    /// busy index: the holder's guard then marks the index again on release.
+    pub(crate) fn try_acquire_drain_for_upkeep(&self, id: RelationId) -> Option<DrainGuard<'_>> {
+        self.acquire_drain(id, true)
+    }
+
+    fn acquire_drain(&self, id: RelationId, note_skip: bool) -> Option<DrainGuard<'_>> {
+        let mut map = self.draining.lock().unwrap_or_else(|p| p.into_inner());
+        match map.entry(id) {
+            std::collections::hash_map::Entry::Occupied(mut held) => {
+                if note_skip {
+                    *held.get_mut() = true;
+                }
+                None
+            }
+            std::collections::hash_map::Entry::Vacant(free) => {
+                free.insert(false);
+                Some(DrainGuard { state: self, id })
+            }
         }
     }
 

@@ -28,6 +28,11 @@
 //! v2 keeps no pruned links, so `ignore_link` is always `false` and only live
 //! directed links appear. Rows come out in key order, so prefix and range
 //! scans behave as on a v1 relation.
+//!
+//! A layout-v1 index is read through the same view, which serves its stored
+//! rows as they are but checks each key before decoding it: damaged index
+//! bytes fail the read with [`HnswIndexDamaged`](super::damage::HnswIndexDamaged)
+//! instead of panicking the key decoder.
 
 use std::cmp::Ordering;
 
@@ -35,21 +40,25 @@ use miette::Result;
 
 use crate::data::tuple::{Tuple, TupleT, ENCODED_KEY_MIN_LEN};
 use crate::data::value::DataValue;
+use crate::runtime::hnsw::damage::{decode_index_key, decode_value, name_damaged_index};
 use crate::runtime::hnsw::layout_v2::{
     decode_compound_key, split_out_key, V2CanaryRecord, V2VertexRecord, V2_CANARY_TAG,
     V2_PENDING_TAG, V2_REV_TAG,
 };
-use crate::runtime::relation::RelationHandle;
+use crate::runtime::relation::{try_extend_tuple_from_v, RelationHandle};
 use crate::runtime::transact::SessionTx;
 use crate::storage::StoreTx;
 
-/// Marks a handle returned for a Datalog read of a layout-v2 HNSW index
-/// relation. Never persisted (`#[serde(skip)]` on the handle).
+/// Marks a handle returned for a Datalog read of an HNSW index relation.
+/// Never persisted (`#[serde(skip)]` on the handle).
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) struct HnswV2ReadView {
+pub(crate) struct HnswReadView {
     /// Key length of the base relation as the index sees it
     /// (`RelationHandle::index_key_len`: transaction-time relations exclude `tt`).
     pub(crate) base_key_len: usize,
+    /// The index stores layout-v2 records (expanded into rows); otherwise it
+    /// stores v1 rows, served as they are.
+    pub(crate) layout_v2: bool,
 }
 
 /// Rows of the v1 view whose encoded key lies in `[lower, upper)`, where both
@@ -57,13 +66,18 @@ pub(crate) struct HnswV2ReadView {
 /// ending in `DataValue::Bot`).
 pub(crate) fn view_range<'a>(
     handle: &RelationHandle,
-    view: &HnswV2ReadView,
+    view: &HnswReadView,
     tx: &'a SessionTx<'_>,
     lower: &[DataValue],
     upper: &[DataValue],
 ) -> Box<dyn Iterator<Item = Result<Tuple>> + 'a> {
+    if !view.layout_v2 {
+        return checked_range(handle, tx, lower, upper);
+    }
     let id = handle.id;
     let key_len = view.base_key_len;
+    let name = handle.name.clone();
+    let named = move |e| name_damaged_index(e, &name);
     // An OUT key (layer <= 0) is the first `1 + key_len + 2` components of
     // every row it expands to, so its encoding is a byte prefix of theirs:
     // scanning from the lower bound truncated to that length up to the full
@@ -87,7 +101,7 @@ pub(crate) fn view_range<'a>(
     Box::new(
         raw.map(move |kv| -> Result<Vec<Tuple>> {
             let (k, v) = kv?;
-            let mut rows = expand_record(id, key_len, &k, &v)?;
+            let mut rows = expand_record(id, key_len, &k, &v).map_err(&named)?;
             rows.retain(|(enc, _)| {
                 enc.as_slice().cmp(lower_full.as_slice()) != Ordering::Less
                     && enc.as_slice().cmp(upper_full.as_slice()) == Ordering::Less
@@ -102,10 +116,66 @@ pub(crate) fn view_range<'a>(
     )
 }
 
+/// The stored rows of a layout-v1 index relation whose encoded key lies in
+/// `[lower, upper)`, each key checked before it is decoded.
+pub(crate) fn checked_range<'a>(
+    handle: &RelationHandle,
+    tx: &'a SessionTx<'_>,
+    lower: &[DataValue],
+    upper: &[DataValue],
+) -> Box<dyn Iterator<Item = Result<Tuple>> + 'a> {
+    let lower = lower.to_vec().encode_as_key(handle.id);
+    let upper = upper.to_vec().encode_as_key(handle.id);
+    let raw = if handle.is_temp {
+        tx.temp_store_tx.range_scan(&lower, &upper)
+    } else {
+        tx.store_tx.range_scan(&lower, &upper)
+    };
+    let arity = handle.metadata.keys.len() + handle.metadata.non_keys.len();
+    let name = handle.name.clone();
+    Box::new(raw.map(move |kv| -> Result<Tuple> {
+        let (k, v) = kv?;
+        let mut row = decode_index_key(&k, arity).map_err(|e| name_damaged_index(e, &name))?;
+        try_extend_tuple_from_v(&mut row, &v)?;
+        Ok(row)
+    }))
+}
+
+/// [`RelationHandle::scan_bounded_prefix`] over a layout-v1 index relation,
+/// with [`checked_range`]'s key checks.
+pub(crate) fn checked_scan_bounded_prefix<'a>(
+    handle: &RelationHandle,
+    tx: &'a SessionTx<'_>,
+    prefix: &[DataValue],
+    lower: &[DataValue],
+    upper: &[DataValue],
+) -> Box<dyn Iterator<Item = Result<Tuple>> + 'a> {
+    let mut lower_t = prefix.to_vec();
+    lower_t.extend_from_slice(lower);
+    let mut upper_t = prefix.to_vec();
+    upper_t.extend_from_slice(upper);
+    upper_t.push(DataValue::Bot);
+    checked_range(handle, tx, &lower_t, &upper_t)
+}
+
+/// [`RelationHandle::scan_prefix`] over a layout-v1 index relation, with
+/// [`checked_range`]'s key checks.
+pub(crate) fn checked_scan_prefix<'a>(
+    handle: &RelationHandle,
+    tx: &'a SessionTx<'_>,
+    prefix: &[DataValue],
+) -> Box<dyn Iterator<Item = Result<Tuple>> + 'a> {
+    let mut lower = prefix.to_vec();
+    lower.truncate(handle.metadata.keys.len());
+    let mut upper = lower.clone();
+    upper.push(DataValue::Bot);
+    checked_range(handle, tx, &lower, &upper)
+}
+
 /// The view row whose key is exactly `key`, if any.
 pub(crate) fn view_get(
     handle: &RelationHandle,
-    view: &HnswV2ReadView,
+    view: &HnswReadView,
     tx: &SessionTx<'_>,
     key: &[DataValue],
 ) -> Result<Option<Tuple>> {
@@ -135,7 +205,7 @@ fn expand_record(
     if raw_key.len() <= ENCODED_KEY_MIN_LEN {
         return Ok(vec![]);
     }
-    let (tag, _) = DataValue::decode_from_key(&raw_key[ENCODED_KEY_MIN_LEN..]);
+    let (tag, _) = decode_value(&raw_key[ENCODED_KEY_MIN_LEN..], "index key")?;
     let half = key_len + 2;
     match tag.get_int() {
         Some(V2_REV_TAG) | Some(V2_PENDING_TAG) => Ok(vec![]),

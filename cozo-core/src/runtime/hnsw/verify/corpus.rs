@@ -1619,4 +1619,5 @@ fn p6_pending_over_cap() {
     });
 }
 
+mod panics;
 mod workloads;
