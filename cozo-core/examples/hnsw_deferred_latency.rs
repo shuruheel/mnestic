@@ -43,11 +43,13 @@
 // `rounds` rounds it runs blocks of `block` new-key inserts under each of
 // these settings, in rotating order, draining (untimed) before each block:
 // back-to-back, paced at `rate` with `sleep`, paced with a busy-wait (the
-// thread never sleeps), and paced with `sleep` followed by an untimed trivial
-// read script just before each timed write (wakes the thread and the core
-// without touching the index); each with automatic upkeep on and off, on the
-// deferred relation, plus the same pacings on a relation with no index (the
-// control: costs that have nothing to do with HNSW). Reports, per setting,
+// thread never sleeps), paced with `sleep` followed by an untimed trivial
+// read script just before each timed write (wakes the thread and warms the
+// script front end without writing), and paced with `sleep` followed by an
+// untimed one-row write to a third relation with no index (warms the whole
+// write path but not the index); each with automatic upkeep on and off, on
+// the deferred relation, plus the same pacings on a relation with no index
+// (the control: costs that have nothing to do with HNSW). Reports, per setting,
 // the median and range of the per-round p50, and the pooled p99, and splits
 // each write's wall time (Linux) into time on a CPU (the thread's CPU clock),
 // time runnable but waiting for a CPU (/proc/thread-self/schedstat), and the
@@ -66,10 +68,13 @@
 // `scan`: the exact cost of the PENDING scan. Four relations: `x` and `y`
 // hold the same `n` rows and the same `pending_cap` extra rows, all pending
 // in `x` and drained into the graph in `y`; `z` has an empty graph and the
-// same extra rows pending; `w` has an empty synchronous index. Queries go to
-// the four in rotating order (same query vector, so the comparison is
+// same extra rows pending; `w` is a synchronous index over the first 10 extra
+// rows (so it, too, returns 10 rows, after a trivial graph walk). Queries go
+// to the four in rotating order (same query vector, so the comparison is
 // paired). x - y is the scan's cost on a real search (the graphs differ by
-// `pending_cap` rows); z - w is the scan alone.
+// `pending_cap` rows); z - w is the scan alone. The rotation also means each
+// query runs with caches another relation has just used, so absolute
+// latencies are higher than in `query` mode.
 //
 // Data: Gaussian vectors around 200 centres, Cosine, m 16, ef_construction 50.
 // /proc/loadavg is printed before and after.
@@ -345,6 +350,7 @@ fn main() {
 
     if mode == "paced" {
         create_rel(&db, "t_plain", dim, tt);
+        create_rel(&db, "t_warm", dim, tt);
         paced_mode(&db, &o, &mut gen);
         println!("loadavg at end: {}", loadavg());
         return;
@@ -529,12 +535,9 @@ fn med_range(v: &[f64]) -> String {
     format!("{:.3} ({:.3}–{:.3})", s[s.len() / 2], s[0], s[s.len() - 1])
 }
 
-/// This thread's (time on a CPU, time waiting on a run queue), in ns: CPU
-/// time from `clock_gettime(CLOCK_THREAD_CPUTIME_ID)` (exact; the schedstat
-/// runtime is only updated at ticks), run-queue wait from
-/// /proc/thread-self/schedstat (updated when the thread is switched in).
-/// Zeros off Linux.
-fn sched_times() -> (u64, u64) {
+/// This thread's CPU time in ns, from `clock_gettime(CLOCK_THREAD_CPUTIME_ID)`
+/// (exact; the schedstat runtime is only updated at ticks). 0 off Linux.
+fn thread_cpu_ns() -> u64 {
     #[cfg(target_os = "linux")]
     {
         #[repr(C)]
@@ -552,19 +555,23 @@ fn sched_times() -> (u64, u64) {
         };
         // SAFETY: `t` is a valid, writable timespec for the call.
         unsafe { clock_gettime(CLOCK_THREAD_CPUTIME_ID, &mut t) };
-        let cpu = t.tv_sec as u64 * 1_000_000_000 + t.tv_nsec as u64;
-        let s = std::fs::read_to_string("/proc/thread-self/schedstat").unwrap_or_default();
-        let wait = s
-            .split_whitespace()
-            .nth(1)
-            .and_then(|x| x.parse().ok())
-            .unwrap_or(0);
-        (cpu, wait)
+        t.tv_sec as u64 * 1_000_000_000 + t.tv_nsec as u64
     }
     #[cfg(not(target_os = "linux"))]
     {
-        (0, 0)
+        0
     }
+}
+
+/// This thread's total time runnable but waiting for a CPU, in ns, from
+/// /proc/thread-self/schedstat (updated when the thread is switched in).
+fn run_queue_wait_ns() -> u64 {
+    std::fs::read_to_string("/proc/thread-self/schedstat")
+        .unwrap_or_default()
+        .split_whitespace()
+        .nth(1)
+        .and_then(|x| x.parse().ok())
+        .unwrap_or(0)
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -574,6 +581,9 @@ enum Pacing {
     Spin,
     /// Sleep, then an untimed trivial read script, then the timed write.
     SleepWarm,
+    /// Sleep, then an untimed one-row write to another relation with no
+    /// index (`t_warm`), then the timed write.
+    SleepWarmWrite,
 }
 
 fn wait_until(due: Instant, pacing: Pacing) {
@@ -584,7 +594,7 @@ fn wait_until(due: Instant, pacing: Pacing) {
                 std::hint::spin_loop();
             }
         }
-        Pacing::Sleep | Pacing::SleepWarm => {
+        Pacing::Sleep | Pacing::SleepWarm | Pacing::SleepWarmWrite => {
             if let Some(wait) = due.checked_duration_since(Instant::now()) {
                 std::thread::sleep(wait);
             }
@@ -593,74 +603,27 @@ fn wait_until(due: Instant, pacing: Pacing) {
 }
 
 fn paced_mode(db: &DbInstance, o: &Opts, gen: &mut Gen) {
-    let settings: Vec<(&str, &str, Pacing, bool)> = vec![
-        (
-            "deferred back-to-back upkeep on ",
-            "t_def",
-            Pacing::BackToBack,
-            true,
-        ),
-        (
-            "deferred sleep       upkeep on ",
-            "t_def",
-            Pacing::Sleep,
-            true,
-        ),
-        (
-            "deferred spin        upkeep on ",
-            "t_def",
-            Pacing::Spin,
-            true,
-        ),
-        (
-            "deferred sleep+warm  upkeep on ",
-            "t_def",
-            Pacing::SleepWarm,
-            true,
-        ),
-        (
-            "deferred back-to-back upkeep off",
-            "t_def",
-            Pacing::BackToBack,
-            false,
-        ),
-        (
-            "deferred sleep       upkeep off",
-            "t_def",
-            Pacing::Sleep,
-            false,
-        ),
-        (
-            "deferred spin        upkeep off",
-            "t_def",
-            Pacing::Spin,
-            false,
-        ),
-        (
-            "deferred sleep+warm  upkeep off",
-            "t_def",
-            Pacing::SleepWarm,
-            false,
-        ),
-        (
-            "no index back-to-back          ",
-            "t_plain",
-            Pacing::BackToBack,
-            true,
-        ),
-        (
-            "no index sleep                 ",
-            "t_plain",
-            Pacing::Sleep,
-            true,
-        ),
-        (
-            "no index spin                  ",
-            "t_plain",
-            Pacing::Spin,
-            true,
-        ),
+    let pacings = [
+        (Pacing::BackToBack, "back-to-back"),
+        (Pacing::Sleep, "sleep"),
+        (Pacing::Spin, "spin"),
+        (Pacing::SleepWarm, "sleep+read"),
+        (Pacing::SleepWarmWrite, "sleep+write"),
     ];
+    // (label, relation, pacing, automatic upkeep)
+    let mut settings: Vec<(String, &str, Pacing, bool)> = vec![];
+    for (rel, upkeeps) in [("t_def", &[true, false][..]), ("t_plain", &[true][..])] {
+        for &upkeep in upkeeps {
+            for (pacing, name) in pacings {
+                let what = match (rel, upkeep) {
+                    ("t_plain", _) => "no index",
+                    (_, true) => "deferred, upkeep on",
+                    _ => "deferred, upkeep off",
+                };
+                settings.push((format!("{what:<20} {name:<12}"), rel, pacing, upkeep));
+            }
+        }
+    }
     let period = Duration::from_nanos(1_000_000_000 / o.rate);
     let mut next_key = o.n as i64;
     let mut p50s: Vec<Vec<f64>> = vec![vec![]; settings.len()];
@@ -672,7 +635,7 @@ fn paced_mode(db: &DbInstance, o: &Opts, gen: &mut Gen) {
         println!("round {round} loadavg {}", loadavg());
         for j in 0..settings.len() {
             let si = (j + round) % settings.len();
-            let (label, rel, pacing, upkeep) = settings[si];
+            let (label, rel, pacing, upkeep) = settings[si].clone();
             db.set_hnsw_deferred_upkeep(true);
             db.drain_hnsw_pending(None).unwrap();
             db.set_hnsw_deferred_upkeep(upkeep);
@@ -689,10 +652,15 @@ fn paced_mode(db: &DbInstance, o: &Opts, gen: &mut Gen) {
                     )
                     .unwrap();
                 }
-                let s0 = sched_times();
+                if pacing == Pacing::SleepWarmWrite {
+                    put1(db, "t_warm", next_key, &v);
+                }
+                // The schedstat reads stay outside the CPU-clock interval.
+                let rq0 = run_queue_wait_ns();
+                let cpu0 = thread_cpu_ns();
                 let wall = put1(db, rel, next_key, &v);
-                let s1 = sched_times();
-                let (cpu, rq) = (s1.0 - s0.0, s1.1 - s0.1);
+                let cpu = thread_cpu_ns() - cpu0;
+                let rq = run_queue_wait_ns() - rq0;
                 lat.push(wall);
                 split[si][0].push(cpu);
                 split[si][1].push(rq);
@@ -869,6 +837,7 @@ fn scan_mode(db: &DbInstance, o: &Opts, rows: &[(i64, Vec<f32>)], gen: &mut Gen)
     let drained = db.drain_hnsw_pending(None).unwrap();
     load(db, "x", &extra);
     load(db, "z", &extra);
+    load(db, "w", &extra[..10]);
     println!("y: {drained} extra rows drained into the graph; x, z: {cap} rows pending");
     for rel in ["x", "y", "z"] {
         let res = db.verify_hnsw_index(rel, "idx", Some(1)).unwrap();
@@ -898,7 +867,7 @@ fn scan_mode(db: &DbInstance, o: &Opts, rows: &[(i64, Vec<f32>)], gen: &mut Gen)
         "x  graph n + PENDING full",
         "y  graph n + cap, nothing pending",
         "z  empty graph + PENDING full",
-        "w  empty synchronous index",
+        "w  synchronous index of 10 rows",
     ];
     // per round: median and mean of x - y and of z - w
     let mut per_round: [Vec<f64>; 4] = Default::default();

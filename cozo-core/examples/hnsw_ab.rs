@@ -29,7 +29,11 @@
 // index with its PENDING list full, (c) the deferred index after a full
 // drain; `::hnsw verify` stats (orphans, unreachable, pending records) for
 // each; and self-recall of the rows that were pending (each queried with its
-// own vector, k 10, ef 16) before and after the drain. It ignores
+// own vector, k 10, at ef 16, 64 and 128) before and after the drain. With
+// `sync2=true` it builds a second synchronous index the same way, (a2): the
+// gap between (a) and (a2) is the run-to-run noise of building the graph
+// (the bulk build is parallel and levels are unseeded), the yardstick for
+// (a) against (b) and (c). It ignores
 // `deferred=`.
 //
 // Data: `n` vectors drawn around 200 Gaussian centres, `n/10` replacements and
@@ -316,6 +320,14 @@ fn self_recall(db: &DbInstance, rel: &str, rows: &[(i64, Vec<f32>)], ef: usize) 
     hit as f64 / rows.len().max(1) as f64
 }
 
+fn self_recall_line(db: &DbInstance, rel: &str, rows: &[(i64, Vec<f32>)], label: &str) {
+    let r: Vec<String> = [16usize, 64, 128]
+        .iter()
+        .map(|&ef| format!("ef{ef}={:.4}", self_recall(db, rel, rows, ef)))
+        .collect();
+    println!("{label} self_recall_new_rows {}", r.join(" "));
+}
+
 /// `::hnsw verify` summary: status, orphans, unreachable, pending records.
 fn verify_line(db: &DbInstance, rel: &str) -> String {
     let res = db.verify_hnsw_index(rel, "idx", Some(10)).unwrap();
@@ -349,11 +361,16 @@ fn pending_parity(
     efc: usize,
     cap: u32,
     stmt: usize,
+    sync2: bool,
 ) {
     println!("loadavg at start: {}", loadavg());
     let all: BTreeMap<i64, Vec<f32>> = data.iter().chain(extra).cloned().collect();
     db.set_hnsw_deferred_upkeep(false);
-    for (rel, deferred) in [("psync", false), ("pdef", true)] {
+    let mut arms = vec![("psync", false), ("pdef", true)];
+    if sync2 {
+        arms.push(("psync2", false));
+    }
+    for (rel, deferred) in arms {
         db.run_script(
             &format!(":create {rel} {{k: Int => e: <F32; {dim}>}}"),
             Default::default(),
@@ -378,16 +395,15 @@ fn pending_parity(
     }
     println!("(a) sync           {}", verify_line(db, "psync"));
     recall(db, "psync", &all, queries, "(a) sync          ");
-    println!(
-        "(a) sync           self_recall_new_rows_ef16={:.4}",
-        self_recall(db, "psync", extra, 16)
-    );
+    self_recall_line(db, "psync", extra, "(a) sync          ");
+    if sync2 {
+        println!("(a2) sync again    {}", verify_line(db, "psync2"));
+        recall(db, "psync2", &all, queries, "(a2) sync again   ");
+        self_recall_line(db, "psync2", extra, "(a2) sync again   ");
+    }
     println!("(b) deferred_full  {}", verify_line(db, "pdef"));
     recall(db, "pdef", &all, queries, "(b) deferred_full ");
-    println!(
-        "(b) deferred_full  self_recall_new_rows_ef16={:.4}",
-        self_recall(db, "pdef", extra, 16)
-    );
+    self_recall_line(db, "pdef", extra, "(b) deferred_full ");
     let t = Instant::now();
     let drained = db.drain_hnsw_pending(None).unwrap();
     println!(
@@ -396,10 +412,7 @@ fn pending_parity(
     );
     println!("(c) drained        {}", verify_line(db, "pdef"));
     recall(db, "pdef", &all, queries, "(c) drained       ");
-    println!(
-        "(c) drained        self_recall_new_rows_ef16={:.4}",
-        self_recall(db, "pdef", extra, 16)
-    );
+    self_recall_line(db, "pdef", extra, "(c) drained       ");
     println!("loadavg at end: {}", loadavg());
 }
 
@@ -473,7 +486,8 @@ fn main() {
             .collect();
         let dir = tempfile::tempdir().unwrap();
         let db = DbInstance::new(engine, dir.path().join("db").to_str().unwrap(), "").unwrap();
-        pending_parity(&db, &data, &extra, &queries, dim, m, efc, cap, stmt);
+        let sync2 = opt("sync2").is_some_and(|s| s == "true" || s == "1");
+        pending_parity(&db, &data, &extra, &queries, dim, m, efc, cap, stmt, sync2);
         return;
     }
 
