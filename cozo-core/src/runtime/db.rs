@@ -660,7 +660,9 @@ impl<'s, S: Storage<'s>> Db<S> {
                     // (`execute_single`) has always got this right by committing
                     // with `?` before it dispatches. The `Abort` arm below is
                     // likewise correct — it breaks without dispatching.
-                    let commit_result = self.commit_tx_with_test_hook(&mut tx);
+                    let commit_result = self
+                        .commit_tx_with_test_hook(&mut tx)
+                        .map_err(|e| tx.classify_failure(e));
                     let committed = commit_result.is_ok();
                     drop(tx);
                     drop(writer_admission);
@@ -755,6 +757,7 @@ impl<'s, S: Storage<'s>> Db<S> {
                         &mut callback_collector,
                     );
                     if !admission_pinned { drop(writer_admission.take()); }
+                    let res = res.map_err(|e| tx.classify_failure(e));
                     if results.send(res).is_err() {
                         break;
                     }
@@ -902,7 +905,11 @@ impl<'s, S: Storage<'s>> Db<S> {
             CozoScript::Imperative(ps) => {
                 self.execute_imperative(cur_vld, &ps, read_only, outer_deadline, outer_mem_limit)
             }
-            CozoScript::Sys(op) => self.run_sys_op(op, read_only, outer_deadline, outer_mem_limit),
+            // System ops pin no shared reads across writers; only storage
+            // conflict statuses are retryable there (mnestic fork).
+            CozoScript::Sys(op) => self
+                .run_sys_op(op, read_only, outer_deadline, outer_mem_limit)
+                .map_err(|e| crate::runtime::conflict::classify(e, false)),
         };
         // Structured diagnostics (mnestic fork): move whatever this script
         // emitted into the Db ring, on success AND on error — a failed query's
@@ -1073,7 +1080,8 @@ impl<'s, S: Storage<'s>> Db<S> {
                         tx.store_tx.del_range_from_persisted(&lower, &upper)?;
                     }
                     worker.poison.check()?;
-                    self.commit_tx_with_test_hook(&mut tx)?;
+                    self.commit_tx_with_test_hook(&mut tx)
+                        .map_err(|e| tx.classify_failure(e))?;
                     drop(tx);
                     drop(writer_admission);
                     // The commit already succeeded. Its success is independent
@@ -1136,6 +1144,7 @@ impl<'s, S: Storage<'s>> Db<S> {
                         Ok(rows)
                     })();
                     if !admission_pinned { drop(writer_admission.take()); }
+                    let result = result.map_err(|e| tx.classify_failure(e));
                     // Includes parse/compile/evaluation failures. Any error
                     // exits this worker and drops all uncommitted writes.
                     self.flush_warnings();
@@ -2447,6 +2456,13 @@ impl<'s, S: Storage<'s>> Db<S> {
     /// Note that triggers and callbacks are _not_ run for the relations, if any exists.
     /// If you need to activate triggers or callbacks, use queries with parameters.
     pub fn import_relations(&'s self, data: BTreeMap<String, NamedRows>) -> Result<()> {
+        // A concurrent writer's storage conflict surfaces as `tx::conflict`
+        // (mnestic fork, runtime/conflict.rs).
+        self.import_relations_inner(data)
+            .map_err(|e| crate::runtime::conflict::classify(e, false))
+    }
+
+    fn import_relations_inner(&'s self, data: BTreeMap<String, NamedRows>) -> Result<()> {
         #[derive(Debug, Diagnostic, Error)]
         #[error("cannot import data for relation '{0}': {1}")]
         #[diagnostic(code(import::bad_data))]
@@ -3479,20 +3495,24 @@ impl<'s, S: Storage<'s>> Db<S> {
             tx.script_deadline = outer_deadline;
             tx.script_mem_limit = outer_mem_limit;
 
-            res = self.execute_single_program(
-                p,
-                &mut tx,
-                &mut cleanups,
-                cur_vld,
-                &callback_targets,
-                &mut callback_collector,
-            )?;
-
-            for (lower, upper) in cleanups {
-                tx.store_tx.del_range_from_persisted(&lower, &upper)?;
-            }
-
-            tx.commit_tx()?;
+            let outcome = (|| {
+                let res = self.execute_single_program(
+                    p,
+                    &mut tx,
+                    &mut cleanups,
+                    cur_vld,
+                    &callback_targets,
+                    &mut callback_collector,
+                )?;
+                for (lower, upper) in cleanups {
+                    tx.store_tx.del_range_from_persisted(&lower, &upper)?;
+                }
+                tx.commit_tx()?;
+                Ok(res)
+            })();
+            // A concurrent writer's failure surfaces as `tx::conflict`
+            // (mnestic fork, runtime/conflict.rs).
+            res = outcome.map_err(|e| tx.classify_failure(e))?;
         }
         drop(_write_lock_guards);
         drop(writer_admission);
@@ -6591,7 +6611,8 @@ mod admission_order_tests {
                 // key. Optimistic validation can reject its stale snapshot;
                 // that is distinct from an admission timeout/deadlock.
                 assert_eq!(engine, "rocksdb");
-                assert!(format!("{error:?}").contains("Busy"), "{error:?}");
+                assert!(crate::is_tx_conflict(&error), "{error:?}");
+                assert!(format!("{error:?}").contains("Resource busy"), "{error:?}");
             }
             build.join().unwrap().unwrap();
             let rows = db.run_script("?[id] := *doc{id}", BTreeMap::new(), ScriptMutability::Immutable).unwrap();

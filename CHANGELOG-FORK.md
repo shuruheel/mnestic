@@ -69,6 +69,40 @@ provenance and licensing.
 
 ### Fixed
 
+- **A write that loses a race with a concurrent writer now fails with one
+  retryable code, `tx::conflict`, instead of a message that says the index is
+  corrupt.** On RocksDB, writers of one relation run concurrently. When eight
+  threads issued single-row `:put`/`:rm` scripts against a relation with an
+  HNSW index, about half of them failed with `rocksdb::kBusy` (some with
+  `kTimedOut`), and 1–2% failed with "corrupt HNSW v2 index: missing
+  predecessor OUT record for REV", "missing OUT record on layer 0", "missing
+  forward edge for REV", "Cannot find compound key for HNSW v2" or "Indexed
+  vector not found". All of them rolled back cleanly and the index still
+  verified: reads inside a write transaction see the latest committed data
+  (only its writes are checked against its snapshot), so index maintenance
+  could see another transaction's commit halfway. Single scripts, imperative
+  scripts, multi-statement and governed transactions, system ops and
+  `import_relations` now report every such failure as `TxConflict` (code
+  `tx::conflict`, "transaction conflict with a concurrent writer; retry
+  (cause)"), keeping the original message as the cause. That covers RocksDB
+  `Busy` (validation or deadlock, not `kLockLimit`), `TimedOut` and
+  `TryAgain` (and the same statuses from the `newrocksdb` backend), and an
+  index record that points at a missing one when another transaction
+  committed while this one ran. On a database with no other commit in that
+  time, a missing record is damage and keeps its own message. The engine does
+  not retry by itself, since a script can have side effects: **callers should
+  retry the whole script or transaction on `tx::conflict`**. From Rust,
+  `cozo::is_tx_conflict(&err)` checks for it and `cozo::TX_CONFLICT_CODE`
+  names the code. The Python binding already reports these as
+  `kind == "conflict"`, `retryable == True`. Only the error changes: the same
+  writes fail as before. Measured counts (8 threads × 200 ops, 256 keys,
+  `tests/write_conflict_errors.rs`): HNSW synchronous 717–757 `kBusy` and
+  21–34 "corrupt" before, 759 `tx::conflict` after; deferred maintenance
+  88–294 and 6–14 before, 74 `tx::conflict` after (the conflict count varies
+  with scheduling); FTS-only and no-index relations 11–27 `kBusy` before, all
+  `tx::conflict` after; transaction-time relations, whose commits are
+  serialized, none either way.
+
 - **A bulk-built HNSW index could leave rows that no search returns.**
   `::hnsw create` over existing rows, `::reindex`, and the transaction-time
   index build construct the graph with the flat in-RAM builder, whose

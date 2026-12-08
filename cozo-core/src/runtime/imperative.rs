@@ -308,37 +308,44 @@ impl<'s, S: Storage<'s>> Db<S> {
                 running_queries: self.running_queries.clone(),
             };
 
-            match self.execute_imperative_stmts(
-                ps,
-                &mut tx,
-                &mut cleanups,
-                cur_vld,
-                &callback_targets,
-                &mut callback_collector,
-                &poison,
-                readonly,
-            )? {
-                Left(res) => ret = res,
-                Right(ctrl) => match ctrl {
-                    ControlCode::Termination(res) => {
-                        ret = res;
-                    }
-                    ControlCode::Break(_, span) | ControlCode::Continue(_, span) => {
-                        #[derive(Debug, Error, Diagnostic)]
-                        #[error("control flow has nowhere to go")]
-                        #[diagnostic(code(eval::dangling_ctrl_flow))]
-                        struct DanglingControlFlow(#[label] SourceSpan);
+            let outcome = (|| {
+                let ret;
+                match self.execute_imperative_stmts(
+                    ps,
+                    &mut tx,
+                    &mut cleanups,
+                    cur_vld,
+                    &callback_targets,
+                    &mut callback_collector,
+                    &poison,
+                    readonly,
+                )? {
+                    Left(res) => ret = res,
+                    Right(ctrl) => match ctrl {
+                        ControlCode::Termination(res) => {
+                            ret = res;
+                        }
+                        ControlCode::Break(_, span) | ControlCode::Continue(_, span) => {
+                            #[derive(Debug, Error, Diagnostic)]
+                            #[error("control flow has nowhere to go")]
+                            #[diagnostic(code(eval::dangling_ctrl_flow))]
+                            struct DanglingControlFlow(#[label] SourceSpan);
 
-                        bail!(DanglingControlFlow(span))
-                    }
-                },
-            }
+                            bail!(DanglingControlFlow(span))
+                        }
+                    },
+                }
 
-            for (lower, upper) in cleanups {
-                tx.store_tx.del_range_from_persisted(&lower, &upper)?;
-            }
+                for (lower, upper) in cleanups {
+                    tx.store_tx.del_range_from_persisted(&lower, &upper)?;
+                }
 
-            tx.commit_tx()?;
+                tx.commit_tx()?;
+                Ok(ret)
+            })();
+            // A concurrent writer's failure surfaces as `tx::conflict`
+            // (mnestic fork, runtime/conflict.rs).
+            ret = outcome.map_err(|e| tx.classify_failure(e))?;
         }
         drop(_write_lock_guards);
         drop(writer_admission);

@@ -15,6 +15,7 @@ use crate::data::value::Vector;
 use crate::parse::expr::build_expr;
 use crate::parse::sys::HnswDistance;
 use crate::parse::{CozoScriptParser, Rule};
+use crate::runtime::conflict::{bail_dangling, dangling};
 use crate::runtime::relation::{try_decode_val_only, RelationHandle};
 use crate::runtime::transact::SessionTx;
 use crate::storage::StoreTx;
@@ -846,7 +847,7 @@ impl<'r, 's> VectorCache<'r, 's> {
             };
             match found {
                 Some(tuple) => self.insert_from_tuple(key, &tuple)?,
-                None => bail!("Cannot find compound key for HNSW: {:?}", key),
+                None => bail_dangling!("Cannot find compound key for HNSW: {:?}", key),
             }
         }
         Ok(())
@@ -886,7 +887,7 @@ impl<'r, 's> VectorCache<'r, 's> {
             for (key, ov) in missing.into_iter().zip(overrides) {
                 match ov {
                     Some(Some(tuple)) => self.insert_from_tuple(key, &tuple)?,
-                    Some(None) => bail!("Cannot find compound key for HNSW: {:?}", key),
+                    Some(None) => bail_dangling!("Cannot find compound key for HNSW: {:?}", key),
                     None => from_db.push(key),
                 }
             }
@@ -898,7 +899,7 @@ impl<'r, 's> VectorCache<'r, 's> {
             for (key, tuple) in from_db.into_iter().zip(tuples) {
                 match tuple {
                     Some(tuple) => self.insert_from_tuple(key, &tuple)?,
-                    None => bail!("Cannot find compound key for HNSW: {:?}", key),
+                    None => bail_dangling!("Cannot find compound key for HNSW: {:?}", key),
                 }
             }
             return Ok(());
@@ -913,7 +914,7 @@ impl<'r, 's> VectorCache<'r, 's> {
         for (key, tuple) in missing.iter().zip(tuples) {
             match tuple {
                 Some(tuple) => self.insert_from_tuple(key, &tuple)?,
-                None => bail!("Cannot find compound key for HNSW: {:?}", key),
+                None => bail_dangling!("Cannot find compound key for HNSW: {:?}", key),
             }
         }
         Ok(())
@@ -1017,7 +1018,7 @@ impl<'r, 's> VectorCache<'r, 's> {
                     Some(Some(tuple)) => {
                         self.insert_raw_from_tuple(entry.0.clone(), entry.1, &tuple)?
                     }
-                    Some(None) => bail!("Cannot find compound key for HNSW v2"),
+                    Some(None) => bail_dangling!("Cannot find compound key for HNSW v2"),
                     None => from_db.push(entry),
                 }
             }
@@ -1032,7 +1033,7 @@ impl<'r, 's> VectorCache<'r, 's> {
             for (entry, tuple) in from_db.into_iter().zip(tuples) {
                 match tuple {
                     Some(tuple) => self.insert_raw_from_tuple(entry.0.clone(), entry.1, &tuple)?,
-                    None => bail!("Cannot find compound key for HNSW v2"),
+                    None => bail_dangling!("Cannot find compound key for HNSW v2"),
                 }
             }
             return Ok(());
@@ -1050,7 +1051,7 @@ impl<'r, 's> VectorCache<'r, 's> {
         for (entry, tuple) in missing.into_iter().zip(tuples) {
             match tuple {
                 Some(tuple) => self.insert_raw_from_tuple(entry.0.clone(), entry.1, &tuple)?,
-                None => bail!("Cannot find compound key for HNSW v2"),
+                None => bail_dangling!("Cannot find compound key for HNSW v2"),
             }
         }
         Ok(())
@@ -1789,7 +1790,7 @@ impl SessionTx<'_> {
                         idx_table.encode_key_for_store(&target_self_key, Default::default())?;
                     let target_self_val_bytes = match self.idx_get(idx_table, &target_self_key_bytes)? {
                         Some(bytes) => bytes,
-                        None => bail!("Indexed vector not found, this signifies a bug in the index implementation"),
+                        None => bail_dangling!("Indexed vector not found, this signifies a bug in the index implementation"),
                     };
                     let mut target_self_val =
                         try_decode_val_only(&target_self_key_bytes, &target_self_val_bytes)?;
@@ -2131,7 +2132,7 @@ impl SessionTx<'_> {
                 let old_existing_val = match self.idx_get(idx_table, &old_key_bytes)? {
                     Some(bytes) => bytes,
                     None => {
-                        bail!("Indexed vector not found, this signifies a bug in the index implementation")
+                        bail_dangling!("Indexed vector not found, this signifies a bug in the index implementation")
                     }
                 };
                 let old_existing_val = try_decode_val_only(&old_key_bytes, &old_existing_val)?;
@@ -2353,7 +2354,7 @@ impl SessionTx<'_> {
             count(Counter::HnswAdjScan, 1);
             let out_key = layout_v2::encode_out_key_raw(idx_table.id, cur_level, &candidate);
             let Some(val_bytes) = self.idx_get(idx_table, &out_key)? else {
-                bail!(
+                bail_dangling!(
                     "corrupt HNSW v2 index: missing OUT record on layer {}",
                     cur_level
                 );
@@ -3312,7 +3313,7 @@ impl SessionTx<'_> {
                 let in_key_bytes = idx_table.encode_key_for_store(&in_key, Default::default())?;
                 let incoming_bytes = self
                     .idx_get(idx_table, &in_key_bytes)?
-                    .ok_or_else(|| miette!("corrupt HNSW index: missing reverse edge"))?;
+                    .ok_or_else(|| dangling("corrupt HNSW index: missing reverse edge"))?;
                 let incoming_active = match hnsw_edge_is_deleted_fast(&incoming_bytes) {
                     Some(del) => !del,
                     None => {
@@ -3335,7 +3336,7 @@ impl SessionTx<'_> {
                     let neighbour_val_bytes = self
                         .idx_get(idx_table, &neighbour_self_key_bytes)?
                         .ok_or_else(|| {
-                            miette!("corrupt HNSW index: neighbour self-row is missing")
+                            dangling("corrupt HNSW index: neighbour self-row is missing")
                         })?;
                     let mut neighbour_val =
                         try_decode_val_only(&neighbour_self_key_bytes, &neighbour_val_bytes)?;

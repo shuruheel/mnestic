@@ -89,6 +89,7 @@ pub use fixed_rule::{FixedRule, FixedRuleInputRelation, FixedRulePayload};
 pub use graph::prelude::{DirectedCsrGraph, DirectedNeighbors, DirectedNeighborsWithValues, Graph};
 #[cfg(feature = "columnar-io")]
 pub use runtime::columnar::{ColumnarFileFormat, ColumnarImportOptions, ColumnarImportReport};
+pub use runtime::conflict::{is_tx_conflict, TxConflict, TX_CONFLICT_CODE};
 pub use runtime::db::Db;
 pub use runtime::db::{
     HistoryImportReport, NamedRows, TxTimeColumnSchema, TxTimeExportBundle, TxTimeRelationSchema,

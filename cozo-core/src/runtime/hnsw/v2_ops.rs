@@ -403,7 +403,7 @@ impl SessionTx<'_> {
                 .zip(nb_out_vals)
             {
                 let Some(val_bytes) = opt_val else {
-                    bail!(
+                    bail_dangling!(
                         "Indexed vector not found, this signifies a bug in the index implementation"
                     );
                 };
@@ -954,11 +954,11 @@ impl SessionTx<'_> {
                     .zip(pred_out_vals)
                 {
                     let Some(val_bytes) = opt_val else {
-                        bail!("corrupt HNSW v2 index: missing predecessor OUT record for REV");
+                        bail_dangling!("corrupt HNSW v2 index: missing predecessor OUT record for REV");
                     };
                     let mut u_rec = V2VertexRecord::decode(&val_bytes)?;
                     if !u_rec.remove_entry(&node_bytes) {
-                        bail!("corrupt HNSW v2 index: missing forward edge for REV");
+                        bail_dangling!("corrupt HNSW v2 index: missing forward edge for REV");
                     }
                     if let Some(bypasses) = bypasses_by_src.remove(u_bytes.as_slice()) {
                         let mut added_any = false;
