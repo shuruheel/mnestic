@@ -48,7 +48,11 @@
 // without touching the index); each with automatic upkeep on and off, on the
 // deferred relation, plus the same pacings on a relation with no index (the
 // control: costs that have nothing to do with HNSW). Reports, per setting,
-// the median and range of the per-round p50, and the pooled p99.
+// the median and range of the per-round p50, and the pooled p99, and splits
+// each write's wall time (Linux) into time on a CPU (the thread's CPU clock),
+// time runnable but waiting for a CPU (/proc/thread-self/schedstat), and the
+// rest (blocked: a lock, a condvar, I/O); both are read outside the timed
+// interval.
 //
 // `query`: query latency on the deferred index (one thread, back-to-back,
 // `queries` per phase, k 10, `ef`) in four phases per round: quiet (nothing
@@ -361,6 +365,8 @@ fn main() {
         return;
     }
 
+    wait_quiet(&o);
+    println!("timed phases start, loadavg {}", loadavg());
     let mut rng = StdRng::seed_from_u64(2);
     let mut lat: BTreeMap<(&str, &str), Vec<u64>> = BTreeMap::new();
     // insert new keys
@@ -520,12 +526,45 @@ fn query1(db: &DbInstance, rel: &str, q: &[f32], ef: usize) -> u64 {
 fn med_range(v: &[f64]) -> String {
     let mut s = v.to_vec();
     s.sort_by(|a, b| a.partial_cmp(b).unwrap());
-    format!(
-        "{:.3} ({:.3}–{:.3})",
-        s[s.len() / 2],
-        s[0],
-        s[s.len() - 1]
-    )
+    format!("{:.3} ({:.3}–{:.3})", s[s.len() / 2], s[0], s[s.len() - 1])
+}
+
+/// This thread's (time on a CPU, time waiting on a run queue), in ns: CPU
+/// time from `clock_gettime(CLOCK_THREAD_CPUTIME_ID)` (exact; the schedstat
+/// runtime is only updated at ticks), run-queue wait from
+/// /proc/thread-self/schedstat (updated when the thread is switched in).
+/// Zeros off Linux.
+fn sched_times() -> (u64, u64) {
+    #[cfg(target_os = "linux")]
+    {
+        #[repr(C)]
+        struct Timespec {
+            tv_sec: i64,
+            tv_nsec: i64,
+        }
+        extern "C" {
+            fn clock_gettime(clock: i32, tp: *mut Timespec) -> i32;
+        }
+        const CLOCK_THREAD_CPUTIME_ID: i32 = 3;
+        let mut t = Timespec {
+            tv_sec: 0,
+            tv_nsec: 0,
+        };
+        // SAFETY: `t` is a valid, writable timespec for the call.
+        unsafe { clock_gettime(CLOCK_THREAD_CPUTIME_ID, &mut t) };
+        let cpu = t.tv_sec as u64 * 1_000_000_000 + t.tv_nsec as u64;
+        let s = std::fs::read_to_string("/proc/thread-self/schedstat").unwrap_or_default();
+        let wait = s
+            .split_whitespace()
+            .nth(1)
+            .and_then(|x| x.parse().ok())
+            .unwrap_or(0);
+        (cpu, wait)
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        (0, 0)
+    }
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -555,22 +594,79 @@ fn wait_until(due: Instant, pacing: Pacing) {
 
 fn paced_mode(db: &DbInstance, o: &Opts, gen: &mut Gen) {
     let settings: Vec<(&str, &str, Pacing, bool)> = vec![
-        ("deferred back-to-back upkeep on ", "t_def", Pacing::BackToBack, true),
-        ("deferred sleep       upkeep on ", "t_def", Pacing::Sleep, true),
-        ("deferred spin        upkeep on ", "t_def", Pacing::Spin, true),
-        ("deferred sleep+warm  upkeep on ", "t_def", Pacing::SleepWarm, true),
-        ("deferred back-to-back upkeep off", "t_def", Pacing::BackToBack, false),
-        ("deferred sleep       upkeep off", "t_def", Pacing::Sleep, false),
-        ("deferred spin        upkeep off", "t_def", Pacing::Spin, false),
-        ("deferred sleep+warm  upkeep off", "t_def", Pacing::SleepWarm, false),
-        ("no index back-to-back          ", "t_plain", Pacing::BackToBack, true),
-        ("no index sleep                 ", "t_plain", Pacing::Sleep, true),
-        ("no index spin                  ", "t_plain", Pacing::Spin, true),
+        (
+            "deferred back-to-back upkeep on ",
+            "t_def",
+            Pacing::BackToBack,
+            true,
+        ),
+        (
+            "deferred sleep       upkeep on ",
+            "t_def",
+            Pacing::Sleep,
+            true,
+        ),
+        (
+            "deferred spin        upkeep on ",
+            "t_def",
+            Pacing::Spin,
+            true,
+        ),
+        (
+            "deferred sleep+warm  upkeep on ",
+            "t_def",
+            Pacing::SleepWarm,
+            true,
+        ),
+        (
+            "deferred back-to-back upkeep off",
+            "t_def",
+            Pacing::BackToBack,
+            false,
+        ),
+        (
+            "deferred sleep       upkeep off",
+            "t_def",
+            Pacing::Sleep,
+            false,
+        ),
+        (
+            "deferred spin        upkeep off",
+            "t_def",
+            Pacing::Spin,
+            false,
+        ),
+        (
+            "deferred sleep+warm  upkeep off",
+            "t_def",
+            Pacing::SleepWarm,
+            false,
+        ),
+        (
+            "no index back-to-back          ",
+            "t_plain",
+            Pacing::BackToBack,
+            true,
+        ),
+        (
+            "no index sleep                 ",
+            "t_plain",
+            Pacing::Sleep,
+            true,
+        ),
+        (
+            "no index spin                  ",
+            "t_plain",
+            Pacing::Spin,
+            true,
+        ),
     ];
     let period = Duration::from_nanos(1_000_000_000 / o.rate);
     let mut next_key = o.n as i64;
     let mut p50s: Vec<Vec<f64>> = vec![vec![]; settings.len()];
     let mut pooled: Vec<Vec<u64>> = vec![vec![]; settings.len()];
+    // per setting, pooled per-write (cpu, run-queue wait, blocked) in ns
+    let mut split: Vec<[Vec<u64>; 3]> = vec![Default::default(); settings.len()];
     for round in 0..o.rounds {
         wait_quiet(o);
         println!("round {round} loadavg {}", loadavg());
@@ -586,10 +682,21 @@ fn paced_mode(db: &DbInstance, o: &Opts, gen: &mut Gen) {
                 let v = gen.next();
                 wait_until(start + period * i as u32, pacing);
                 if pacing == Pacing::SleepWarm {
-                    db.run_script("?[x] <- [[1]]", Default::default(), ScriptMutability::Immutable)
-                        .unwrap();
+                    db.run_script(
+                        "?[x] <- [[1]]",
+                        Default::default(),
+                        ScriptMutability::Immutable,
+                    )
+                    .unwrap();
                 }
-                lat.push(put1(db, rel, next_key, &v));
+                let s0 = sched_times();
+                let wall = put1(db, rel, next_key, &v);
+                let s1 = sched_times();
+                let (cpu, rq) = (s1.0 - s0.0, s1.1 - s0.1);
+                lat.push(wall);
+                split[si][0].push(cpu);
+                split[si][1].push(rq);
+                split[si][2].push(wall.saturating_sub(cpu + rq));
                 next_key += 1;
             }
             let p50 = pct(&mut lat, 0.5);
@@ -609,9 +716,12 @@ fn paced_mode(db: &DbInstance, o: &Opts, gen: &mut Gen) {
     );
     for (si, (label, ..)) in settings.iter().enumerate() {
         println!(
-            "  {label} p50 {} ms  p99 {:.3} ms",
+            "  {label} p50 {} ms  p99 {:.3} ms  per-write median: on-CPU {:.3} ms, run-queue wait {:.3} ms, blocked {:.3} ms",
             med_range(&p50s[si]),
-            pct(&mut pooled[si], 0.99)
+            pct(&mut pooled[si], 0.99),
+            pct(&mut split[si][0], 0.5),
+            pct(&mut split[si][1], 0.5),
+            pct(&mut split[si][2], 0.5)
         );
     }
 }
@@ -637,7 +747,7 @@ fn spawn_writer(
                 std::thread::sleep(wait);
             }
             let v = gen.next();
-            if i % 2 == 0 {
+            if i.is_multiple_of(2) {
                 let k = next_key.fetch_add(1, Ordering::Relaxed);
                 ins.push(put1(&db, "t_def", k, &v));
             } else {
@@ -737,7 +847,9 @@ fn scan_mode(db: &DbInstance, o: &Opts, rows: &[(i64, Vec<f32>)], gen: &mut Gen)
     let (n, dim) = (o.n, o.dim);
     let cap = o.cap.unwrap_or(512);
     let deferred = format!(", deferred_maintenance: true, pending_cap: {cap}");
-    let extra: Vec<(i64, Vec<f32>)> = (0..cap as i64).map(|i| (n as i64 + i, gen.next())).collect();
+    let extra: Vec<(i64, Vec<f32>)> = (0..cap as i64)
+        .map(|i| (n as i64 + i, gen.next()))
+        .collect();
     for rel in ["x", "y", "z", "w"] {
         create_rel(db, rel, dim, false);
     }
@@ -745,7 +857,10 @@ fn scan_mode(db: &DbInstance, o: &Opts, rows: &[(i64, Vec<f32>)], gen: &mut Gen)
         let t = Instant::now();
         load(db, rel, rows);
         create_idx(db, rel, dim, &deferred);
-        println!("{rel}: loaded and built in {:.1} s", t.elapsed().as_secs_f64());
+        println!(
+            "{rel}: loaded and built in {:.1} s",
+            t.elapsed().as_secs_f64()
+        );
     }
     create_idx(db, "z", dim, &deferred);
     create_idx(db, "w", dim, "");
@@ -767,61 +882,83 @@ fn scan_mode(db: &DbInstance, o: &Opts, rows: &[(i64, Vec<f32>)], gen: &mut Gen)
     }
     let qs: Vec<Vec<f32>> = (0..1000).map(|_| gen.next()).collect();
     let rels = ["x", "y", "z", "w"];
-    let mut lat: Vec<Vec<u64>> = vec![vec![]; 4];
     // warm-up
     for q in qs.iter().take(100) {
         for rel in rels {
             query1(db, rel, q, o.ef);
         }
     }
-    wait_quiet(o);
-    let load0 = loadavg();
-    for i in 0..o.queries {
-        let q = &qs[i % qs.len()];
-        for j in 0..4 {
-            let r = (i + j) % 4;
-            lat[r].push(query1(db, rels[r], q, o.ef));
-        }
-    }
-    let diff = |a: usize, b: usize| -> Vec<f64> {
-        lat[a]
-            .iter()
-            .zip(&lat[b])
-            .map(|(x, y)| (*x as f64 - *y as f64) / 1e6)
-            .collect()
-    };
-    let (xy, zw) = (diff(0, 1), diff(2, 3));
     let median = |v: &[f64]| {
         let mut s = v.to_vec();
         s.sort_by(|a, b| a.partial_cmp(b).unwrap());
         s[s.len() / 2]
     };
     let mean = |v: &[f64]| v.iter().sum::<f64>() / v.len() as f64;
-    println!(
-        "scan n {n} dim {dim} pending_cap {cap} ef {} queries {} (load {load0} -> {})",
-        o.ef,
-        o.queries,
-        loadavg()
-    );
-    for (r, label) in [
+    let labels = [
         "x  graph n + PENDING full",
         "y  graph n + cap, nothing pending",
         "z  empty graph + PENDING full",
         "w  empty synchronous index",
-    ]
-    .iter()
-    .enumerate()
-    {
-        println!("  {label:<34} {}", summary(&mut lat[r].clone()));
+    ];
+    // per round: median and mean of x - y and of z - w
+    let mut per_round: [Vec<f64>; 4] = Default::default();
+    for round in 0..o.rounds {
+        wait_quiet(o);
+        let load0 = loadavg();
+        let mut lat: Vec<Vec<u64>> = vec![vec![]; 4];
+        for i in 0..o.queries {
+            let q = &qs[i % qs.len()];
+            for j in 0..4 {
+                let r = (i + j) % 4;
+                lat[r].push(query1(db, rels[r], q, o.ef));
+            }
+        }
+        let diff = |a: usize, b: usize| -> Vec<f64> {
+            lat[a]
+                .iter()
+                .zip(&lat[b])
+                .map(|(x, y)| (*x as f64 - *y as f64) / 1e6)
+                .collect()
+        };
+        let (xy, zw) = (diff(0, 1), diff(2, 3));
+        println!(
+            "round {round}: n {n} dim {dim} pending_cap {cap} ef {} queries {} (load {load0} -> {})",
+            o.ef,
+            o.queries,
+            loadavg()
+        );
+        for (r, label) in labels.iter().enumerate() {
+            println!("  {label:<34} {}", summary(&mut lat[r].clone()));
+        }
+        println!(
+            "  scan overhead on a real search (x - y, paired): median {:.3} ms  mean {:.3} ms",
+            median(&xy),
+            mean(&xy)
+        );
+        println!(
+            "  scan alone (z - w, paired):                    median {:.3} ms  mean {:.3} ms",
+            median(&zw),
+            mean(&zw)
+        );
+        for (i, v) in [median(&xy), mean(&xy), median(&zw), mean(&zw)]
+            .into_iter()
+            .enumerate()
+        {
+            per_round[i].push(v);
+        }
     }
     println!(
-        "  scan overhead on a real search (x - y, paired): median {:.3} ms  mean {:.3} ms",
-        median(&xy),
-        mean(&xy)
+        "scan summary n {n} dim {dim} pending_cap {cap}, {} rounds: per-round median (range), ms",
+        o.rounds
     );
     println!(
-        "  scan alone (z - w, paired):                    median {:.3} ms  mean {:.3} ms",
-        median(&zw),
-        mean(&zw)
+        "  x - y: median {}  mean {}",
+        med_range(&per_round[0]),
+        med_range(&per_round[1])
+    );
+    println!(
+        "  z - w: median {}  mean {}",
+        med_range(&per_round[2]),
+        med_range(&per_round[3])
     );
 }
