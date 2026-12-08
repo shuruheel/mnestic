@@ -255,6 +255,38 @@ provenance and licensing.
   `hnsw_build::tests::repair_work_is_linear` and
   `hnsw::verify::tests::bulk_build_reaches_every_row_at_small_m`.
 
+- **Parallel HNSW bulk builds searched worse than serial ones on ordered
+  data.** When keys follow position (time-ordered or pre-sorted rows), the
+  flat builder's workers insert spatial neighbours at the same moment, and
+  two things went wrong that a serial build never meets. A worker writes a
+  node's links top layer first, so another worker's descent (a beam of 1)
+  could land on a node still being inserted, find nothing below it, and
+  link its own node at the edge of the inserted region: on 5,050 points on
+  a line (`x = key`, `m: 16`, `ef_construction: 50`) a k = 1 self-search at
+  `ef: 80` missed rows in 9 of 240 builds on 12 threads (495 rows), with or
+  without 12 extra busy loops, against 0 of 240 serially. Searches above
+  layer 0 now skip nodes still being inserted: 0 of 240, and 0 in 600 more
+  builds with stalls injected after taking a node, before its search, or
+  between choosing and writing its links. And a node joins the graph only
+  once its links are written, so concurrent inserts could not find each
+  other and each linked to older, farther nodes. Each worker now announces the node it is
+  inserting, and a node also links to the announced ones that the
+  neighbour selection keeps, on top of the links it selected from its
+  search. On `hnsw_ab` with keys running cluster by cluster (`order=sorted`;
+  100,000 clustered 384-dim vectors, `m: 16`, `ef_construction: 50`,
+  RocksDB, 8 builds over 2 seeds), recall@10 went from 0.667 / 0.760 /
+  0.806 / 0.834 at `ef` 16 / 32 / 64 / 128 (a serial build: 0.692 / 0.779 /
+  0.823 / 0.840) to 0.763 / 0.889 / 0.943 / 0.966, for a longer build there
+  (median 6.41 s → 7.45 s, +16%: the extra links). With rows in random order
+  recall is unchanged within noise (0.787 / 0.908 / 0.970 / 0.989 before,
+  0.787 / 0.914 / 0.974 / 0.989 after) and so is build time (median of 8 at
+  load 3-6 on 12 cores: 7.66 s → 7.44 s). `runtime/hnsw_build.rs`; guarded by
+  `hnsw_build::tests::descent_skips_nodes_still_being_inserted`,
+  `hnsw_build::tests::parallel_build_of_a_line_finds_every_point` and
+  `hnsw_build::tests::insertion_links_to_a_concurrent_peer`;
+  `probe_ordered_build_quality` measures it, and `hnsw_ab` takes
+  `order=sorted`.
+
 ## 0.21.0 — 2026-12-06
 
 Write and read latency. New HNSW indexes use a packed adjacency layout (v2)
