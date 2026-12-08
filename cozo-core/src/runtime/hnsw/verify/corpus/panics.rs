@@ -586,3 +586,197 @@ damage_tests! {
     /// Panicked: `:put` of the row, `:rm`, index read, export.
     v1_damaged_destination: V1, v1_to;
 }
+
+/// Search latency on a healthy index, for checking that the decode checks
+/// cost nothing measurable: RocksDB, 40,000 rows of 384-dim `F32` (layout
+/// v2, `m: 16`, Cosine), 2,000 queries at `k: 10, ef: 64` after 300 warm-up
+/// queries, three rounds. The index is built once into
+/// `MNESTIC_SEARCH_BENCH_DIR` and reused, so runs before and after a change
+/// search the same graph; the result checksum must match between them.
+///
+/// `MNESTIC_SEARCH_BENCH_DIR=/path cargo test --release -p mnestic --lib
+/// --features storage-rocksdb search_latency_measurement -- --ignored
+/// --nocapture`
+#[cfg(feature = "storage-rocksdb")]
+#[test]
+#[ignore = "measurement; needs MNESTIC_SEARCH_BENCH_DIR"]
+fn search_latency_measurement() {
+    use std::hash::{Hash, Hasher};
+    use std::time::Instant;
+    let dir = std::env::var("MNESTIC_SEARCH_BENCH_DIR").expect("MNESTIC_SEARCH_BENCH_DIR");
+    let n: i64 = 40_000;
+    let dim = 384;
+    let mut s = 0x2545_F491_4F6C_DD1Du64;
+    let mut next = move || {
+        s ^= s << 13;
+        s ^= s >> 7;
+        s ^= s << 17;
+        (s >> 40) as f32 / (1u64 << 24) as f32 - 0.5
+    };
+    let db = DbInstance::new("rocksdb", &dir, "").unwrap();
+    if try_run(
+        &db,
+        &format!(":create pts {{ id: Int => v: <F32; {dim}> }}"),
+        BTreeMap::new(),
+    )
+    .is_ok()
+    {
+        for start in (0..n).step_by(2000) {
+            let rows = (start..(start + 2000).min(n))
+                .map(|id| {
+                    let v: Vec<f32> = (0..dim).map(|_| next()).collect();
+                    DataValue::List(vec![DataValue::from(id), dv(&v)])
+                })
+                .collect();
+            let params = BTreeMap::from([("rows".to_string(), DataValue::List(rows))]);
+            try_run(&db, "?[id, v] <- $rows :put pts { id => v }", params).unwrap();
+        }
+        run(
+            &db,
+            &format!(
+                "::hnsw create pts:idx {{ fields: [v], dim: {dim}, m: 16, dtype: F32, \
+                 distance: Cosine, ef_construction: 64, layout: 2 }}"
+            ),
+        );
+    }
+    let mut q = 0x9E37_79B9_7F4A_7C15u64;
+    let queries: Vec<DataValue> = (0..2300)
+        .map(|_| {
+            let v: Vec<f32> = (0..dim)
+                .map(|_| {
+                    q ^= q << 13;
+                    q ^= q >> 7;
+                    q ^= q << 17;
+                    (q >> 40) as f32 / (1u64 << 24) as f32 - 0.5
+                })
+                .collect();
+            dv(&v)
+        })
+        .collect();
+    let script = "?[id] := ~pts:idx{id | query: $q, k: 10, ef: 64}";
+    for round in 0..3 {
+        let mut lat = Vec::with_capacity(2000);
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        for (i, qv) in queries.iter().enumerate() {
+            let params = BTreeMap::from([("q".to_string(), qv.clone())]);
+            let t = Instant::now();
+            let rows = try_run(&db, script, params).unwrap();
+            let el = t.elapsed();
+            if i >= 300 {
+                lat.push(el.as_nanos() as u64);
+                for r in &rows.rows {
+                    r[0].get_int().hash(&mut h);
+                }
+            }
+        }
+        lat.sort_unstable();
+        let pct = |p: f64| lat[((lat.len() as f64 * p) as usize).min(lat.len() - 1)] as f64 / 1e3;
+        let mean = lat.iter().sum::<u64>() as f64 / lat.len() as f64 / 1e3;
+        eprintln!(
+            "[search-latency] round {round}: p50 {:.1} us, p99 {:.1} us, mean {mean:.1} us, results {:016x}",
+            pct(0.50),
+            pct(0.99),
+            h.finish()
+        );
+    }
+}
+
+/// What the decode checks cost a search, measured as work rather than wall
+/// time (which a loaded machine makes too noisy for a few-percent effect):
+/// the index of `search_latency_measurement` (build it with that test
+/// first), 300 queries at `k: 10, ef: 64` with engine counters on, then the
+/// per-call cost of the two checks the search path gained, on the keys the
+/// index actually stores. `check_neighbour_key` runs once per neighbour
+/// vector fetched; the checked field/sub-index decode replaces an unchecked
+/// one at the same place.
+#[cfg(all(feature = "storage-rocksdb", feature = "test-hooks"))]
+#[test]
+#[ignore = "measurement; needs MNESTIC_SEARCH_BENCH_DIR with the built index"]
+fn neighbour_check_cost_measurement() {
+    use crate::counters::imp as counters;
+    use std::hint::black_box;
+    use std::time::Instant;
+    let dir = std::env::var("MNESTIC_SEARCH_BENCH_DIR").expect("MNESTIC_SEARCH_BENCH_DIR");
+    let db = DbInstance::new("rocksdb", &dir, "").unwrap();
+    let dim = 384;
+    let mut q = 0x9E37_79B9_7F4A_7C15u64;
+    let script = "?[id] := ~pts:idx{id | query: $q, k: 10, ef: 64}";
+    let queries = 300u64;
+    counters::reset(true);
+    let t = Instant::now();
+    for _ in 0..queries {
+        let v: Vec<f32> = (0..dim)
+            .map(|_| {
+                q ^= q << 13;
+                q ^= q >> 7;
+                q ^= q << 17;
+                (q >> 40) as f32 / (1u64 << 24) as f32 - 0.5
+            })
+            .collect();
+        let params = BTreeMap::from([("q".to_string(), dv(&v))]);
+        try_run(&db, script, params).unwrap();
+    }
+    let wall = t.elapsed().as_nanos() as f64 / queries as f64;
+    let snap = counters::snapshot();
+    counters::stop();
+    let per_q = |label: &str| *snap.get(label).unwrap_or(&0) as f64 / queries as f64;
+    let fetched = per_q("hnsw.vec_fetch_keys");
+    eprintln!(
+        "[check-cost] per query: {:.0} records expanded, {:.0} neighbour vectors fetched, wall {:.0} us",
+        per_q("hnsw.adj_scan"),
+        fetched,
+        wall / 1e3
+    );
+    // The entries the index stores: every neighbour key of every layer-0 record.
+    let keys: Vec<(Vec<u8>, u16)> = read(&db, |tx| {
+        let (_, idx, _, _) = handles(tx);
+        let (lo, hi) = encode_out_range_bounds(idx.id);
+        let mut keys = vec![];
+        tx.idx_range_visit(&idx, &lo, &hi, &mut |_, v| {
+            for e in V2VertexRecord::decode(v)?.entries {
+                keys.push((e.key_bytes, e.tuple_key_len));
+            }
+            Ok(keys.len() < 200_000)
+        })
+        .unwrap();
+        keys
+    });
+    let reps = 20;
+    let t = Instant::now();
+    for _ in 0..reps {
+        for (k, tlen) in &keys {
+            black_box(layout_v2::check_neighbour_key(black_box(k), *tlen)).unwrap();
+        }
+    }
+    let check_ns = t.elapsed().as_nanos() as f64 / (reps * keys.len()) as f64;
+    let t = Instant::now();
+    for _ in 0..reps {
+        for (k, tlen) in &keys {
+            black_box(layout_v2::decode_field_and_sub(black_box(
+                &k[*tlen as usize..],
+            )))
+            .unwrap();
+        }
+    }
+    let checked_ns = t.elapsed().as_nanos() as f64 / (reps * keys.len()) as f64;
+    let t = Instant::now();
+    for _ in 0..reps {
+        for (k, tlen) in &keys {
+            let tail = black_box(&k[*tlen as usize..]);
+            let (f, rest) = DataValue::decode_from_key(tail);
+            let (s, _) = DataValue::decode_from_key(rest);
+            black_box((f.get_int(), s.get_int()));
+        }
+    }
+    let unchecked_ns = t.elapsed().as_nanos() as f64 / (reps * keys.len()) as f64;
+    let added = fetched * (check_ns + checked_ns - unchecked_ns);
+    eprintln!(
+        "[check-cost] {} stored keys: check_neighbour_key {check_ns:.1} ns, field/sub decode \
+         checked {checked_ns:.1} ns vs unchecked {unchecked_ns:.1} ns; added per query \
+         {:.2} us = {:.3}% of {:.0} us",
+        keys.len(),
+        added / 1e3,
+        100.0 * added / wall,
+        wall / 1e3
+    );
+}

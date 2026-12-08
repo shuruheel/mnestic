@@ -1448,8 +1448,14 @@ impl SessionTx<'_> {
                         .ok_or_else(|| miette!("corrupt HNSW edge flag"))?
                 }
             };
-            let dst = decode_edge_destination(suffix, n)
-                .map_err(|_| miette!("corrupt HNSW edge row during repair"))?;
+            let dst = decode_edge_destination(suffix, n).map_err(|e| {
+                // Undecodable bytes keep their own error, which names the index.
+                if e.downcast_ref::<super::damage::UndecodableIndexBytes>().is_some() {
+                    e
+                } else {
+                    miette!("corrupt HNSW edge row during repair")
+                }
+            })?;
             if dst != *node {
                 ret.push((dst, !ignored));
             }

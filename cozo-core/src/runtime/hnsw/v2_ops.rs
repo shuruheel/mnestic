@@ -1490,6 +1490,24 @@ impl SessionTx<'_> {
         new_kv: &[DataValue],
         vec_cache: Option<&mut VectorCache<'static, 'static>>,
     ) -> Result<()> {
+        let res = self.hnsw_put_deferred_or_sync_unnamed(
+            manifest, orig_table, idx_table, filter, stack, old, new_kv, vec_cache,
+        );
+        damage::with_index(res, idx_table)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn hnsw_put_deferred_or_sync_unnamed(
+        &mut self,
+        manifest: &HnswIndexManifest,
+        orig_table: &RelationHandle,
+        idx_table: &RelationHandle,
+        filter: Option<&Vec<Bytecode>>,
+        stack: &mut Vec<DataValue>,
+        old: Option<&[DataValue]>,
+        new_kv: &[DataValue],
+        vec_cache: Option<&mut VectorCache<'static, 'static>>,
+    ) -> Result<()> {
         if !manifest.deferred_maintenance {
             match vec_cache {
                 Some(cache) => {
@@ -1525,6 +1543,18 @@ impl SessionTx<'_> {
     /// filter such as `exp > now()` can have held when the row was written
     /// and fail now. A row with neither costs one lookup and one empty scan.
     pub(crate) fn hnsw_remove_deferred_or_sync(
+        &mut self,
+        manifest: &HnswIndexManifest,
+        orig_table: &RelationHandle,
+        idx_table: &RelationHandle,
+        old_row: &[DataValue],
+    ) -> Result<()> {
+        let res =
+            self.hnsw_remove_deferred_or_sync_unnamed(manifest, orig_table, idx_table, old_row);
+        damage::with_index(res, idx_table)
+    }
+
+    fn hnsw_remove_deferred_or_sync_unnamed(
         &mut self,
         manifest: &HnswIndexManifest,
         orig_table: &RelationHandle,
@@ -1724,6 +1754,23 @@ impl SessionTx<'_> {
         changes: &[(Option<&Tuple>, Option<Tuple>)],
         commit_tt: i64,
     ) -> Result<()> {
+        let res = self.maintain_tt_hnsw_deferred_unnamed(
+            manifest, orig_table, idx_table, filter, stack, changes, commit_tt,
+        );
+        damage::with_index(res, idx_table)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn maintain_tt_hnsw_deferred_unnamed(
+        &mut self,
+        manifest: &HnswIndexManifest,
+        orig_table: &RelationHandle,
+        idx_table: &RelationHandle,
+        filter: Option<&Vec<Bytecode>>,
+        stack: &mut Vec<DataValue>,
+        changes: &[(Option<&Tuple>, Option<Tuple>)],
+        commit_tt: i64,
+    ) -> Result<()> {
         manifest.validate_deferred_config()?;
         let key_len = orig_table.index_key_len();
         // (old row, new entries, tuple key). Whether the old row is in the
@@ -1879,6 +1926,24 @@ impl SessionTx<'_> {
     ///
     /// Returns `(batch_drained, has_more_pending)`.
     pub(crate) fn drain_hnsw_pending_batch_v2(
+        &mut self,
+        orig_table: &RelationHandle,
+        idx_table: &RelationHandle,
+        manifest: &HnswIndexManifest,
+        max_rows: usize,
+        time_budget: std::time::Duration,
+    ) -> Result<(usize, bool)> {
+        let res = self.drain_hnsw_pending_batch_v2_unnamed(
+            orig_table,
+            idx_table,
+            manifest,
+            max_rows,
+            time_budget,
+        );
+        damage::with_index(res, idx_table)
+    }
+
+    fn drain_hnsw_pending_batch_v2_unnamed(
         &mut self,
         orig_table: &RelationHandle,
         idx_table: &RelationHandle,
