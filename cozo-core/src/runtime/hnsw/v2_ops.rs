@@ -472,30 +472,28 @@ impl SessionTx<'_> {
                 }
             }
 
-            // Orphan guard: if every neighbour declined its back-link, restore one.
-            if kept_links == 0 && !x_entries.is_empty() {
-                let mut by_distance: Vec<(CompoundKey, f64)> = x_entries
-                    .iter()
-                    .map(|e| {
-                        Ok((
-                            layout_v2::decode_compound_key(&e.key_bytes, key_len)?,
-                            e.dist,
-                        ))
-                    })
-                    .collect::<Result<Vec<_>>>()?;
-                by_distance.sort_by(|a, b| {
-                    OrderedFloat(a.1)
-                        .cmp(&OrderedFloat(b.1))
-                        .then_with(|| a.0.cmp(&b.0))
-                });
-                self.hnsw_restore_in_link(
-                    &inserted_key,
-                    &by_distance,
+            // Orphan guard: if every neighbour declined its back-link, restore
+            // one without cutting any existing path.
+            if kept_links == 0
+                && !x_entries.is_empty()
+                && !self.hnsw_restore_in_link_v2(
+                    &inserted_bytes,
+                    inserted_tlen,
+                    q,
+                    &x_entries,
                     current_level,
                     m_max,
                     idx_table,
-                    true,
-                )?;
+                    orig_table,
+                    vec_cache,
+                )?
+            {
+                repair::emit_repair_fallback(
+                    &orig_table.name,
+                    "insertion",
+                    current_level,
+                    "no in-link for the inserted vertex within the search bound",
+                );
             }
         }
 
@@ -873,23 +871,16 @@ impl SessionTx<'_> {
                     ) {
                         Ok(plan) => plan,
                         Err(err) => match repair::repair_limit_reason(&err) {
-                            Some(reason) => {
-                                repair::emit_repair_fallback(
-                                    &orig_table.name,
-                                    "removal",
-                                    layer,
-                                    reason,
-                                );
-                                self.hnsw_plan_reconnect_fallback_v2(
-                                    &compound_key,
-                                    layer,
-                                    &out_rec,
-                                    &rev_raw,
-                                    orig_table,
-                                    idx_table,
-                                    vec_cache,
-                                )?
-                            }
+                            Some(_) => self.hnsw_plan_remove_connect_or_fallback_v2(
+                                &compound_key,
+                                layer,
+                                &out_rec,
+                                &rev_raw,
+                                manifest,
+                                orig_table,
+                                idx_table,
+                                vec_cache,
+                            )?,
                             None => return Err(err),
                         },
                     }
@@ -907,23 +898,16 @@ impl SessionTx<'_> {
                 ) {
                     Ok(plan) => plan,
                     Err(err) => match repair::repair_limit_reason(&err) {
-                        Some(reason) => {
-                            repair::emit_repair_fallback(
-                                &orig_table.name,
-                                "removal",
-                                layer,
-                                reason,
-                            );
-                            self.hnsw_plan_reconnect_fallback_v2(
-                                &compound_key,
-                                layer,
-                                &out_rec,
-                                &rev_raw,
-                                orig_table,
-                                idx_table,
-                                vec_cache,
-                            )?
-                        }
+                        Some(_) => self.hnsw_plan_remove_connect_or_fallback_v2(
+                            &compound_key,
+                            layer,
+                            &out_rec,
+                            &rev_raw,
+                            manifest,
+                            orig_table,
+                            idx_table,
+                            vec_cache,
+                        )?,
                         None => return Err(err),
                     },
                 }
@@ -995,6 +979,53 @@ impl SessionTx<'_> {
                     let rev_del =
                         layout_v2::encode_rev_key_raw(idx_table.id, layer, &node_bytes, u_bytes);
                     self.idx_del(idx_table, &rev_del)?;
+                }
+            }
+
+            // 3b. Connectivity-plan edges from vertices that do not link to the
+            //     removed vertex (`hnsw_plan_remove_connect_v2`), in canonical
+            //     ascending `key_bytes` order.
+            let mut other_sources: Vec<(Vec<u8>, Vec<(Vec<u8>, u16, f64)>)> =
+                bypasses_by_src.into_iter().collect();
+            other_sources.sort_by(|a, b| a.0.cmp(&b.0));
+            for (u_bytes, bypasses) in other_sources {
+                if u_bytes == node_bytes {
+                    bail!("HNSW v2 internal error: removal plan links from the removed vertex");
+                }
+                let u_out_key = layout_v2::encode_out_key_raw(idx_table.id, layer, &u_bytes);
+                let Some(val_bytes) = self.idx_get(idx_table, &u_out_key)? else {
+                    bail!("HNSW v2 internal error: removal plan links from a missing vertex");
+                };
+                let mut u_rec = V2VertexRecord::decode(&val_bytes)?;
+                let mut added_any = false;
+                for (v_bytes, v_tlen, dist) in bypasses {
+                    if u_rec.find_entry(&v_bytes).is_none() {
+                        u_rec.entries.push(V2NeighbourEntry {
+                            dist,
+                            tuple_key_len: v_tlen,
+                            key_bytes: v_bytes.clone(),
+                        });
+                        let rev_add =
+                            layout_v2::encode_rev_key_raw(idx_table.id, layer, &v_bytes, &u_bytes);
+                        self.idx_put(idx_table, &rev_add, &[])?;
+                        added_any = true;
+                    }
+                }
+                if !added_any {
+                    continue;
+                }
+                if u_rec.entries.len() > cap {
+                    bail!(
+                        "HNSW v2 internal error: removal connectivity produced degree {} > cap {}",
+                        u_rec.entries.len(),
+                        cap
+                    );
+                }
+                u_rec.sort_entries();
+                u_rec.clear_diverse_prefix();
+                self.idx_put(idx_table, &u_out_key, &u_rec.encode()?)?;
+                if let Some(touched) = touched_neighbours.as_deref_mut() {
+                    touched.insert(layout_v2::decode_compound_key(&u_bytes, key_len)?);
                 }
             }
 
@@ -1490,6 +1521,24 @@ impl SessionTx<'_> {
         new_kv: &[DataValue],
         vec_cache: Option<&mut VectorCache<'static, 'static>>,
     ) -> Result<()> {
+        let res = self.hnsw_put_deferred_or_sync_unnamed(
+            manifest, orig_table, idx_table, filter, stack, old, new_kv, vec_cache,
+        );
+        damage::with_index(res, idx_table)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn hnsw_put_deferred_or_sync_unnamed(
+        &mut self,
+        manifest: &HnswIndexManifest,
+        orig_table: &RelationHandle,
+        idx_table: &RelationHandle,
+        filter: Option<&Vec<Bytecode>>,
+        stack: &mut Vec<DataValue>,
+        old: Option<&[DataValue]>,
+        new_kv: &[DataValue],
+        vec_cache: Option<&mut VectorCache<'static, 'static>>,
+    ) -> Result<()> {
         if !manifest.deferred_maintenance {
             match vec_cache {
                 Some(cache) => {
@@ -1525,6 +1574,18 @@ impl SessionTx<'_> {
     /// filter such as `exp > now()` can have held when the row was written
     /// and fail now. A row with neither costs one lookup and one empty scan.
     pub(crate) fn hnsw_remove_deferred_or_sync(
+        &mut self,
+        manifest: &HnswIndexManifest,
+        orig_table: &RelationHandle,
+        idx_table: &RelationHandle,
+        old_row: &[DataValue],
+    ) -> Result<()> {
+        let res =
+            self.hnsw_remove_deferred_or_sync_unnamed(manifest, orig_table, idx_table, old_row);
+        damage::with_index(res, idx_table)
+    }
+
+    fn hnsw_remove_deferred_or_sync_unnamed(
         &mut self,
         manifest: &HnswIndexManifest,
         orig_table: &RelationHandle,
@@ -1724,6 +1785,23 @@ impl SessionTx<'_> {
         changes: &[(Option<&Tuple>, Option<Tuple>)],
         commit_tt: i64,
     ) -> Result<()> {
+        let res = self.maintain_tt_hnsw_deferred_unnamed(
+            manifest, orig_table, idx_table, filter, stack, changes, commit_tt,
+        );
+        damage::with_index(res, idx_table)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn maintain_tt_hnsw_deferred_unnamed(
+        &mut self,
+        manifest: &HnswIndexManifest,
+        orig_table: &RelationHandle,
+        idx_table: &RelationHandle,
+        filter: Option<&Vec<Bytecode>>,
+        stack: &mut Vec<DataValue>,
+        changes: &[(Option<&Tuple>, Option<Tuple>)],
+        commit_tt: i64,
+    ) -> Result<()> {
         manifest.validate_deferred_config()?;
         let key_len = orig_table.index_key_len();
         // (old row, new entries, tuple key). Whether the old row is in the
@@ -1879,6 +1957,24 @@ impl SessionTx<'_> {
     ///
     /// Returns `(batch_drained, has_more_pending)`.
     pub(crate) fn drain_hnsw_pending_batch_v2(
+        &mut self,
+        orig_table: &RelationHandle,
+        idx_table: &RelationHandle,
+        manifest: &HnswIndexManifest,
+        max_rows: usize,
+        time_budget: std::time::Duration,
+    ) -> Result<(usize, bool)> {
+        let res = self.drain_hnsw_pending_batch_v2_unnamed(
+            orig_table,
+            idx_table,
+            manifest,
+            max_rows,
+            time_budget,
+        );
+        damage::with_index(res, idx_table)
+    }
+
+    fn drain_hnsw_pending_batch_v2_unnamed(
         &mut self,
         orig_table: &RelationHandle,
         idx_table: &RelationHandle,

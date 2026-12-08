@@ -1539,9 +1539,11 @@ impl<'s, S: Storage<'s>> Db<S> {
     }
 
     /// One round of automatic upkeep over `wanted`: each index drains up to
-    /// `max(pending_cap / 2, 1)` rows; an index that may have more is wanted
-    /// again, so the round repeats until its PENDING records are gone. A
-    /// failure is logged and backs the index off for 30 s.
+    /// `max(pending_cap / 2, 1)` rows; an index that may have more, or whose
+    /// drain a stop request interrupted, is wanted again, so the round
+    /// repeats until its PENDING records are gone. An index another drain
+    /// holds is skipped and wanted again when that drain ends. A failure (or
+    /// panic) is logged and backs the index off for 30 s.
     pub(crate) fn drain_wanted_hnsw_indexes(
         &'s self,
         wanted: &BTreeSet<crate::runtime::relation::RelationId>,
@@ -1557,18 +1559,31 @@ impl<'s, S: Storage<'s>> Db<S> {
                 return;
             }
         };
+        // Marks this round does not finish (more pending, or a stop request
+        // before or during the index's drain) are put back, so the worker
+        // carries on, or resumes when upkeep is turned back on.
+        let mut unfinished = BTreeSet::new();
         for (_, idx_handle, manifest) in indexes {
             if !wanted.contains(&idx_handle.id) {
                 continue;
             }
             if should_stop() {
-                return;
+                unfinished.insert(idx_handle.id);
+                continue;
             }
             let budget = manifest.drain_trigger() as usize;
-            match self.drain_one_hnsw_index(idx_handle.id, Some(budget), should_stop, false) {
+            // A panic is a failed drain: it must neither kill the worker
+            // nor reach a caller whose script has already committed. The
+            // drain's guards and transaction unwind; the locks it may poison
+            // are taken poison-tolerantly elsewhere.
+            let drained = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                self.drain_one_hnsw_index(idx_handle.id, Some(budget), should_stop, false)
+            }))
+            .unwrap_or_else(|_| Err(miette!("drain panicked")));
+            match drained {
                 Ok(drained) => {
-                    if drained >= budget && !should_stop() {
-                        self.hnsw_deferred.want(idx_handle.id);
+                    if drained >= budget || should_stop() {
+                        unfinished.insert(idx_handle.id);
                     }
                 }
                 Err(error) => {
@@ -1579,6 +1594,9 @@ impl<'s, S: Storage<'s>> Db<S> {
                     );
                 }
             }
+        }
+        for id in unfinished {
+            self.hnsw_deferred.requeue(id);
         }
     }
 
@@ -1600,12 +1618,21 @@ impl<'s, S: Storage<'s>> Db<S> {
         // so it returns with the index drained even while the background
         // worker is at it.
         let _drain_guard = loop {
-            match self.hnsw_deferred.try_acquire_drain(target_idx_id) {
+            let guard = if wait_turn {
+                self.hnsw_deferred.try_acquire_drain(target_idx_id)
+            } else {
+                self.hnsw_deferred.try_acquire_drain_for_upkeep(target_idx_id)
+            };
+            match guard {
                 Some(guard) => break guard,
                 None if wait_turn => std::thread::sleep(std::time::Duration::from_millis(1)),
                 None => return Ok(0),
             }
         };
+        #[cfg(test)]
+        if self.hnsw_deferred.panic_next_drain.swap(false, Ordering::AcqRel) {
+            panic!("test: injected drain panic");
+        }
 
         let (is_tt, base_name) = {
             let tx = self.transact()?;
@@ -6127,7 +6154,7 @@ fn export_relation_raw(tx: &SessionTx<'_>, handle: &RelationHandle) -> Result<Na
         .chain(handle.metadata.non_keys.iter())
         .map(|col| col.name.to_string())
         .collect();
-    if handle.hnsw_v2_view.is_some() {
+    if handle.hnsw_view.is_some() {
         // A layout-v2 HNSW index exports its rows in the documented v1 shape.
         let rows = handle.scan_all(tx).collect::<Result<Vec<_>>>()?;
         return Ok(NamedRows::new(headers, rows));

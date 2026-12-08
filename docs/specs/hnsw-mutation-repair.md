@@ -180,7 +180,8 @@ alone rather than failing the write.
 - Insertion: if every neighbour declined or pruned its link back to the new
   vertex on a layer, the nearest neighbour that can takes it back: with spare
   degree it simply adds the link; at the cap it swaps out its farthest edge
-  whose target keeps another in-edge.
+  whose target keeps another in-edge. (Layout v1 only from the unreleased
+  insertion fix below; layout v2 swaps only detour-backed edges.)
 - Heuristic fallback shrink: an edge the heuristic would drop that is its
   target's only in-edge is kept, in exchange for the farthest selected edge
   whose target keeps another. The selection never grows.
@@ -198,6 +199,75 @@ Each fallback emits a structured `hnsw.repair_fallback` warning (`::warnings`,
 that repair within bounds keep the full path-preservation guarantee. Errors other
 than repair limits (corruption, missing vectors, I/O) still fail the write and
 still block commit through the incomplete-mutation guard.
+
+### Removal connectivity plan (unreleased, layout v2)
+
+The one-edge removal fallback above does not preserve paths, and the exact
+plan hits the degree cap far more often than the cap is truly binding: it adds
+a bypass for every in-/out-neighbour pair it cannot prove connected and prunes
+them farthest first with no regard to degree, so several bypasses pile up on
+one in-neighbour near the cap while its neighbours have room. At `m: 2` (layer
+0 cap 4) on clustered 2-d data, 8 of 2,896 single-row removals fell back and 4
+of those left rows unreachable from the entry point on layer 0: a fallback at
+a vertex bridging two clusters cuts the far cluster off (a randomized fuzz of
+deferred maintenance found it at `m: 3`).
+`::hnsw verify` did not report it either: its reachability walk followed
+upper-layer edges too, which search does not do on layer 0.
+
+On layout v2, a removal whose exact plan hits any repair limit now tries a
+degree-aware plan (`hnsw_plan_remove_connect_v2`) before the one-edge
+fallback. It takes the strongly connected components of the incident
+vertices' surviving edges (in topological order), then:
+
+1. joins the components holding an in-neighbour in a cycle, one edge each
+   from a vertex with spare degree (every in-neighbour has one, the slot of
+   its edge to the removed vertex), ordered greedily by nearest link;
+2. gives every component of out-neighbours the cycle does not reach one edge
+   from a reached incident vertex with spare degree, nearest pair first;
+3. if no reached incident vertex has room, searches forward from the reached
+   set over stored edges (at most 1,024 vertices and 16,384 adjacency rows)
+   and either finds the component already reachable or links it from a
+   reached vertex outside the neighbourhood that has spare degree;
+4. drops each added incident-to-incident edge whose source still reaches its
+   target over the other local edges, farthest first.
+
+It only adds edges, each within its source's cap, so every in-neighbour
+still reaches every out-neighbour and every path between survivors survives.
+A plan edge may start at a vertex that is not an in-neighbour of the removed
+vertex (another incident vertex, or the external relay of step 3); the fused
+write updates that vertex's `OUT` record and `REV` rows in the same
+transaction. The one-edge fallback and its warning remain only for when step
+3 finds no vertex with spare degree within its bound, or a vertex count or
+vector bound is exceeded. Layout v1 removals are unchanged.
+
+### Insertion orphan guard without path loss (unreleased, layout v2)
+
+On layout v2 a neighbour shrink only runs at the cap, so its bounded
+fallback always declines the new link and keeps every existing edge (the
+heuristic-with-protection branch needs a record already over the cap). The
+orphan guard that follows when every neighbour declined was the one place an
+insert could cut paths: a full neighbour swapped out its farthest edge whose
+target "keeps another in-edge", but that in-edge could come from a vertex
+only the swapped-out edge reached (a cycle hanging off the graph). On small
+random and clustered data it cut layer 0 in 17 of about 236,000 inserts, all
+at `m: 2` (about 1 in 4,600 there). The v2 guard (`hnsw_restore_in_link_v2`) now gives the new vertex
+`x` an in-link without losing a path, trying in order:
+
+1. a neighbour with spare degree, nearest first (as before);
+2. a full neighbour `n`, nearest first, swapping out its farthest edge
+   `n -> y` that a detour replaces: `x -> y` itself (`n -> x -> y`), or an
+   edge `w -> y` from another out-neighbour `w` of `n` or of `x` (checked by
+   point reads of `REV`, at most 16,384);
+3. the first vertex with spare degree that a forward search from the
+   neighbours over stored edges reaches (at most 1,024 vertices), which takes
+   the link.
+
+If all three fail, `x` keeps no in-link on that layer and the insert emits a
+`hnsw.repair_fallback` warning; no existing path is lost. Layout v1 keeps
+the 0.19.2 swap.
+
+`::hnsw verify` now walks only layer-0 edges from the entry point when it
+counts unreachable vertices.
 
 ## Acceptance
 

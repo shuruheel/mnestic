@@ -46,9 +46,13 @@ provenance and licensing.
     transactions (at most 32 rows, 16 on transaction-time relations, and
     about 20 ms each), so a writer waits for at most one of them; a script
     never pays for a drain. `Db::set_hnsw_deferred_upkeep(false)` turns it
-    off; `Db::drain_hnsw_pending(max_rows)` drains synchronously on your
-    schedule. On wasm32, without threads, the drain runs after scripts on
-    the caller's thread once the list reaches half the cap.
+    off, and turning it back on resumes a drain it interrupted;
+    `Db::drain_hnsw_pending(max_rows)` drains synchronously on your
+    schedule, and the worker finishes whatever such a call leaves pending.
+    A drain that fails or panics is logged and backs that index off for
+    30 s; it never stops the worker or reaches a script. On wasm32, without threads, the
+    drain runs after scripts on the caller's thread once the list reaches
+    half the cap.
   - Only inserts are deferred. Deleting a row that is in the graph, or a row
     leaving the index's `filter`, removes it synchronously (the cost of a
     delete today). Replacing a row's vectors removes the old vectors
@@ -124,6 +128,102 @@ provenance and licensing.
   draft for extending it to them. New bridge calls
   `TxBuilder::snapshot_reads` and `Tx::set_snapshot_reads` in
   `mnestic-rocks`, which must be published before `mnestic`.
+
+- **Deleting or replacing a row could leave other rows that no search
+  returns (layout v2).** When the path-preserving repair of a removed vertex
+  could not fit its bypass edges under the degree cap, the removal fell back
+  to one replacement edge per in-neighbour and a `hnsw.repair_fallback`
+  warning. At a vertex bridging two clusters that cut the far cluster off the
+  entry point, so an exhaustive search (`k` and `ef` above the row count)
+  missed committed rows until `::reindex`. Found by a randomized fuzz of
+  deferred maintenance (`m: 3`, `ef_construction: 8`: one removal left 6 to
+  10 rows unreachable in 30 of 40 replays); it was not specific to deferred
+  maintenance. The exact plan was the problem more often than the cap: it
+  prunes its bypasses by distance alone, so they piled up on one in-neighbour
+  while others had room. A removal that hits a repair limit now first tries a
+  degree-aware plan: it links the strongly connected components of the
+  removed vertex's neighbours in a cycle and reaches every remaining
+  out-neighbour component from a vertex with spare degree, nearest first,
+  searching a bounded distance beyond the neighbourhood when no neighbour has
+  room. It only adds edges within the cap, so every path between surviving
+  vertices survives. Over 69,000 single-row deletes and replaces on small
+  random and clustered data at `m` 2 to 4 (plain and transaction-time
+  relations), 8 removals had left rows unreachable on layer 0 (4 in 1,448 on
+  clustered 2-d data at `m: 2`) and removal fallbacks fell from 70 to 8, none
+  of them on layer 0; afterwards none did. The one-edge fallback remains for
+  when the bounded search finds no vertex with spare degree. Single-row
+  synchronous delete latency is unchanged within noise (`hnsw_deferred_latency`,
+  RocksDB, 40,000 384-dim rows, `m: 16`: median p50 of five runs 0.96 ms
+  before and after, on a heavily loaded host). Layout 1 removals and
+  insertion fallbacks, which can still cut reachability at very small `m`,
+  are unchanged. `runtime/hnsw/repair.rs` (`hnsw_plan_remove_connect_v2`);
+  guarded by
+  `hnsw::removal_reachability_tests::removal_never_disconnects_layer0_seeded`
+  and `delete_heavy_churn_keeps_every_row_reachable`.
+
+- **Inserting a row could leave other rows that no search returns (layout
+  v2).** When every neighbour of a new vertex was at the degree cap and
+  declined its link back, the insertion's orphan guard made a full neighbour
+  swap out its farthest edge whose target "kept another in-edge". That
+  in-edge could come from a vertex only the swapped-out edge reached, so a
+  whole loop of rows could drop off layer 0 and out of exhaustive search
+  until `::reindex`. On small random and clustered data (plain and
+  transaction-time relations, `m` 2 to 4), 17 of about 236,000 inserts
+  (counting the insert half of replaces) did this, all at `m: 2`: about 1 in
+  4,600 there. The layout v2 guard
+  now swaps out only an edge a detour replaces (the new vertex's own link
+  to the target, or a link to it from another out-neighbour of either
+  vertex), and otherwise links the new vertex from the first vertex with
+  spare degree a bounded forward search from its neighbours reaches. If
+  that finds nothing either, the new vertex stays without an in-link on that
+  layer and the insert emits a `hnsw.repair_fallback` warning; no existing
+  path is lost. Afterwards the same runs showed no insert or removal that
+  cut layer 0. Single-row synchronous insert latency is unchanged within
+  noise (`hnsw_deferred_latency`, RocksDB, 40,000 384-dim rows, `m: 16`,
+  four rounds running the two builds side by side: p50 4.20 ms before,
+  4.30 ms after, round differences of both signs within ±0.31 ms). The
+  orphan guard runs only when every neighbour declined, which `m: 16`
+  almost never meets. Layout 1 keeps the old swap.
+  `runtime/hnsw/repair.rs` (`hnsw_restore_in_link_v2`); guarded by
+  `hnsw::removal_reachability_tests::insert_never_disconnects_layer0_seeded`.
+
+- **`::hnsw verify` under-reported unreachable rows.** Its reachability walk
+  from the entry point also followed upper-layer edges, but search explores
+  only layer-0 edges once it reaches layer 0, so rows that only an upper-layer
+  edge led to were reported reachable. The walk now uses layer 0 only, as the
+  verification spec describes; the removal failure above was invisible to it
+  in most runs.
+
+- **Damaged HNSW index bytes panicked searches and writes instead of
+  failing them.** The memcmp key decoder panics on malformed bytes, and every
+  ordinary reader of an HNSW index decoded stored bytes with it unchecked.
+  These readers were search (plain, filtered and hybrid), `:put` and `:rm`
+  maintenance, the deferred drain, a Datalog read of the index relation, and
+  export. `::hnsw verify` had already been fixed (D17, D18), but the
+  operations it diagnoses had not. On the integrity corpus
+  (`runtime/hnsw/verify/corpus/panics.rs`: 22 damage classes, 17 operations,
+  mem, SQLite and RocksDB), 16 classes panicked at least one operation (69
+  operation × class cells) on both layouts. The damage included a neighbour
+  entry with a damaged field/sub-index suffix or tuple key, a truncated `REV`
+  key, an `OUT`, `REV`, `PENDING` or canary entry-point key whose value bytes
+  do not decode, and damaged v1 edge keys. Stored bytes are now checked with
+  `memcmp::checked_key_value_len` where they enter decoding: the `layout_v2`
+  key and entry decoders, `decode_edge_destination`, the search's batched
+  neighbour fetch (once per vertex fetched), and the v1-shaped read view. That
+  view now also serves layout-v1 index relations, so v1 reads and exports are
+  checked as well. The v1 entry-point and self-row scans are checked too.
+  Each of these operations now fails with `hnsw::index_damaged`:
+  `HNSW index pts:idx is damaged: undecodable …`, with the help text "run
+  `::hnsw verify pts:idx` to list the damage, then `::reindex pts`".
+  Healthy indexes behave as before, and `::reindex` still heals every class.
+  Search pays for one check per neighbour vector it fetches. On 40,000
+  random 384-dim vectors (RocksDB, `m: 16`, `k: 10`, `ef: 64`), a query
+  fetches about 1,955 vectors, and the check plus the checked field/sub-index
+  decode add about 17 ns each, so about 33 µs per query, or 0.6% of the
+  5.5 ms p50. Wall-clock A/B runs with identical results (p50 5.39 ms before,
+  5.64 ms after; medians of 9 rounds) stayed inside the noise of the loaded
+  host. `runtime/hnsw/damage.rs`; guarded by
+  `hnsw::verify::corpus::panics`.
 
 - **A bulk-built HNSW index could leave rows that no search returns.**
   `::hnsw create` over existing rows, `::reindex`, and the transaction-time

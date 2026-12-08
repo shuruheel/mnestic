@@ -69,6 +69,37 @@ impl Drop for TestHnswLayoutGuard {
     }
 }
 
+#[cfg(test)]
+std::thread_local! {
+    static TEST_LEVEL_RNG: std::cell::RefCell<Option<rand::rngs::StdRng>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// Test-only thread-local guard that makes `get_random_level` draw from a
+/// seeded RNG, so graph shapes (and the regressions that depend on them)
+/// replay deterministically.
+#[cfg(test)]
+pub(crate) struct TestHnswLevelSeedGuard {
+    prev: Option<rand::rngs::StdRng>,
+}
+
+#[cfg(test)]
+impl TestHnswLevelSeedGuard {
+    pub(crate) fn set(seed: u64) -> Self {
+        use rand::SeedableRng;
+        let prev =
+            TEST_LEVEL_RNG.with(|c| c.replace(Some(rand::rngs::StdRng::seed_from_u64(seed))));
+        Self { prev }
+    }
+}
+
+#[cfg(test)]
+impl Drop for TestHnswLevelSeedGuard {
+    fn drop(&mut self) {
+        TEST_LEVEL_RNG.with(|c| *c.borrow_mut() = self.prev.take());
+    }
+}
+
 pub(crate) const HNSW_DEFAULT_PENDING_CAP: u32 = 512;
 pub(crate) const HNSW_MAX_PENDING_CAP: u32 = 4096;
 
@@ -299,9 +330,22 @@ impl HnswIndexManifest {
         Ok(self.layout_version == HNSW_LAYOUT_V2)
     }
 
+    /// A uniform draw in `[0, 1)`; from the seeded test RNG when a
+    /// `TestHnswLevelSeedGuard` is active on this thread.
+    fn uniform_level_draw() -> f64 {
+        #[cfg(test)]
+        {
+            let seeded =
+                TEST_LEVEL_RNG.with(|c| c.borrow_mut().as_mut().map(|rng| rng.gen_range(0.0..1.0)));
+            if let Some(u) = seeded {
+                return u;
+            }
+        }
+        rand::thread_rng().gen_range(0.0..1.0)
+    }
+
     pub(crate) fn get_random_level(&self) -> i64 {
-        let mut rng = rand::thread_rng();
-        let uniform_num: f64 = rng.gen_range(0.0..1.0);
+        let uniform_num = Self::uniform_level_draw();
         let r = -uniform_num.ln() * self.level_multiplier;
         // the level is the largest integer smaller than r
         -(r.floor() as i64)
@@ -319,6 +363,7 @@ impl HnswIndexManifest {
     }
 }
 
+pub(crate) mod damage;
 pub(crate) mod deferred;
 #[cfg(test)]
 mod deferred_invariant_tests;
@@ -326,6 +371,8 @@ mod deferred_invariant_tests;
 mod deferred_review_tests;
 #[cfg(test)]
 mod deferred_tests;
+#[cfg(test)]
+mod removal_reachability_tests;
 pub(crate) mod kernels;
 pub(crate) mod layout_v2;
 mod repair;
@@ -1002,6 +1049,11 @@ impl<'r, 's> VectorCache<'r, 's> {
         if missing.is_empty() {
             return Ok(());
         }
+        // Stored entry bytes become base-row keys and get decoded below:
+        // check them first (once per vertex a search fetches).
+        for (k, tlen) in &missing {
+            layout_v2::check_neighbour_key(k, *tlen)?;
+        }
         if let Some((ref shared, token)) = self.shadow {
             let encoded_keys: Vec<Vec<u8>> = missing
                 .iter()
@@ -1295,14 +1347,14 @@ impl SessionTx<'_> {
         let Some(new) = new_row else {
             return Ok(res);
         };
-        let ep_res = idx_table
-            .scan_bounded_prefix(
-                self,
-                &[],
-                &[DataValue::from(i64::MIN)],
-                &[DataValue::from(0)],
-            )
-            .next();
+        let ep_res = v1_view::checked_scan_bounded_prefix(
+            idx_table,
+            self,
+            &[],
+            &[DataValue::from(i64::MIN)],
+            &[DataValue::from(0)],
+        )
+        .next();
         let Some(ep_item) = ep_res else {
             return Ok(res);
         };
@@ -1596,14 +1648,14 @@ impl SessionTx<'_> {
         count(Counter::HnswInsert, 1);
         let ep_res = {
             let _t = timer(Counter::HnswEntryPoint, Counter::HnswEntryPointNs);
-            idx_table
-                .scan_bounded_prefix(
-                    self,
-                    &[],
-                    &[DataValue::from(i64::MIN)],
-                    &[DataValue::from(0)],
-                )
-                .next()
+            v1_view::checked_scan_bounded_prefix(
+                idx_table,
+                self,
+                &[],
+                &[DataValue::from(i64::MIN)],
+                &[DataValue::from(0)],
+            )
+            .next()
         };
         if let Some(ep) = ep_res {
             let ep = ep?;
@@ -1855,7 +1907,6 @@ impl SessionTx<'_> {
                         current_level,
                         m_max,
                         idx_table,
-                        false,
                     )?;
                 }
             }
@@ -2615,7 +2666,7 @@ impl SessionTx<'_> {
         if result.is_ok() {
             self.hnsw_mutations_incomplete -= 1;
         }
-        result
+        damage::with_index(result, idx_table)
     }
 
     pub(crate) fn hnsw_remove_with_cache(
@@ -2658,7 +2709,7 @@ impl SessionTx<'_> {
         if result.is_ok() {
             self.hnsw_mutations_incomplete -= 1;
         }
-        result
+        damage::with_index(result, idx_table)
     }
 
     /// Bulk-build an HNSW index over `tuples` (mnestic fork). The graph is
@@ -3132,7 +3183,7 @@ impl SessionTx<'_> {
         if result.is_ok() {
             self.hnsw_mutations_incomplete -= 1;
         }
-        result
+        damage::with_index(result, idx_table)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -3163,8 +3214,7 @@ impl SessionTx<'_> {
         }
         let mut prefix = vec![DataValue::from(0)];
         prefix.extend_from_slice(&tuple[0..orig_table.index_key_len()]);
-        let candidates: FxHashSet<_> = idx_table
-            .scan_prefix(self, &prefix)
+        let candidates: FxHashSet<_> = v1_view::checked_scan_prefix(idx_table, self, &prefix)
             .map(|t| {
                 let t = t?;
                 count(Counter::HnswStaleScanRows, 1);
@@ -3360,14 +3410,14 @@ impl SessionTx<'_> {
 
         if encountered_singletons {
             // the entry point is removed, we need to do something
-            let ep_res = idx_table
-                .scan_bounded_prefix(
-                    self,
-                    &[],
-                    &[DataValue::from(i64::MIN)],
-                    &[DataValue::from(1)],
-                )
-                .next();
+            let ep_res = v1_view::checked_scan_bounded_prefix(
+                idx_table,
+                self,
+                &[],
+                &[DataValue::from(i64::MIN)],
+                &[DataValue::from(1)],
+            )
+            .next();
             let mut canary_key = vec![DataValue::from(1)];
             for _ in 0..2 {
                 for _ in 0..orig_table.index_key_len() {
@@ -3487,6 +3537,20 @@ impl SessionTx<'_> {
         stack: &mut Vec<DataValue>,
         poison: &crate::runtime::db::Poison,
     ) -> Result<Vec<Tuple>> {
+        damage::with_index(
+            self.hnsw_knn_unnamed(q, config, filter_bytecode, stack, poison),
+            &config.idx_handle,
+        )
+    }
+
+    fn hnsw_knn_unnamed(
+        &self,
+        q: Vector,
+        config: &HnswSearch,
+        filter_bytecode: &Option<(Vec<Bytecode>, SourceSpan)>,
+        stack: &mut Vec<DataValue>,
+        poison: &crate::runtime::db::Poison,
+    ) -> Result<Vec<Tuple>> {
         if q.len() != config.manifest.vec_dim {
             bail!("query vector dimension mismatch");
         }
@@ -3575,15 +3639,14 @@ impl SessionTx<'_> {
                 }
             }
         } else {
-            let ep_res = config
-                .idx_handle
-                .scan_bounded_prefix(
-                    self,
-                    &[],
-                    &[DataValue::from(i64::MIN)],
-                    &[DataValue::from(1)],
-                )
-                .next();
+            let ep_res = v1_view::checked_scan_bounded_prefix(
+                &config.idx_handle,
+                self,
+                &[],
+                &[DataValue::from(i64::MIN)],
+                &[DataValue::from(1)],
+            )
+            .next();
             let Some(ep) = ep_res else {
                 return Ok(vec![]);
             };
@@ -4016,7 +4079,7 @@ pub(super) fn hnsw_edge_dist_and_deleted_fast(vvec: &[u8]) -> Option<(f64, bool)
 pub(super) fn decode_edge_destination(suffix: &[u8], key_len: usize) -> Result<CompoundKey> {
     let mut vals = {
         let _t = timer(Counter::HnswAdjRows, Counter::HnswAdjDecodeNs);
-        crate::data::tuple::decode_values_from_key_bytes(suffix, key_len + 2)
+        damage::decode_values(suffix, key_len + 2, "neighbour key")?
     };
     if vals.len() != key_len + 2 {
         bail!(
