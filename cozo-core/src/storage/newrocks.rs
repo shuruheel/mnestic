@@ -13,6 +13,7 @@ use crate::data::tuple::{check_key_for_validity, Tuple};
 use crate::data::value::ValidityTs;
 use crate::runtime::db::{BadDbInit, DbManifest};
 use crate::runtime::relation::{try_decode_tuple_from_kv, try_extend_tuple_from_v};
+use crate::runtime::conflict::IntoStorageDiagnostic;
 use crate::storage::{Storage, StoreTx};
 use crate::Db;
 
@@ -134,7 +135,7 @@ impl<'s> Storage<'s> for NewRocksDbStorage {
         }
         self.db
             .write(batch)
-            .into_diagnostic()
+            .into_storage_diagnostic()
             .wrap_err_with(|| "Batch put failed")
     }
 }
@@ -162,12 +163,12 @@ impl<'s> StoreTx<'s> for NewRocksDbTx<'s> {
         if for_update {
             db_tx
                 .get_for_update(key, true)
-                .into_diagnostic()
+                .into_storage_diagnostic()
                 .wrap_err("failed to get value for update")
         } else {
             db_tx
                 .get(key)
-                .into_diagnostic()
+                .into_storage_diagnostic()
                 .wrap_err("failed to get value")
         }
     }
@@ -180,7 +181,7 @@ impl<'s> StoreTx<'s> for NewRocksDbTx<'s> {
 
         db_tx
             .put(key, val)
-            .into_diagnostic()
+            .into_storage_diagnostic()
             .wrap_err("failed to put value")
     }
 
@@ -193,7 +194,7 @@ impl<'s> StoreTx<'s> for NewRocksDbTx<'s> {
         match self.db_tx {
             Some(ref db_tx) => db_tx
                 .put(key, val)
-                .into_diagnostic()
+                .into_storage_diagnostic()
                 .wrap_err_with(|| "Parallel put failed"),
             None => Err(miette!("Transaction already committed")),
         }
@@ -204,7 +205,7 @@ impl<'s> StoreTx<'s> for NewRocksDbTx<'s> {
         match self.db_tx {
             Some(ref mut db_tx) => db_tx
                 .delete(key)
-                .into_diagnostic()
+                .into_storage_diagnostic()
                 .wrap_err_with(|| "Delete operation failed"),
             None => Err(miette!("Transaction already committed")),
         }
@@ -215,7 +216,7 @@ impl<'s> StoreTx<'s> for NewRocksDbTx<'s> {
         match self.db_tx {
             Some(ref db_tx) => db_tx
                 .delete(key)
-                .into_diagnostic()
+                .into_storage_diagnostic()
                 .wrap_err_with(|| "Parallel delete failed"),
             None => Err(miette!("Transaction already committed")),
         }
@@ -230,14 +231,14 @@ impl<'s> StoreTx<'s> for NewRocksDbTx<'s> {
                 ));
                 for item in iter {
                     let (k, _) = item
-                        .into_diagnostic()
+                        .into_storage_diagnostic()
                         .wrap_err_with(|| "Error iterating during range delete")?;
                     if k >= upper.into() {
                         break;
                     }
                     db_tx
                         .delete(&k)
-                        .into_diagnostic()
+                        .into_storage_diagnostic()
                         .wrap_err_with(|| "Error deleting during range delete")?;
                 }
                 Ok(())
@@ -259,13 +260,13 @@ impl<'s> StoreTx<'s> for NewRocksDbTx<'s> {
         if for_update {
             db_tx
                 .get_for_update(key, true)
-                .into_diagnostic()
+                .into_storage_diagnostic()
                 .wrap_err("Error during exists check for update")
                 .map(|opt| opt.is_some())
         } else {
             db_tx
                 .get(key)
-                .into_diagnostic()
+                .into_storage_diagnostic()
                 .wrap_err("Error during exists check")
                 .map(|opt| opt.is_some())
         }
@@ -275,7 +276,7 @@ impl<'s> StoreTx<'s> for NewRocksDbTx<'s> {
         let db_tx = self.db_tx.take().expect("Transaction already committed");
         db_tx
             .commit()
-            .into_diagnostic()
+            .into_storage_diagnostic()
             .wrap_err_with(|| "Commit failed")
     }
 
@@ -376,7 +377,7 @@ impl<'s> StoreTx<'s> for NewRocksDbTx<'s> {
         match self.db_tx {
             Some(ref db_tx) => Box::new(db_tx.iterator(rocksdb::IteratorMode::Start).map(|item| {
                 item.map(|(k, v)| (k.to_vec(), v.to_vec()))
-                    .into_diagnostic()
+                    .into_storage_diagnostic()
                     .wrap_err_with(|| "Error during total scan")
             })),
             None => Box::new(std::iter::once(Err(miette!(

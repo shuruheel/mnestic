@@ -696,25 +696,25 @@ fn rocks_writers(
                                 break;
                             }
                             Err(e) => {
-                                let e = format!("{e:?}");
-                                if retry_busy {
-                                    if e.contains("Resource busy") {
-                                        retries[0] += 1;
-                                        continue;
-                                    }
-                                    if e.contains("Timeout waiting to lock key") {
-                                        retries[1] += 1;
-                                        continue;
-                                    }
-                                    if e.contains("corrupt HNSW v2 index")
-                                        || e.contains("Cannot find compound key for HNSW")
-                                        || e.contains("Indexed vector not found")
-                                    {
-                                        retries[2] += 1;
-                                        continue;
-                                    }
+                                // Every concurrent-writer failure is a
+                                // `tx::conflict`; its cause tells which kind.
+                                let conflict = e.chain().find_map(|c| {
+                                    c.downcast_ref::<crate::TxConflict>()
+                                });
+                                if let (true, Some(conflict)) = (retry_busy, conflict) {
+                                    let cause = conflict.cause();
+                                    let kind = if cause.contains("Resource busy") {
+                                        0
+                                    } else if cause.contains("Timeout waiting to lock key") {
+                                        1
+                                    } else {
+                                        // A half-seen concurrent commit.
+                                        2
+                                    };
+                                    retries[kind] += 1;
+                                    continue;
                                 }
-                                errs.push(e);
+                                errs.push(format!("{e:?}"));
                                 break;
                             }
                         }

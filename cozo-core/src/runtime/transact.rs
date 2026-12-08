@@ -13,7 +13,7 @@ use std::time::Instant;
 
 use crate::data::program::ReturnMutation;
 use crate::data::symb::Symbol;
-use miette::{bail, Diagnostic, Result};
+use miette::{bail, Diagnostic, Report, Result};
 use thiserror::Error;
 
 pub(crate) trait TtTriggerExecutor<'s> {
@@ -341,6 +341,16 @@ impl<'a> SessionTx<'a> {
         if !handle.is_temp {
             self.dirty_relations.insert(handle.id);
         }
+    }
+
+    /// Map an error that ends this transaction to [`TxConflict`] when a
+    /// concurrent writer caused it (mnestic fork, `runtime/conflict.rs`).
+    /// Call it before the transaction is dropped: whether its reads can have
+    /// seen a concurrent commit halfway is decided from the live transaction.
+    ///
+    /// [`TxConflict`]: crate::TxConflict
+    pub(crate) fn classify_failure(&self, err: Report) -> Report {
+        crate::runtime::conflict::classify(err, self.store_tx.read_skew_possible())
     }
 
     /// Commit, maintaining the graph-projection freshness protocol

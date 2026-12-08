@@ -1717,7 +1717,7 @@ impl SessionTx<'_> {
         let mut recs = Vec::with_capacity(by_distance.len());
         for opt_val in self.idx_multi_get(table, &out_keys)? {
             let Some(val_bytes) = opt_val else {
-                bail!("corrupt HNSW v2 index: missing neighbour OUT record");
+                bail_dangling!("corrupt HNSW v2 index: missing neighbour OUT record");
             };
             recs.push(layout_v2::V2VertexRecord::decode(&val_bytes)?);
         }
@@ -1904,7 +1904,7 @@ impl SessionTx<'_> {
                 self.repair_put_edge(table, layer, n, inserted, &link)?;
                 let mut value = self
                     .repair_edge_value(table, layer, n, n)?
-                    .ok_or_else(|| miette!("corrupt HNSW index: missing neighbour self row"))?;
+                    .ok_or_else(|| dangling("corrupt HNSW index: missing neighbour self row"))?;
                 value[0] = DataValue::from((live.len() + 1) as f64);
                 self.repair_put_edge(table, layer, n, n, &value)?;
                 return Ok(true);
@@ -1913,7 +1913,7 @@ impl SessionTx<'_> {
             for y in live {
                 let value = self
                     .repair_edge_value(table, layer, n, &y)?
-                    .ok_or_else(|| miette!("corrupt HNSW index: missing edge row"))?;
+                    .ok_or_else(|| dangling("corrupt HNSW index: missing edge row"))?;
                 let d = value[0]
                     .get_float()
                     .ok_or_else(|| miette!("corrupt HNSW edge distance"))?;
@@ -1932,7 +1932,7 @@ impl SessionTx<'_> {
                 // edge: the row stays as an ignored reverse-bookkeeping marker.
                 let mut dropped = self
                     .repair_edge_value(table, layer, n, &y)?
-                    .ok_or_else(|| miette!("corrupt HNSW index: missing edge row"))?;
+                    .ok_or_else(|| dangling("corrupt HNSW index: missing edge row"))?;
                 dropped[2] = DataValue::from(true);
                 self.repair_put_edge(table, layer, n, &y, &dropped)?;
                 self.repair_put_edge(table, layer, n, inserted, &link)?;
@@ -1984,7 +1984,7 @@ impl SessionTx<'_> {
             let rev_key = table.encode_key_for_store(&edge_key(layer, u, node), Default::default())?;
             let rev_bytes = self
                 .idx_get(table, &rev_key)?
-                .ok_or_else(|| miette!("corrupt HNSW index: missing reverse edge during repair"))?;
+                .ok_or_else(|| dangling("corrupt HNSW index: missing reverse edge during repair"))?;
             let incoming_active = match hnsw_edge_is_deleted_fast(&rev_bytes) {
                 Some(del) => !del,
                 None => {
@@ -2096,7 +2096,7 @@ impl SessionTx<'_> {
             }
             let mut value = self
                 .repair_edge_value(table, layer, u, u)?
-                .ok_or_else(|| miette!("corrupt HNSW index: missing neighbour self row"))?;
+                .ok_or_else(|| dangling("corrupt HNSW index: missing neighbour self row"))?;
             let degree = value
                 .first()
                 .and_then(DataValue::get_float)
@@ -2211,7 +2211,7 @@ impl SessionTx<'_> {
                 let rev_key =
                     table.encode_key_for_store(&edge_key(layer, key, node), Default::default())?;
                 let rev_bytes = self.idx_get(table, &rev_key)?.ok_or_else(|| {
-                    miette!("corrupt HNSW index: missing reverse edge during repair")
+                    dangling("corrupt HNSW index: missing reverse edge during repair")
                 })?;
                 let active = match hnsw_edge_is_deleted_fast(&rev_bytes) {
                     Some(del) => !del,
@@ -3283,7 +3283,7 @@ impl SessionTx<'_> {
             let rev_key = table.encode_key_for_store(&edge_key(layer, key, node), Default::default())?;
             let rev_bytes = self
                 .idx_get(table, &rev_key)?
-                .ok_or_else(|| miette!("corrupt HNSW index: missing reverse edge during repair"))?;
+                .ok_or_else(|| dangling("corrupt HNSW index: missing reverse edge during repair"))?;
             let active = match hnsw_edge_is_deleted_fast(&rev_bytes) {
                 Some(del) => !del,
                 None => {
@@ -3446,7 +3446,7 @@ impl SessionTx<'_> {
             }
             let mut value = self
                 .repair_edge_value(table, layer, key, key)?
-                .ok_or_else(|| miette!("corrupt HNSW index: missing neighbour self row"))?;
+                .ok_or_else(|| dangling("corrupt HNSW index: missing neighbour self row"))?;
             // Removal subsequently subtracts the live incoming connection to x.
             value[0] = DataValue::from((degrees[i] + usize::from(incoming[i])) as f64);
             self.repair_put_edge(table, layer, key, key, &value)?;

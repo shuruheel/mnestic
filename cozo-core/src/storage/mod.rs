@@ -146,6 +146,16 @@ pub trait StoreTx<'s>: Sync {
         self.put(key, val)
     }
 
+    /// Whether this write transaction may have read a mix of states from
+    /// before and after another transaction's commit (mnestic fork): another
+    /// transaction committed since this one began, and this one's reads are
+    /// not pinned to its snapshot. Used to tell a half-seen concurrent commit
+    /// from real index damage (`runtime/conflict.rs`). Default `false`:
+    /// backends whose writers are serialized cannot interleave commits.
+    fn read_skew_possible(&self) -> bool {
+        false
+    }
+
     /// Should return true if the engine supports parallel put, false otherwise.
     fn supports_par_put(&self) -> bool;
 
