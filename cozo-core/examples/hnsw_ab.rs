@@ -15,6 +15,10 @@
 //   paths=inc,tt,bulk which paths to run (`tt` alone is the product's shape:
 //                     run it at dim=1536 with stmt=100)
 //   queries=200       recall queries; 0 skips recall
+//   order=random      key order of the rows: `random` (centres drawn per row)
+//                     or `sorted` (keys run cluster by cluster, and by the
+//                     first coordinate within one, so the bulk build inserts
+//                     spatial neighbours one after another)
 //
 // Data: `n` vectors drawn around 200 Gaussian centres, `n/10` replacements and
 // the queries from the same distribution; Cosine distance. Defaults match
@@ -282,7 +286,7 @@ fn main() {
     if pos.len() < 3 {
         eprintln!(
             "usage: hnsw_ab <n> <dim> <seed> [m=16] [ef_construction=50] [engine=rocksdb] \
-             [stmt=100] [replace_stmt=10] [paths=inc,tt,bulk] [queries=200]"
+             [stmt=100] [replace_stmt=10] [paths=inc,tt,bulk] [queries=200] [order=random|sorted]"
         );
         std::process::exit(2);
     }
@@ -302,9 +306,10 @@ fn main() {
     let paths: Vec<&str> = opt("paths").unwrap_or("inc,tt,bulk").split(',').collect();
     let deferred: bool = opt("deferred").is_some_and(|s| s == "true" || s == "1");
     let pending_cap: Option<u32> = opt("pending_cap").map(|s| s.parse().unwrap());
+    let order = opt("order").unwrap_or("random");
     println!(
         "n={n} dim={dim} seed={seed} m={m} ef_construction={efc} engine={engine} \
-         stmt={stmt} replace_stmt={replace_stmt} paths={} deferred={deferred} pending_cap={pending_cap:?} test_hooks={}",
+         stmt={stmt} replace_stmt={replace_stmt} paths={} deferred={deferred} pending_cap={pending_cap:?} order={order} test_hooks={}",
         paths.join(","),
         cfg!(feature = "test-hooks")
     );
@@ -322,11 +327,23 @@ fn main() {
     let centers: Vec<Vec<f32>> = (0..n_centers)
         .map(|_| (0..dim).map(|_| gauss(&mut rng)).collect())
         .collect();
-    let point = |rng: &mut StdRng| -> Vec<f32> {
-        let c = &centers[rng.gen_range(0..n_centers)];
-        c.iter().map(|x| x + 0.6 * gauss(rng)).collect()
+    let centred_point = |rng: &mut StdRng| -> (usize, Vec<f32>) {
+        let ci = rng.gen_range(0..n_centers);
+        (
+            ci,
+            centers[ci].iter().map(|x| x + 0.6 * gauss(rng)).collect(),
+        )
     };
-    let data: Vec<(i64, Vec<f32>)> = (0..n as i64).map(|k| (k, point(&mut rng))).collect();
+    let point = |rng: &mut StdRng| -> Vec<f32> { centred_point(rng).1 };
+    let mut points: Vec<(usize, Vec<f32>)> = (0..n).map(|_| centred_point(&mut rng)).collect();
+    if order == "sorted" {
+        points.sort_by(|a, b| a.0.cmp(&b.0).then(a.1[0].total_cmp(&b.1[0])));
+    }
+    let data: Vec<(i64, Vec<f32>)> = points
+        .into_iter()
+        .enumerate()
+        .map(|(k, (_, v))| (k as i64, v))
+        .collect();
     let n_upd = n / 10;
     let updates: Vec<(i64, Vec<f32>)> = (0..n_upd)
         .map(|_| (rng.gen_range(0..n as i64), point(&mut rng)))
