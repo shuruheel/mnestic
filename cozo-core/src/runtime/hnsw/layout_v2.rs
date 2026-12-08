@@ -18,10 +18,11 @@
 //! - `REV`:     `[RelId][encode(2i64)][encode(layer <= 0)][dst_compound_bytes][src_compound_bytes]`
 //! - `PENDING`: `[RelId][encode(3i64)][encode(tuple_key...)]`
 
-use crate::data::memcmp::MemCmpEncoder;
+use crate::data::memcmp::{checked_decode_values, checked_key_value_len, MemCmpEncoder};
 use crate::data::relation::VecElementType;
-use crate::data::tuple::{decode_values_from_key_bytes, ENCODED_KEY_MIN_LEN};
+use crate::data::tuple::ENCODED_KEY_MIN_LEN;
 use crate::data::value::{DataValue, Vector};
+use crate::runtime::hnsw::damage::{decode_value, decode_values, undecodable};
 use crate::runtime::hnsw::{decode_edge_destination, CompoundKey};
 use crate::runtime::relation::RelationId;
 use miette::{bail, miette, Result};
@@ -218,12 +219,15 @@ pub(crate) fn split_pending_key(raw_key: &[u8]) -> Result<&[u8]> {
             raw_key.len()
         );
     }
-    let (tag_val, rest) = DataValue::decode_from_key(&raw_key[ENCODED_KEY_MIN_LEN..]);
+    let (tag_val, rest) = decode_value(&raw_key[ENCODED_KEY_MIN_LEN..], "PENDING key")?;
     if tag_val.get_int() != Some(V2_PENDING_TAG) {
         bail!("corrupt HNSW pending key: unexpected tag {:?}", tag_val);
     }
     if rest.is_empty() {
         bail!("corrupt HNSW pending key: empty tuple key");
+    }
+    if checked_decode_values(rest, 1).is_none() {
+        return Err(undecodable(format!("PENDING key tuple {rest:02x?}")));
     }
     Ok(rest)
 }
@@ -231,8 +235,8 @@ pub(crate) fn split_pending_key(raw_key: &[u8]) -> Result<&[u8]> {
 /// Decode `(field, sub_idx)` from the tail `key_bytes[tuple_key_len..total_key_len]`.
 #[inline]
 pub(crate) fn decode_field_and_sub(tail: &[u8]) -> Result<(usize, i32)> {
-    let (field_val, rest) = DataValue::decode_from_key(tail);
-    let (sub_val, end) = DataValue::decode_from_key(rest);
+    let (field_val, rest) = decode_value(tail, "neighbour key field")?;
+    let (sub_val, end) = decode_value(rest, "neighbour key sub-index")?;
     if !end.is_empty() {
         bail!("corrupt HNSW v2 compound key tail: unexpected trailing bytes");
     }
@@ -248,6 +252,35 @@ pub(crate) fn decode_field_and_sub(tail: &[u8]) -> Result<(usize, i32)> {
     Ok((field as usize, sub as i32))
 }
 
+/// Check that a neighbour entry's `key_bytes` are whole encoded values: a
+/// tuple key ending exactly at `tuple_key_len`, then exactly two more (field,
+/// sub-index). Run on entry bytes before they are used as a base-row key or
+/// decoded, so damage reads as damage rather than as a missing row or a
+/// decoder panic.
+#[inline]
+pub(crate) fn check_neighbour_key(key_bytes: &[u8], tuple_key_len: u16) -> Result<()> {
+    let tlen = tuple_key_len as usize;
+    let mut at = 0;
+    let mut tail_values = 0;
+    while at < key_bytes.len() {
+        match checked_key_value_len(&key_bytes[at..]) {
+            Some(n) if at >= tlen || at + n <= tlen => {
+                if at >= tlen {
+                    tail_values += 1;
+                }
+                at += n;
+            }
+            _ => break,
+        }
+    }
+    if at != key_bytes.len() || tlen == 0 || tail_values != 2 {
+        return Err(undecodable(format!(
+            "neighbour key {key_bytes:02x?} (tuple key length {tlen})"
+        )));
+    }
+    Ok(())
+}
+
 /// Decode a raw `OUT` key into `(layer, compound_key_bytes)`.
 pub(crate) fn split_out_key(raw_key: &[u8]) -> Result<(i64, &[u8])> {
     if raw_key.len() <= ENCODED_KEY_MIN_LEN {
@@ -256,7 +289,7 @@ pub(crate) fn split_out_key(raw_key: &[u8]) -> Result<(i64, &[u8])> {
             raw_key.len()
         );
     }
-    let (layer_val, rest) = DataValue::decode_from_key(&raw_key[ENCODED_KEY_MIN_LEN..]);
+    let (layer_val, rest) = decode_value(&raw_key[ENCODED_KEY_MIN_LEN..], "OUT key")?;
     let layer = layer_val
         .get_int()
         .ok_or_else(|| miette!("corrupt HNSW v2 OUT key: layer is not an integer"))?;
@@ -277,11 +310,11 @@ pub(crate) fn split_rev_key(raw_key: &[u8]) -> Result<(i64, &[u8])> {
             raw_key.len()
         );
     }
-    let (tag_val, rest) = DataValue::decode_from_key(&raw_key[ENCODED_KEY_MIN_LEN..]);
+    let (tag_val, rest) = decode_value(&raw_key[ENCODED_KEY_MIN_LEN..], "REV key")?;
     if tag_val.get_int() != Some(V2_REV_TAG) {
         bail!("corrupt HNSW v2 REV key: unexpected tag {:?}", tag_val);
     }
-    let (layer_val, rest) = DataValue::decode_from_key(rest);
+    let (layer_val, rest) = decode_value(rest, "REV key layer")?;
     let layer = layer_val
         .get_int()
         .ok_or_else(|| miette!("corrupt HNSW v2 REV key: layer is not an integer"))?;
@@ -299,8 +332,9 @@ pub(crate) fn split_rev_dst_src(bytes: &[u8], key_len: usize) -> Result<(&[u8], 
         if cursor.is_empty() {
             bail!("corrupt HNSW v2 REV key: truncated dst compound key");
         }
-        let (_, next) = DataValue::decode_from_key(cursor);
-        cursor = next;
+        let n = checked_key_value_len(cursor)
+            .ok_or_else(|| undecodable(format!("REV key destination {bytes:02x?}")))?;
+        cursor = &cursor[n..];
     }
     let dst_len = bytes.len() - cursor.len();
     if cursor.is_empty() {
@@ -316,7 +350,7 @@ pub(crate) fn decode_compound_key(compound_bytes: &[u8], key_len: usize) -> Resu
 
 /// Decode a raw base-relation tuple key from `compound_bytes[..tuple_key_len]`.
 pub(crate) fn decode_tuple_key(tuple_bytes: &[u8], key_len: usize) -> Result<Vec<DataValue>> {
-    let vals = decode_values_from_key_bytes(tuple_bytes, key_len);
+    let vals = decode_values(tuple_bytes, key_len, "tuple key")?;
     if vals.len() != key_len {
         bail!(
             "corrupt HNSW v2 tuple key: expected {} values, got {}",

@@ -445,3 +445,25 @@ pub(crate) fn checked_key_value_len(bs: &[u8]) -> Option<usize> {
     };
     Some(1 + body)
 }
+
+/// [`DataValue::decode_from_key`] for bytes that may be damaged: the first
+/// value and the bytes after it, or `None` instead of a panic when `bs` does
+/// not start with a well-formed encoding (mnestic fork, HNSW read paths).
+pub(crate) fn checked_decode_from_key(bs: &[u8]) -> Option<(DataValue, &[u8])> {
+    let n = checked_key_value_len(bs)?;
+    let (val, _) = DataValue::decode_from_key(&bs[..n]);
+    Some((val, &bs[n..]))
+}
+
+/// Every value in `bs`, or `None` when any of it is not a well-formed
+/// encoding. The checked counterpart of
+/// [`crate::data::tuple::decode_values_from_key_bytes`].
+pub(crate) fn checked_decode_values(mut bs: &[u8], size_hint: usize) -> Option<Vec<DataValue>> {
+    let mut ret = Vec::with_capacity(size_hint);
+    while !bs.is_empty() {
+        let (val, rest) = checked_decode_from_key(bs)?;
+        ret.push(val);
+        bs = rest;
+    }
+    Some(ret)
+}
