@@ -231,7 +231,7 @@ provenance and licensing.
   load 3-6 on 12 cores: 7.66 s → 7.44 s). `runtime/hnsw_build.rs`; guarded by
   `hnsw_build::tests::descent_skips_nodes_still_being_inserted`,
   `hnsw_build::tests::parallel_build_of_a_line_finds_every_point` and
-  `hnsw_build::tests::overlapping_insertions_of_sorted_clusters_link_to_each_other`;
+  `hnsw_build::tests::insertion_links_to_a_concurrent_peer`;
   `probe_ordered_build_quality` measures it, and `hnsw_ab` takes
   `order=sorted`.
 

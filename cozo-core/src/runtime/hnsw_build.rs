@@ -1365,16 +1365,11 @@ mod tests {
         build_stalling(manifest, vecs, threads, None)
     }
 
-    fn build_stalling(
-        manifest: &HnswIndexManifest,
-        vecs: &[Vec<f32>],
-        threads: usize,
-        stall: Option<Stall>,
-    ) -> FlatHnswGraph {
+    /// A builder holding `vecs`, not yet built. `MNESTIC_PROBE_NO_PEERS=1`
+    /// turns peer links off (the old build).
+    fn unbuilt(manifest: &HnswIndexManifest, vecs: Vec<Vec<f32>>) -> FlatHnswBuilder {
         let mut b = FlatHnswBuilder::new(manifest);
-        b.stall = stall;
-        b.no_peers = std::env::var("MNESTIC_PROBE_NO_PEERS").is_ok_and(|v| v == "1");
-        for (i, v) in vecs.iter().enumerate() {
+        for (i, v) in vecs.into_iter().enumerate() {
             b.add_node(
                 NodeMeta {
                     key: vec![DataValue::from(i as i64)],
@@ -1382,10 +1377,22 @@ mod tests {
                     sub_idx: -1,
                     hash: vec![0; 32],
                 },
-                &Vector::F32(ndarray::Array1::from(v.clone())),
+                &Vector::F32(ndarray::Array1::from(v)),
             )
             .unwrap();
         }
+        b.no_peers = std::env::var("MNESTIC_PROBE_NO_PEERS").is_ok_and(|v| v == "1");
+        b
+    }
+
+    fn build_stalling(
+        manifest: &HnswIndexManifest,
+        vecs: &[Vec<f32>],
+        threads: usize,
+        stall: Option<Stall>,
+    ) -> FlatHnswGraph {
+        let mut b = unbuilt(manifest, vecs.to_vec());
+        b.stall = stall;
         b.build(manifest, threads)
     }
 
@@ -1873,19 +1880,7 @@ mod tests {
     #[test]
     fn descent_skips_nodes_still_being_inserted() {
         let man = manifest(16, 2, HnswDistance::L2);
-        let mut b = FlatHnswBuilder::new(&man);
-        for (i, v) in line(61).into_iter().enumerate() {
-            b.add_node(
-                NodeMeta {
-                    key: vec![DataValue::from(i as i64)],
-                    field_idx: 1,
-                    sub_idx: -1,
-                    hash: vec![0; 32],
-                },
-                &Vector::F32(ndarray::Array1::from(v)),
-            )
-            .unwrap();
-        }
+        let mut b = unbuilt(&man, line(61));
         let mut levels = vec![0i64; 61];
         levels[0] = -2;
         levels[30] = -1;
@@ -1932,30 +1927,33 @@ mod tests {
         }
     }
 
-    /// Concurrent insertions of nearby points link to each other: on 2,000
-    /// points in 40 clusters inserted cluster by cluster, with every
-    /// insertion paused 1 ms before its search so that 8 always overlap
-    /// (on any core count), recall@10 at ef 32 averages at least 0.966 over
-    /// ten builds. On a loaded 12-core host, in a debug build, the mean of
-    /// six builds was 0.978 to 0.987 over five runs with peer links and 0.926
-    /// to 0.962 without (the old build; single builds 0.866 to 0.992). Serial
-    /// builds in release ranged 0.845 to 0.971.
+    /// A node links to a nearby node another worker is still inserting, on
+    /// top of what its own search found. Points on a line at x = 0..=20,
+    /// all on layer 0; nodes 1 to 9 are inserted; node 10 is in flight
+    /// (announced, not yet in the graph) when node 11's insertion starts.
+    /// Node 11 must link to node 10 and keep its link to node 9 (dropping a
+    /// visible link for a peer not yet in the graph cut ordered data in
+    /// two), and node 10 must hold the back-link. Then node 10, which saw no
+    /// peer, finds both neighbours by search. Through 0.21.0 node 11 linked
+    /// to node 9 alone and the two concurrent inserts never linked.
     #[test]
-    fn overlapping_insertions_of_sorted_clusters_link_to_each_other() {
-        let mut rng = StdRng::seed_from_u64(0xc105);
-        let vecs = sorted_clusters(&mut rng, 2000, 16, 40, 1);
-        let mut man = manifest(16, 16, HnswDistance::L2);
-        man.ef_construction = 50;
-        let stall = Stall {
-            every: 1,
-            pause: std::time::Duration::from_millis(1),
-            at: StallAt::Search,
+    fn insertion_links_to_a_concurrent_peer() {
+        let man = manifest(16, 2, HnswDistance::L2);
+        let mut b = unbuilt(&man, line(21));
+        b.prepare(vec![0; 21]);
+        let mut bufs = SearchBuffers::default();
+        for i in 1..=9 {
+            b.insert(i, &[], &mut bufs);
+        }
+        let links = |b: &FlatHnswBuilder, i: usize| -> Vec<u32> {
+            let mut l: Vec<u32> = b.towers[i].lock().unwrap()[0].iter().map(|e| e.0).collect();
+            l.sort_unstable();
+            l
         };
-        let builds = 10;
-        let recall: Vec<f64> = (0..builds)
-            .map(|_| recall_at_10(&build_stalling(&man, &vecs, 8, Some(stall)), &vecs, 300, 32))
-            .collect();
-        let mean = recall.iter().sum::<f64>() / builds as f64;
-        assert!(mean >= 0.966, "recall@10 at ef 32 per build: {recall:?}");
+        b.insert(11, &[10], &mut bufs);
+        assert_eq!(links(&b, 11), [9, 10], "node 11's links");
+        assert_eq!(links(&b, 10), [11], "node 10's back-link");
+        b.insert(10, &[], &mut bufs);
+        assert_eq!(links(&b, 10), [9, 11], "node 10's links");
     }
 }
