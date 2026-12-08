@@ -101,6 +101,13 @@ provenance and licensing.
   `hnsw::removal_reachability_tests::removal_never_disconnects_layer0_seeded`
   and `delete_heavy_churn_keeps_every_row_reachable`.
 
+- **`::hnsw verify` under-reported unreachable rows.** Its reachability walk
+  from the entry point also followed upper-layer edges, but search explores
+  only layer-0 edges once it reaches layer 0, so rows that only an upper-layer
+  edge led to were reported reachable. The walk now uses layer 0 only, as the
+  verification spec describes; the removal failure above was invisible to it
+  in most runs.
+
 - **A bulk-built HNSW index could leave rows that no search returns.**
   `::hnsw create` over existing rows, `::reindex`, and the transaction-time
   index build construct the graph with the flat in-RAM builder, whose

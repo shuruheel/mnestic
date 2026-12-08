@@ -669,26 +669,30 @@ fn for_each_base_vector(
     Ok(rows)
 }
 
-/// Layer-0 vertices reachable from `start` over the union of all layers
-/// (search can descend from any upper-layer vertex to its lower layers).
+/// Layer-0 vertices reachable from `start` over layer-0 edges. Search
+/// descends the upper layers greedily to one layer-0 vertex and explores
+/// only layer-0 edges from there, so an upper-layer edge proves nothing about
+/// what an exhaustive search returns. (Through 0.21.0 this walked the union
+/// of all layers and missed vertices only an upper-layer edge led to.)
 fn reachable<'a, V>(
     layers: &'a BTreeMap<i64, FxHashMap<Vec<u8>, V>>,
     start: &'a [u8],
     out_of: impl Fn(&'a V) -> Option<&'a [(Vec<u8>, bool)]>,
 ) -> FxHashSet<&'a [u8]> {
     let mut seen: FxHashSet<&[u8]> = FxHashSet::default();
+    let Some(adj) = layers.get(&0) else {
+        return seen;
+    };
     let mut q = VecDeque::new();
     seen.insert(start);
     q.push_back(start);
     while let Some(u) = q.pop_front() {
-        for adj in layers.values() {
-            let Some(list) = adj.get(u).and_then(&out_of) else {
-                continue;
-            };
-            for (dst, _) in list {
-                if adj.contains_key(dst.as_slice()) && seen.insert(dst.as_slice()) {
-                    q.push_back(dst.as_slice());
-                }
+        let Some(list) = adj.get(u).and_then(&out_of) else {
+            continue;
+        };
+        for (dst, _) in list {
+            if adj.contains_key(dst.as_slice()) && seen.insert(dst.as_slice()) {
+                q.push_back(dst.as_slice());
             }
         }
     }

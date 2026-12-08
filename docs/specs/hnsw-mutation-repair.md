@@ -210,6 +210,8 @@ one in-neighbour near the cap while its neighbours have room. At `m: 2` (layer
 of those left rows unreachable from the entry point on layer 0: a fallback at
 a vertex bridging two clusters cuts the far cluster off (a randomized fuzz of
 deferred maintenance found it at `m: 3`).
+`::hnsw verify` did not report it either: its reachability walk followed
+upper-layer edges too, which search does not do on layer 0.
 
 On layout v2, a removal whose exact plan hits any repair limit now tries a
 degree-aware plan (`hnsw_plan_remove_connect_v2`) before the one-edge
@@ -238,6 +240,9 @@ transaction. The one-edge fallback and its warning remain only for when step
 vector bound is exceeded. Layout v1 removals are unchanged. Insertion
 fallbacks (the neighbour shrink and the orphan guard's swap) can still cut
 reachability and are not addressed here.
+
+`::hnsw verify` now walks only layer-0 edges from the entry point when it
+counts unreachable vertices.
 
 ## Acceptance
 
