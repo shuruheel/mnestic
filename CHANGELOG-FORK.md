@@ -69,6 +69,38 @@ provenance and licensing.
 
 ### Fixed
 
+- **Deleting or replacing a row could leave other rows that no search
+  returns (layout v2).** When the path-preserving repair of a removed vertex
+  could not fit its bypass edges under the degree cap, the removal fell back
+  to one replacement edge per in-neighbour and a `hnsw.repair_fallback`
+  warning. At a vertex bridging two clusters that cut the far cluster off the
+  entry point, so an exhaustive search (`k` and `ef` above the row count)
+  missed committed rows until `::reindex`. Found by a randomized fuzz of
+  deferred maintenance (`m: 3`, `ef_construction: 8`: one removal left 6 to
+  10 rows unreachable in 30 of 40 replays); it was not specific to deferred
+  maintenance. The exact plan was the problem more often than the cap: it
+  prunes its bypasses by distance alone, so they piled up on one in-neighbour
+  while others had room. A removal that hits a repair limit now first tries a
+  degree-aware plan: it links the strongly connected components of the
+  removed vertex's neighbours in a cycle and reaches every remaining
+  out-neighbour component from a vertex with spare degree, nearest first,
+  searching a bounded distance beyond the neighbourhood when no neighbour has
+  room. It only adds edges within the cap, so every path between surviving
+  vertices survives. Over 69,000 single-row deletes and replaces on small
+  random and clustered data at `m` 2 to 4 (plain and transaction-time
+  relations), 8 removals had left rows unreachable on layer 0 (4 in 1,448 on
+  clustered 2-d data at `m: 2`) and removal fallbacks fell from 70 to 8, none
+  of them on layer 0; afterwards none did. The one-edge fallback remains for
+  when the bounded search finds no vertex with spare degree. Single-row
+  synchronous delete latency is unchanged within noise (`hnsw_deferred_latency`,
+  RocksDB, 40,000 384-dim rows, `m: 16`: median p50 of five runs 0.96 ms
+  before and after, on a heavily loaded host). Layout 1 removals and
+  insertion fallbacks, which can still cut reachability at very small `m`,
+  are unchanged. `runtime/hnsw/repair.rs` (`hnsw_plan_remove_connect_v2`);
+  guarded by
+  `hnsw::removal_reachability_tests::removal_never_disconnects_layer0_seeded`
+  and `delete_heavy_churn_keeps_every_row_reachable`.
+
 - **A bulk-built HNSW index could leave rows that no search returns.**
   `::hnsw create` over existing rows, `::reindex`, and the transaction-time
   index build construct the graph with the flat in-RAM builder, whose

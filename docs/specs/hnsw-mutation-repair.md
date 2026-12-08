@@ -199,6 +199,46 @@ that repair within bounds keep the full path-preservation guarantee. Errors othe
 than repair limits (corruption, missing vectors, I/O) still fail the write and
 still block commit through the incomplete-mutation guard.
 
+### Removal connectivity plan (unreleased, layout v2)
+
+The one-edge removal fallback above does not preserve paths, and the exact
+plan hits the degree cap far more often than the cap is truly binding: it adds
+a bypass for every in-/out-neighbour pair it cannot prove connected and prunes
+them farthest first with no regard to degree, so several bypasses pile up on
+one in-neighbour near the cap while its neighbours have room. At `m: 2` (layer
+0 cap 4) on clustered 2-d data, 8 of 2,896 single-row removals fell back and 4
+of those left rows unreachable from the entry point on layer 0: a fallback at
+a vertex bridging two clusters cuts the far cluster off (a randomized fuzz of
+deferred maintenance found it at `m: 3`).
+
+On layout v2, a removal whose exact plan hits any repair limit now tries a
+degree-aware plan (`hnsw_plan_remove_connect_v2`) before the one-edge
+fallback. It takes the strongly connected components of the incident
+vertices' surviving edges (in topological order), then:
+
+1. joins the components holding an in-neighbour in a cycle, one edge each
+   from a vertex with spare degree (every in-neighbour has one, the slot of
+   its edge to the removed vertex), ordered greedily by nearest link;
+2. gives every component of out-neighbours the cycle does not reach one edge
+   from a reached incident vertex with spare degree, nearest pair first;
+3. if no reached incident vertex has room, searches forward from the reached
+   set over stored edges (at most 1,024 vertices and 16,384 adjacency rows)
+   and either finds the component already reachable or links it from a
+   reached vertex outside the neighbourhood that has spare degree;
+4. drops each added incident-to-incident edge whose source still reaches its
+   target over the other local edges, farthest first.
+
+It only adds edges, each within its source's cap, so every in-neighbour
+still reaches every out-neighbour and every path between survivors survives.
+A plan edge may start at a vertex that is not an in-neighbour of the removed
+vertex (another incident vertex, or the external relay of step 3); the fused
+write updates that vertex's `OUT` record and `REV` rows in the same
+transaction. The one-edge fallback and its warning remain only for when step
+3 finds no vertex with spare degree within its bound, or a vertex count or
+vector bound is exceeded. Layout v1 removals are unchanged. Insertion
+fallbacks (the neighbour shrink and the orphan guard's swap) can still cut
+reachability and are not addressed here.
+
 ## Acceptance
 
 - Deterministic level-zero bridge fixture fails before repair and passes after it.
