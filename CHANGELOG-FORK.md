@@ -101,6 +101,32 @@ provenance and licensing.
   `hnsw::removal_reachability_tests::removal_never_disconnects_layer0_seeded`
   and `delete_heavy_churn_keeps_every_row_reachable`.
 
+- **Inserting a row could leave other rows that no search returns (layout
+  v2).** When every neighbour of a new vertex was at the degree cap and
+  declined its link back, the insertion's orphan guard made a full neighbour
+  swap out its farthest edge whose target "kept another in-edge". That
+  in-edge could come from a vertex only the swapped-out edge reached, so a
+  whole loop of rows could drop off layer 0 and out of exhaustive search
+  until `::reindex`. On small random and clustered data (plain and
+  transaction-time relations, `m` 2 to 4), 17 of about 236,000 inserts
+  (counting the insert half of replaces) did this, all at `m: 2`: about 1 in
+  4,600 there. The layout v2 guard
+  now swaps out only an edge a detour replaces (the new vertex's own link
+  to the target, or a link to it from another out-neighbour of either
+  vertex), and otherwise links the new vertex from the first vertex with
+  spare degree a bounded forward search from its neighbours reaches. If
+  that finds nothing either, the new vertex stays without an in-link on that
+  layer and the insert emits a `hnsw.repair_fallback` warning; no existing
+  path is lost. Afterwards the same runs showed no insert or removal that
+  cut layer 0. Single-row synchronous insert latency is unchanged within
+  noise (`hnsw_deferred_latency`, RocksDB, 40,000 384-dim rows, `m: 16`,
+  four rounds running the two builds side by side: p50 4.20 ms before,
+  4.30 ms after, round differences of both signs within ±0.31 ms). The
+  orphan guard runs only when every neighbour declined, which `m: 16`
+  almost never meets. Layout 1 keeps the old swap.
+  `runtime/hnsw/repair.rs` (`hnsw_restore_in_link_v2`); guarded by
+  `hnsw::removal_reachability_tests::insert_never_disconnects_layer0_seeded`.
+
 - **`::hnsw verify` under-reported unreachable rows.** Its reachability walk
   from the entry point also followed upper-layer edges, but search explores
   only layer-0 edges once it reaches layer 0, so rows that only an upper-layer

@@ -472,30 +472,28 @@ impl SessionTx<'_> {
                 }
             }
 
-            // Orphan guard: if every neighbour declined its back-link, restore one.
-            if kept_links == 0 && !x_entries.is_empty() {
-                let mut by_distance: Vec<(CompoundKey, f64)> = x_entries
-                    .iter()
-                    .map(|e| {
-                        Ok((
-                            layout_v2::decode_compound_key(&e.key_bytes, key_len)?,
-                            e.dist,
-                        ))
-                    })
-                    .collect::<Result<Vec<_>>>()?;
-                by_distance.sort_by(|a, b| {
-                    OrderedFloat(a.1)
-                        .cmp(&OrderedFloat(b.1))
-                        .then_with(|| a.0.cmp(&b.0))
-                });
-                self.hnsw_restore_in_link(
-                    &inserted_key,
-                    &by_distance,
+            // Orphan guard: if every neighbour declined its back-link, restore
+            // one without cutting any existing path.
+            if kept_links == 0
+                && !x_entries.is_empty()
+                && !self.hnsw_restore_in_link_v2(
+                    &inserted_bytes,
+                    inserted_tlen,
+                    q,
+                    &x_entries,
                     current_level,
                     m_max,
                     idx_table,
-                    true,
-                )?;
+                    orig_table,
+                    vec_cache,
+                )?
+            {
+                repair::emit_repair_fallback(
+                    &orig_table.name,
+                    "insertion",
+                    current_level,
+                    "no in-link for the inserted vertex within the search bound",
+                );
             }
         }
 

@@ -6,8 +6,8 @@
  * You can obtain one at https://mozilla.org/MPL/2.0/.
  */
 
-//! Removal reachability: removing a vertex from a layout v2 graph must never
-//! cut another vertex off on layer 0.
+//! Mutation reachability: removing or inserting a vertex in a layout v2
+//! graph must never cut another vertex off on layer 0.
 //!
 //! Through 0.21.0, a removal whose exact bypass plan could not meet the
 //! degree cap fell back to one replacement edge per in-neighbour, which could
@@ -15,6 +15,10 @@
 //! then missed committed rows. Found by a randomized differential fuzz of
 //! deferred maintenance (seed 37, m 3, ef_construction 8: a hub vertex
 //! bridging two clusters lost, leaving 6 to 10 rows unreachable).
+//!
+//! Inserts too: when every neighbour of a new vertex declined its link back,
+//! the orphan guard swapped out an edge whose target merely kept another
+//! in-edge, which could cut a loop of rows off layer 0.
 //!
 //! The workloads below are seeded end to end, graph levels included
 //! (`TestHnswLevelSeedGuard`), so each replays the same graph on every run
@@ -186,7 +190,7 @@ struct Outcome {
     removal_breaks: Vec<String>,
     /// Operations whose insertion fell back and broke layer 0 (a separate,
     /// insertion-side weakness); the graph is rebuilt and the run continues.
-    insertion_breaks: usize,
+    insertion_breaks: Vec<String>,
     removal_fallbacks: usize,
     removal_fallbacks_layer0: usize,
 }
@@ -282,14 +286,15 @@ fn run_workload(db: &DbInstance, engine: &str, w: Workload) -> Outcome {
         if !broken {
             continue;
         }
+        let desc = format!(
+            "{engine} {rel} step {step} ({what}): entry point misses {}, {} cannot reach it, \
+             verifier unreachable {} orphans {}",
+            health.0, health.1, rep.unreachable_from_ep, rep.bottom_layer_orphans
+        );
         if what.starts_with("insert") || fb_insertion > 0 {
-            out.insertion_breaks += 1;
+            out.insertion_breaks.push(desc);
         } else {
-            out.removal_breaks.push(format!(
-                "{engine} {rel} step {step} ({what}): entry point misses {}, {} cannot reach it, \
-                 verifier unreachable {} orphans {}",
-                health.0, health.1, rep.unreachable_from_ep, rep.bottom_layer_orphans
-            ));
+            out.removal_breaks.push(desc);
         }
         // Continue from a rebuilt (strongly connected) graph so every break
         // is attributed to the operation that caused it.
@@ -353,6 +358,55 @@ fn removal_never_disconnects_layer0_seeded() {
     }
 }
 
+/// Seeded workloads in which, through 0.21.0, an insert (or the insert half
+/// of a replace) cut layer 0: every neighbour of the new vertex declined its
+/// back-link at the degree cap, and the orphan guard then swapped out an edge
+/// whose target merely kept another in-edge, which a vertex only that edge
+/// reached could be providing. Every engine, plain and transaction-time.
+#[test]
+fn insert_never_disconnects_layer0_seeded() {
+    // (data, dim, m, ef_construction, seed, steps, mix)
+    let cases = [
+        (
+            Data::Clusters,
+            2usize,
+            2usize,
+            4usize,
+            5u64,
+            85usize,
+            (2u32, 1u32, 1u32),
+        ),
+        (Data::Clusters, 4, 2, 8, 19, 98, (2, 1, 1)),
+        (Data::Grid, 2, 2, 4, 11, 94, (6, 1, 1)),
+    ];
+    for (engine, db, _dir) in engines() {
+        for tt in [false, true] {
+            for (data, dim, m, ef_construction, seed, steps, mix) in cases {
+                let out = run_workload(
+                    &db,
+                    engine,
+                    Workload {
+                        tt,
+                        m,
+                        ef_construction,
+                        dim,
+                        data,
+                        seed,
+                        initial: 0,
+                        steps,
+                        mix,
+                    },
+                );
+                assert!(
+                    out.insertion_breaks.is_empty() && out.removal_breaks.is_empty(),
+                    "{:#?}",
+                    (out.insertion_breaks, out.removal_breaks)
+                );
+            }
+        }
+    }
+}
+
 /// Delete-heavy churn over a bulk-built graph: most operations delete or
 /// replace rows, and no removal may leave a vertex the verifier reports
 /// unreachable or orphaned, or break layer-0 strong connectivity.
@@ -382,6 +436,7 @@ fn delete_heavy_churn_keeps_every_row_reachable() {
             removals += out.removals;
             layer0_fallbacks += out.removal_fallbacks_layer0;
             breaks.extend(out.removal_breaks);
+            breaks.extend(out.insertion_breaks);
         }
     }
     assert!(removals > 500, "{removals}");
@@ -392,6 +447,7 @@ fn delete_heavy_churn_keeps_every_row_reachable() {
 /// Sweep for measuring how often removals break layer 0 (not run by
 /// default): `cargo test -p mnestic --lib sweep_removal_reachability --
 /// --ignored --nocapture`, `SWEEP_SEEDS` seeds per configuration.
+/// Counts removals and insertions that break layer 0 (both should be 0).
 #[test]
 #[ignore]
 fn sweep_removal_reachability() {
@@ -399,6 +455,12 @@ fn sweep_removal_reachability() {
         .ok()
         .and_then(|s| s.parse().ok())
         .unwrap_or(20);
+    // `SWEEP_MIX=6,1,1` weights inserts over deletes and replaces.
+    let mix: Vec<u32> = std::env::var("SWEEP_MIX")
+        .unwrap_or_else(|_| "2,1,1".to_string())
+        .split(',')
+        .map(|x| x.trim().parse().unwrap())
+        .collect();
     for (data, dim) in [
         (Data::Grid, 4usize),
         (Data::Grid, 2),
@@ -423,14 +485,17 @@ fn sweep_removal_reachability() {
                                 seed,
                                 initial: 0,
                                 steps: 150,
-                                mix: (2, 1, 1),
+                                mix: (mix[0], mix[1], mix[2]),
                             },
                         );
                         total.removals += out.removals;
                         total.removal_fallbacks += out.removal_fallbacks;
                         total.removal_fallbacks_layer0 += out.removal_fallbacks_layer0;
-                        total.insertion_breaks += out.insertion_breaks;
+                        total.insertion_breaks.extend(out.insertion_breaks);
                         total.removal_breaks.extend(out.removal_breaks);
+                    }
+                    for b in total.removal_breaks.iter().chain(&total.insertion_breaks) {
+                        eprintln!("BREAK seed-run {b}");
                     }
                     eprintln!(
                         "SWEEP dim={dim} clustered={} tt={tt} m={m} efc={ef_construction}: \
@@ -440,7 +505,7 @@ fn sweep_removal_reachability() {
                         total.removal_breaks.len(),
                         total.removal_fallbacks,
                         total.removal_fallbacks_layer0,
-                        total.insertion_breaks
+                        total.insertion_breaks.len()
                     );
                 }
             }
