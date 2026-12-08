@@ -19,6 +19,7 @@ use tokio::runtime::Runtime;
 use crate::data::tuple::Tuple;
 use crate::data::value::ValidityTs;
 use crate::runtime::relation::try_decode_tuple_from_kv;
+use crate::runtime::conflict::IntoStorageDiagnostic;
 use crate::storage::{Storage, StoreTx};
 use crate::utils::{swap_option_result, TempCollector};
 use crate::Db;
@@ -69,10 +70,10 @@ impl Storage<'_> for TiKvStorage {
     fn transact(&self, _write: bool) -> Result<Self::Tx> {
         let tx = if self.optimistic {
             RT.block_on(self.client.begin_optimistic())
-                .into_diagnostic()?
+                .into_storage_diagnostic()?
         } else {
             RT.block_on(self.client.begin_pessimistic())
-                .into_diagnostic()?
+                .into_storage_diagnostic()?
         };
         Ok(TiKvTx {
             tx: Arc::new(Mutex::new(tx)),
@@ -123,10 +124,10 @@ impl<'s> StoreTx<'s> for TiKvTx {
     fn get(&self, key: &[u8], for_update: bool) -> Result<Option<Vec<u8>>> {
         if for_update {
             RT.block_on(self.tx.lock().unwrap().get_for_update(key.to_owned()))
-                .into_diagnostic()
+                .into_storage_diagnostic()
         } else {
             RT.block_on(self.tx.lock().unwrap().get(key.to_owned()))
-                .into_diagnostic()
+                .into_storage_diagnostic()
         }
     }
 
@@ -140,7 +141,7 @@ impl<'s> StoreTx<'s> for TiKvTx {
 
     fn par_put(&self, key: &[u8], val: &[u8]) -> Result<()> {
         RT.block_on(self.tx.lock().unwrap().put(key.to_owned(), val.to_owned()))
-            .into_diagnostic()
+            .into_storage_diagnostic()
     }
 
     fn del(&mut self, key: &[u8]) -> Result<()> {
@@ -149,7 +150,7 @@ impl<'s> StoreTx<'s> for TiKvTx {
 
     fn par_del(&self, key: &[u8]) -> Result<()> {
         RT.block_on(self.tx.lock().unwrap().delete(key.to_owned()))
-            .into_diagnostic()
+            .into_storage_diagnostic()
     }
 
     fn del_range_from_persisted(&mut self, lower: &[u8], upper: &[u8]) -> Result<()> {
@@ -168,16 +169,16 @@ impl<'s> StoreTx<'s> for TiKvTx {
         if for_update {
             RT.block_on(self.tx.lock().unwrap().get_for_update(key.to_owned()))
                 .map(|v| v.is_some())
-                .into_diagnostic()
+                .into_storage_diagnostic()
         } else {
             RT.block_on(self.tx.lock().unwrap().key_exists(key.to_owned()))
-                .into_diagnostic()
+                .into_storage_diagnostic()
         }
     }
 
     fn commit(&mut self) -> Result<()> {
         RT.block_on(self.tx.lock().unwrap().commit())
-            .into_diagnostic()?;
+            .into_storage_diagnostic()?;
         self.finished = true;
         Ok(())
     }
@@ -262,7 +263,7 @@ impl BatchScannerRaw {
                     (Included(self.lower.clone()), Excluded(self.upper.clone())),
                     BATCH_SIZE,
                 );
-                let res = RT.block_on(fut).into_diagnostic()?;
+                let res = RT.block_on(fut).into_storage_diagnostic()?;
                 let res_vec = res
                     .map(|pair| -> (Vec<u8>, Vec<u8>) { (pair.0.into(), pair.1) })
                     .collect_vec();
@@ -282,7 +283,7 @@ impl BatchScannerRaw {
                         (Excluded(last_key), Excluded(self.upper.clone())),
                         BATCH_SIZE,
                     );
-                    let res = RT.block_on(fut).into_diagnostic()?;
+                    let res = RT.block_on(fut).into_storage_diagnostic()?;
                     let res_vec = res
                         .map(|pair| -> (Vec<u8>, Vec<u8>) { (pair.0.into(), pair.1) })
                         .collect_vec();

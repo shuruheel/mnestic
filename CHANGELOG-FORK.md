@@ -169,6 +169,58 @@ provenance and licensing.
   host. `runtime/hnsw/damage.rs`; guarded by
   `hnsw::verify::corpus::panics`.
 
+- **A write that loses a race with a concurrent writer now fails with one
+  retryable code, `tx::conflict`, instead of a raw RocksDB status or a
+  message that says the index is corrupt.** On RocksDB, writers of one
+  relation run concurrently. When eight threads issued single-row
+  `:put`/`:rm` scripts against a relation with an HNSW index, about half
+  failed with `rocksdb::kBusy` (some with `kTimedOut`), and 1–2% failed with
+  "corrupt HNSW v2 index: missing predecessor OUT record for REV", "missing
+  OUT record on layer 0", "missing forward edge for REV", "Cannot find
+  compound key for HNSW v2" or "Indexed vector not found". All of them rolled
+  back cleanly and the index still verified: reads inside a write
+  transaction see the latest committed data (only its writes are checked
+  against its snapshot), so index maintenance could see another
+  transaction's commit halfway.
+
+  Single and imperative scripts, multi-statement and governed transactions,
+  system ops, `import_relations`, `import_relations_with_history`,
+  `import_from_backup` and `drain_hnsw_pending` now report such a failure as
+  `TxConflict` (code `tx::conflict`, "transaction conflict with a concurrent
+  writer; retry (cause)"). That covers RocksDB `Busy` (validation or
+  deadlock, not `kLockLimit`), `TimedOut` and `TryAgain`; the same statuses
+  from the `newrocksdb` backend; TiKV write conflicts, deadlocks, key errors
+  TiKV marks retryable and unresolved locks (not an undetermined commit);
+  and an index record that points at a missing one when another transaction
+  committed while this one ran. With no other commit in that time, a missing
+  record is damage and keeps its own message. The cause is kept as text: the
+  original error value is not, so match on the code, not on the cause.
+
+  **Callers should retry the whole script or transaction on
+  `tx::conflict`; the engine does not, since a script can have side
+  effects.** Bound the retries: in a busy database (any other commit,
+  including background HNSW upkeep, counts), real index damage met by a
+  multi-statement or governed transaction is also reported as
+  `tx::conflict`, with the damage in the cause; if it repeats, run
+  `::hnsw verify`. From Rust, `cozo::is_tx_conflict(&err)` checks for it and
+  `cozo::TX_CONFLICT_CODE` names the code. The Python binding reports it as
+  `kind == "conflict"`, `retryable == True`, `maybe_committed == False`, and
+  `run_governed` retries it at most `max_attempts` times (default 3) within
+  its `timeout`. The deferred-HNSW drain decides which errors end a
+  sub-batch quietly by the same storage-status check instead of looking for
+  "conflict" or "timed out" in the message. Only the error changes: the
+  same writes fail as before.
+
+  Measured (`tests/write_conflict_errors.rs`, 8 threads × 200 ops, 256 keys,
+  debug build): HNSW synchronous 717–757 `kBusy` and 16–34 "corrupt" per run
+  before, all `tx::conflict` after (about 38 of them half-seen commits);
+  deferred maintenance 88–294 and 6–14 before, all `tx::conflict` after;
+  FTS-only and no-index relations 11–27 `kBusy` before, all `tx::conflict`
+  after; transaction-time relations, whose index maintenance is serialized,
+  none either way. Every HNSW index verifies after each run.
+  `docs/specs/write-transaction-snapshot-reads.md` (draft) proposes making
+  write-transaction reads consistent, which removes the half-seen commits.
+
 - **A bulk-built HNSW index could leave rows that no search returns.**
   `::hnsw create` over existing rows, `::reindex`, and the transaction-time
   index build construct the graph with the flat in-RAM builder, whose

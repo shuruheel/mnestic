@@ -373,7 +373,10 @@ impl Storage<'_> for RocksDbStorage {
                 // Durable-writes knob (mnestic fork): fsync the WAL on commit.
                 builder = builder.sync(true);
             }
-            RocksTxInner::Txn(builder.start())
+            // Taken before the snapshot, so a commit racing the begin counts
+            // as concurrent (the safe direction for `read_skew_possible`).
+            let begin_seq = self.db.latest_sequence_number();
+            RocksTxInner::Txn(builder.start(), self.db.clone(), begin_seq)
         } else {
             RocksTxInner::Snap(self.db.snapshot_read())
         };
@@ -474,8 +477,10 @@ pub struct RocksDbTx {
 }
 
 enum RocksTxInner {
-    /// Pessimistic transaction — all writing scripts.
-    Txn(Tx),
+    /// Pessimistic transaction — all writing scripts. Also holds the
+    /// database and its latest sequence number when the transaction began,
+    /// for `read_skew_possible` (mnestic fork).
+    Txn(Tx, RocksDb, u64),
     /// Plain snapshot reads — read-only scripts (mnestic fork).
     Snap(SnapReader),
 }
@@ -491,7 +496,7 @@ impl RocksDbTx {
     #[inline]
     fn iter_builder(&self) -> cozorocks::IterBuilder {
         match &self.inner {
-            RocksTxInner::Txn(tx) => tx.iterator(),
+            RocksTxInner::Txn(tx, ..) => tx.iterator(),
             RocksTxInner::Snap(snap) => snap.iterator(),
         }
     }
@@ -502,7 +507,7 @@ impl<'s> StoreTx<'s> for RocksDbTx {
     fn get(&self, key: &[u8], for_update: bool) -> Result<Option<Vec<u8>>> {
         let _t = timer(Counter::StoreGet, Counter::StoreGetNs);
         match &self.inner {
-            RocksTxInner::Txn(tx) => Ok(tx.get(key, for_update)?.map(|v| v.to_vec())),
+            RocksTxInner::Txn(tx, ..) => Ok(tx.get(key, for_update)?.map(|v| v.to_vec())),
             RocksTxInner::Snap(snap) => {
                 if for_update {
                     return Err(Self::read_only_write_err());
@@ -519,11 +524,11 @@ impl<'s> StoreTx<'s> for RocksDbTx {
             // A locking read has no batched form (RocksDB's MultiGetForUpdate
             // is a loop of locking gets): keep the per-key loop so every key
             // is still locked (write-path plan, D2).
-            RocksTxInner::Txn(tx) if for_update => keys
+            RocksTxInner::Txn(tx, ..) if for_update => keys
                 .iter()
                 .map(|k| Ok(tx.get(k, true)?.map(|v| v.to_vec())))
                 .collect(),
-            RocksTxInner::Txn(tx) => {
+            RocksTxInner::Txn(tx, ..) => {
                 let refs: Vec<&[u8]> = keys.iter().map(|k| k.as_slice()).collect();
                 Ok(tx.multi_get(&refs)?)
             }
@@ -541,7 +546,7 @@ impl<'s> StoreTx<'s> for RocksDbTx {
     fn put(&mut self, key: &[u8], val: &[u8]) -> Result<()> {
         let _t = timer(Counter::StorePut, Counter::StorePutNs);
         match &self.inner {
-            RocksTxInner::Txn(tx) => Ok(tx.put(key, val)?),
+            RocksTxInner::Txn(tx, ..) => Ok(tx.put(key, val)?),
             RocksTxInner::Snap(_) => Err(Self::read_only_write_err()),
         }
     }
@@ -549,7 +554,7 @@ impl<'s> StoreTx<'s> for RocksDbTx {
     fn put_externally_serialized(&mut self, key: &[u8], val: &[u8]) -> Result<()> {
         let _t = timer(Counter::StorePut, Counter::StorePutNs);
         match &mut self.inner {
-            RocksTxInner::Txn(tx) => {
+            RocksTxInner::Txn(tx, ..) => {
                 // Drop the begin-snapshot so this put validates against the
                 // latest state instead of conflicting with a concurrent
                 // committer of the same key (see StoreTx doc). Safe: this is
@@ -564,15 +569,25 @@ impl<'s> StoreTx<'s> for RocksDbTx {
         }
     }
 
+    fn read_skew_possible(&self) -> bool {
+        match &self.inner {
+            // Write-transaction reads are not pinned to the snapshot (only
+            // writes are validated against it), so any commit since the
+            // begin may have been seen halfway.
+            RocksTxInner::Txn(_, db, begin_seq) => db.latest_sequence_number() != *begin_seq,
+            RocksTxInner::Snap(_) => false,
+        }
+    }
+
     fn supports_par_put(&self) -> bool {
-        matches!(self.inner, RocksTxInner::Txn(_))
+        matches!(self.inner, RocksTxInner::Txn(..))
     }
 
     #[inline]
     fn par_put(&self, key: &[u8], val: &[u8]) -> Result<()> {
         let _t = timer(Counter::StorePut, Counter::StorePutNs);
         match &self.inner {
-            RocksTxInner::Txn(tx) => Ok(tx.put(key, val)?),
+            RocksTxInner::Txn(tx, ..) => Ok(tx.put(key, val)?),
             RocksTxInner::Snap(_) => Err(Self::read_only_write_err()),
         }
     }
@@ -581,7 +596,7 @@ impl<'s> StoreTx<'s> for RocksDbTx {
     fn del(&mut self, key: &[u8]) -> Result<()> {
         let _t = timer(Counter::StoreDel, Counter::StoreDelNs);
         match &self.inner {
-            RocksTxInner::Txn(tx) => Ok(tx.del(key)?),
+            RocksTxInner::Txn(tx, ..) => Ok(tx.del(key)?),
             RocksTxInner::Snap(_) => Err(Self::read_only_write_err()),
         }
     }
@@ -590,13 +605,13 @@ impl<'s> StoreTx<'s> for RocksDbTx {
     fn par_del(&self, key: &[u8]) -> Result<()> {
         let _t = timer(Counter::StoreDel, Counter::StoreDelNs);
         match &self.inner {
-            RocksTxInner::Txn(tx) => Ok(tx.del(key)?),
+            RocksTxInner::Txn(tx, ..) => Ok(tx.del(key)?),
             RocksTxInner::Snap(_) => Err(Self::read_only_write_err()),
         }
     }
 
     fn del_range_from_persisted(&mut self, lower: &[u8], upper: &[u8]) -> Result<()> {
-        let RocksTxInner::Txn(tx) = &self.inner else {
+        let RocksTxInner::Txn(tx, ..) = &self.inner else {
             return Err(Self::read_only_write_err());
         };
         let mut inner = tx.iterator().upper_bound(upper).start();
@@ -615,7 +630,7 @@ impl<'s> StoreTx<'s> for RocksDbTx {
     fn exists(&self, key: &[u8], for_update: bool) -> Result<bool> {
         let _t = timer(Counter::StoreGet, Counter::StoreGetNs);
         match &self.inner {
-            RocksTxInner::Txn(tx) => Ok(tx.exists(key, for_update)?),
+            RocksTxInner::Txn(tx, ..) => Ok(tx.exists(key, for_update)?),
             RocksTxInner::Snap(snap) => {
                 if for_update {
                     return Err(Self::read_only_write_err());
@@ -627,7 +642,7 @@ impl<'s> StoreTx<'s> for RocksDbTx {
 
     fn commit(&mut self) -> Result<()> {
         match &mut self.inner {
-            RocksTxInner::Txn(tx) => Ok(tx.commit()?),
+            RocksTxInner::Txn(tx, ..) => Ok(tx.commit()?),
             // Nothing to commit: the snapshot read view simply ends.
             RocksTxInner::Snap(_) => Ok(()),
         }
@@ -1148,6 +1163,24 @@ mod tests {
             "a key read with for_update must stay locked"
         );
         drop(reader);
+        Ok(())
+    }
+
+    /// `read_skew_possible` turns on exactly when another transaction commits
+    /// while a write transaction is open, and never for snapshot readers.
+    #[test]
+    fn read_skew_possible_tracks_concurrent_commits() -> Result<()> {
+        let (_dir, db) = setup_test_db()?;
+        let open = db.db.transact(true)?;
+        let reader = db.db.transact(false)?;
+        assert!(!open.read_skew_possible());
+        let mut other = db.db.transact(true)?;
+        other.put(&mg_key(1), b"a")?;
+        assert!(!open.read_skew_possible(), "uncommitted writes are invisible");
+        other.commit()?;
+        assert!(open.read_skew_possible());
+        assert!(!reader.read_skew_possible());
+        assert!(!db.db.transact(true)?.read_skew_possible());
         Ok(())
     }
 

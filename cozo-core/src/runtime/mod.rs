@@ -9,6 +9,7 @@
 pub(crate) mod callback;
 #[cfg(feature = "columnar-io")]
 pub(crate) mod columnar;
+pub(crate) mod conflict;
 pub(crate) mod db;
 pub(crate) mod diagnostics;
 #[cfg(not(target_arch = "wasm32"))]
