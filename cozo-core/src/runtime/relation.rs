@@ -106,12 +106,12 @@ pub(crate) struct RelationHandle {
     /// upgrade — see the `legacy_catalog_without_tt_gc_floor` regression test.
     #[serde(default)]
     pub(crate) tt_gc_floor: Option<i64>,
-    /// Set only on a handle returned by `get_relation_for_read` for a
-    /// layout-v2 HNSW index relation: its scans then serve the documented v1
-    /// row shape (`runtime/hnsw/v1_view.rs`). Never persisted; skipped
+    /// Set only on a handle returned by `get_relation_for_read` for an HNSW
+    /// index relation: its scans then serve the documented v1 row shape
+    /// (`runtime/hnsw/v1_view.rs`). Never persisted; skipped
     /// fields take no position in the positional catalog encoding.
     #[serde(skip)]
-    pub(crate) hnsw_v2_view: Option<crate::runtime::hnsw::v1_view::HnswV2ReadView>,
+    pub(crate) hnsw_view: Option<crate::runtime::hnsw::v1_view::HnswReadView>,
 }
 
 impl RelationHandle {
@@ -173,14 +173,15 @@ impl<'a> SessionTx<'a> {
                 access_level
             ));
         }
-        // A layout-v2 HNSW index relation is read through the v1-shaped view.
+        // An HNSW index relation is read through the v1-shaped view, which
+        // checks the stored bytes before decoding them (a layout-v2 index
+        // stores no v1 rows at all).
         if let Some((base, index_name)) = &base {
             if let Some((_, manifest)) = base.hnsw_indices.get(index_name.as_str()) {
-                if manifest.is_layout_v2()? {
-                    handle.hnsw_v2_view = Some(crate::runtime::hnsw::v1_view::HnswV2ReadView {
-                        base_key_len: base.index_key_len(),
-                    });
-                }
+                handle.hnsw_view = Some(crate::runtime::hnsw::v1_view::HnswReadView {
+                    base_key_len: base.index_key_len(),
+                    layout_v2: manifest.is_layout_v2()?,
+                });
             }
         }
         Ok(handle)
@@ -895,7 +896,7 @@ impl RelationHandle {
         &self,
         tx: &'a SessionTx<'_>,
     ) -> impl Iterator<Item = Result<Tuple>> + 'a {
-        if let Some(view) = &self.hnsw_v2_view {
+        if let Some(view) = &self.hnsw_view {
             return itertools::Either::Left(crate::runtime::hnsw::v1_view::view_range(
                 self,
                 view,
@@ -918,7 +919,7 @@ impl RelationHandle {
         tx: &'a SessionTx<'_>,
         valid_at: ValidityTs,
     ) -> impl Iterator<Item = Result<Tuple>> + 'a {
-        if self.hnsw_v2_view.is_some() {
+        if self.hnsw_view.is_some() {
             // An index relation has no validity column.
             return itertools::Either::Left(self.scan_all(tx));
         }
@@ -933,7 +934,7 @@ impl RelationHandle {
     }
 
     pub(crate) fn get(&self, tx: &SessionTx<'_>, key: &[DataValue]) -> Result<Option<Tuple>> {
-        if let Some(view) = &self.hnsw_v2_view {
+        if let Some(view) = &self.hnsw_view {
             return crate::runtime::hnsw::v1_view::view_get(self, view, tx, key);
         }
         let key_data = key.encode_as_key(self.id);
@@ -959,7 +960,7 @@ impl RelationHandle {
         tx: &SessionTx<'_>,
         keys: &[&[DataValue]],
     ) -> Result<Vec<Option<Tuple>>> {
-        if self.hnsw_v2_view.is_some() {
+        if self.hnsw_view.is_some() {
             return keys.iter().map(|k| self.get(tx, k)).collect();
         }
         let encoded: Vec<Vec<u8>> = keys.iter().map(|k| k.encode_as_key(self.id)).collect();
@@ -982,7 +983,7 @@ impl RelationHandle {
         tx: &SessionTx<'_>,
         key: &[DataValue],
     ) -> Result<Option<Tuple>> {
-        if self.hnsw_v2_view.is_some() {
+        if self.hnsw_view.is_some() {
             let nkeys = self.metadata.keys.len();
             return Ok(self.get(tx, key)?.map(|row| row[nkeys..].to_vec()));
         }
@@ -1001,7 +1002,7 @@ impl RelationHandle {
     }
 
     pub(crate) fn exists(&self, tx: &SessionTx<'_>, key: &[DataValue]) -> Result<bool> {
-        if self.hnsw_v2_view.is_some() {
+        if self.hnsw_view.is_some() {
             return Ok(self.get(tx, key)?.is_some());
         }
         let key_data = key.encode_as_key(self.id);
@@ -1021,7 +1022,7 @@ impl RelationHandle {
         lower.truncate(self.metadata.keys.len());
         let mut upper = lower.clone();
         upper.push(DataValue::Bot);
-        if let Some(view) = &self.hnsw_v2_view {
+        if let Some(view) = &self.hnsw_view {
             return itertools::Either::Left(crate::runtime::hnsw::v1_view::view_range(
                 self, view, tx, &lower, &upper,
             ));
@@ -1127,7 +1128,7 @@ impl RelationHandle {
         prefix: &Tuple,
         valid_at: ValidityTs,
     ) -> impl Iterator<Item = Result<Tuple>> + 'a {
-        if self.hnsw_v2_view.is_some() {
+        if self.hnsw_view.is_some() {
             return itertools::Either::Left(self.scan_prefix(tx, prefix));
         }
         let mut lower = prefix.clone();
@@ -1157,7 +1158,7 @@ impl RelationHandle {
         let mut upper_t = prefix.to_vec();
         upper_t.extend_from_slice(upper);
         upper_t.push(DataValue::Bot);
-        if let Some(view) = &self.hnsw_v2_view {
+        if let Some(view) = &self.hnsw_view {
             return itertools::Either::Left(crate::runtime::hnsw::v1_view::view_range(
                 self, view, tx, &lower_t, &upper_t,
             ));
@@ -1179,7 +1180,7 @@ impl RelationHandle {
         upper: &[DataValue],
         valid_at: ValidityTs,
     ) -> impl Iterator<Item = Result<Tuple>> + 'a {
-        if self.hnsw_v2_view.is_some() {
+        if self.hnsw_view.is_some() {
             return itertools::Either::Left(self.scan_bounded_prefix(tx, prefix, lower, upper));
         }
         let mut lower_t = prefix.clone();
@@ -1417,7 +1418,7 @@ impl<'a> SessionTx<'a> {
             access_level: AccessLevel::Normal,
             is_temp,
             tt_gc_floor: None,
-            hnsw_v2_view: None,
+            hnsw_view: None,
             indices: Default::default(),
             hnsw_indices: Default::default(),
             fts_indices: Default::default(),
@@ -2217,7 +2218,10 @@ impl<'a> SessionTx<'a> {
         remove.extend(snap.into_values());
         // Remove all stale graph nodes using their snapshot vectors before
         // inserting current rows. Current base rows may no longer contain them.
-        self.hnsw_remove_snapshot_rows(manifest, orig_table, idx_table, &remove)?;
+        crate::runtime::hnsw::damage::with_index(
+            self.hnsw_remove_snapshot_rows(manifest, orig_table, idx_table, &remove),
+            idx_table,
+        )?;
         let mut stack = vec![];
         for cur in insert {
             self.hnsw_put(manifest, orig_table, idx_table, filter, &mut stack, cur)?;

@@ -943,6 +943,24 @@ fn upkeep_link(db: &DbInstance) -> std::sync::Arc<crate::runtime::hnsw::deferred
 }
 
 /// Wait (up to 60 s) until the index has no PENDING record.
+/// The worker lowers the pending counter just after each sub-batch commits,
+/// so right after the last commit the on-disk count can already be 0 while
+/// the counter is not. Wait (up to 10 s) for the two to agree before a
+/// `check` compares them.
+fn wait_counter_settled(db: &DbInstance, rel: &str) {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    loop {
+        let (rep, approx) = verify_raw(db, rel, "idx");
+        let on_disk = rep
+            .unwrap_or_else(|e| panic!("waiting for the pending counter: verify failed: {e:?}"))
+            .pending_records;
+        if approx.is_none_or(|a| a as usize == on_disk) || std::time::Instant::now() > deadline {
+            return;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+}
+
 fn wait_drained(db: &DbInstance, rel: &str) -> HnswVerifyReport {
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
     // While the worker drains, a snapshot's PENDING count and the counter
@@ -954,6 +972,7 @@ fn wait_drained(db: &DbInstance, rel: &str) -> HnswVerifyReport {
             .unwrap_or_else(|e| panic!("waiting for the background drain: verify failed: {e:?}"))
             .pending_records;
         if pending == 0 || std::time::Instant::now() > deadline {
+            wait_counter_settled(db, rel);
             return check(db, rel, "idx", "after the background drain");
         }
         std::thread::sleep(std::time::Duration::from_millis(10));
@@ -1176,6 +1195,9 @@ fn pending_after_waiting(db: &DbInstance, rel: &str) -> usize {
     loop {
         let pending = pending_on_disk(db, rel);
         if pending == 0 || std::time::Instant::now() > deadline {
+            if pending == 0 {
+                wait_counter_settled(db, rel);
+            }
             return pending;
         }
         std::thread::sleep(std::time::Duration::from_millis(10));
