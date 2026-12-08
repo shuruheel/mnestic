@@ -1130,3 +1130,220 @@ fn drop_with_busy_worker_is_prompt_and_reopen_is_consistent() {
     let rep = check_connected(&db, "big", "idx", "after drain");
     assert_eq!(rep.layer0_vertices, live.len());
 }
+
+macro_rules! with_inner {
+    ($db:expr, $inner:ident => $body:expr) => {
+        match $db {
+            DbInstance::Mem($inner) => $body,
+            #[cfg(feature = "storage-sqlite")]
+            DbInstance::Sqlite($inner) => $body,
+            #[cfg(feature = "storage-rocksdb")]
+            DbInstance::RocksDb($inner) => $body,
+            #[allow(unreachable_patterns)]
+            _ => panic!("unsupported test engine"),
+        }
+    };
+}
+
+fn deferred_state(
+    db: &DbInstance,
+) -> std::sync::Arc<crate::runtime::hnsw::deferred::HnswDeferredState> {
+    with_inner!(db, inner => inner.hnsw_deferred.clone())
+}
+
+fn idx_id(db: &DbInstance, rel: &str) -> crate::runtime::relation::RelationId {
+    with_read_tx(db, |tx, _| {
+        tx.get_relation(rel, false).unwrap().hnsw_indices["idx"].0.id
+    })
+}
+
+fn pending_on_disk(db: &DbInstance, rel: &str) -> usize {
+    verify_raw(db, rel, "idx").0.unwrap().pending_records
+}
+
+/// Poll `cond` for up to 10 s.
+fn wait_until(what: &str, mut cond: impl FnMut() -> bool) {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    while !cond() {
+        assert!(std::time::Instant::now() < deadline, "timed out: {what}");
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+}
+
+/// Poll the on-disk PENDING count for up to 10 s until it is zero; return it.
+fn pending_after_waiting(db: &DbInstance, rel: &str) -> usize {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    loop {
+        let pending = pending_on_disk(db, rel);
+        if pending == 0 || std::time::Instant::now() > deadline {
+            return pending;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+}
+
+/// The worker skips an index that another drain holds. When that drain
+/// finishes, the worker must come back for what is still pending, without a
+/// further write.
+#[test]
+fn worker_returns_to_an_index_it_skipped_while_another_drain_held_it() {
+    for (name, db, _dir) in engines() {
+        create_single(&db, "s", "deferred_maintenance: true, pending_cap: 64");
+        let id = idx_id(&db, "s");
+        let state = deferred_state(&db);
+        // Stand-in for an explicit `drain_hnsw_pending` in progress that
+        // leaves rows behind (a `max_rows` budget).
+        let guard = state.try_acquire_drain(id).unwrap();
+        let mut rng = StdRng::seed_from_u64(11);
+        let mut live: BTreeMap<i64, Vec<Vec<f64>>> = BTreeMap::new();
+        for k in 0..6 {
+            let v = rand_vec(&mut rng, 4);
+            put1(&db, "s", k, &v);
+            live.insert(k, vec![v]);
+        }
+        // The worker takes the mark and finds the index busy.
+        wait_until(name, || !state.has_wanted());
+        std::thread::sleep(std::time::Duration::from_millis(200));
+        assert_eq!(pending_on_disk(&db, "s"), 6, "{name}");
+        drop(guard);
+        assert_eq!(
+            pending_after_waiting(&db, "s"),
+            0,
+            "{name}: rows left pending after the other drain finished"
+        );
+        check_connected(&db, "s", "idx", name);
+        assert_self_recall(&db, "s", "idx", &live, name);
+    }
+}
+
+/// Turning automatic upkeep off stops the worker between sub-batches; turning
+/// it back on resumes the drain it interrupted, without a further write.
+#[test]
+fn upkeep_back_on_resumes_a_drain_the_off_switch_interrupted() {
+    use smartstring::{LazyCompact, SmartString};
+    for (name, db, _dir) in engines() {
+        create_single(&db, "s", "deferred_maintenance: true, pending_cap: 256");
+        db.set_hnsw_deferred_upkeep(false);
+        let n = 100usize;
+        let mut rng = StdRng::seed_from_u64(12);
+        let mut live: BTreeMap<i64, Vec<Vec<f64>>> = BTreeMap::new();
+        for k in 0..n as i64 {
+            let v = rand_vec(&mut rng, 4);
+            put1(&db, "s", k, &v);
+            live.insert(k, vec![v]);
+        }
+        let id = idx_id(&db, "s");
+        let state = deferred_state(&db);
+        with_inner!(&db, inner => {
+            // Hold the base relation so the worker blocks in its first
+            // sub-batch, then turn upkeep off while it waits.
+            let rel: SmartString<LazyCompact> = SmartString::from("s");
+            let lock = inner.obtain_relation_locks(std::iter::once(&rel)).pop().unwrap();
+            let rel_guard = lock
+                .write_with_poison(&crate::runtime::db::Poison::default())
+                .unwrap();
+            db.set_hnsw_deferred_upkeep(true);
+            // As a committing write marks the index.
+            state.want(id);
+            assert!(inner.hnsw_upkeep.ensure_worker(), "{name}: no worker");
+            wait_until(name, || !state.has_wanted());
+            std::thread::sleep(std::time::Duration::from_millis(300));
+            db.set_hnsw_deferred_upkeep(false);
+            drop(rel_guard);
+        });
+        // The worker finishes the sub-batch it had started, then stops.
+        std::thread::sleep(std::time::Duration::from_millis(500));
+        let stopped_at = pending_on_disk(&db, "s");
+        assert!(
+            stopped_at > 0 && stopped_at < n,
+            "{name}: worker did not stop between sub-batches ({stopped_at} pending)"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(300));
+        assert_eq!(pending_on_disk(&db, "s"), stopped_at, "{name}: drained while off");
+        db.set_hnsw_deferred_upkeep(true);
+        assert_eq!(
+            pending_after_waiting(&db, "s"),
+            0,
+            "{name}: the interrupted drain did not resume"
+        );
+        check_connected(&db, "s", "idx", name);
+        assert_self_recall(&db, "s", "idx", &live, name);
+    }
+}
+
+/// A panic in an automatic drain is handled as a failed drain: the worker
+/// survives, the index backs off, the `Db` stays usable and an explicit
+/// drain still empties PENDING. Where upkeep runs on the caller's thread,
+/// the panic does not reach the caller of a write that has committed.
+#[test]
+fn a_panicking_drain_is_a_failed_drain() {
+    use std::sync::atomic::Ordering;
+    for (name, db, _dir) in engines() {
+        create_single(&db, "s", "deferred_maintenance: true, pending_cap: 64");
+        let state = deferred_state(&db);
+        state.panic_next_drain.store(true, Ordering::Release);
+        let mut rng = StdRng::seed_from_u64(13);
+        let mut live: BTreeMap<i64, Vec<Vec<f64>>> = BTreeMap::new();
+        for k in 0..6 {
+            let v = rand_vec(&mut rng, 4);
+            put1(&db, "s", k, &v);
+            live.insert(k, vec![v]);
+        }
+        wait_until(name, || !state.panic_next_drain.load(Ordering::Acquire));
+        // Marks set before the failure was recorded may still drain rows.
+        wait_until(name, || !state.has_wanted());
+        std::thread::sleep(std::time::Duration::from_millis(200));
+        assert!(
+            upkeep_link(&db).worker_running(),
+            "{name}: the worker died with the panic"
+        );
+        let settled = check(&db, "s", "idx", name).pending_records;
+        // Backed off: further writes do not start another drain.
+        for k in 6..9 {
+            let v = rand_vec(&mut rng, 4);
+            put1(&db, "s", k, &v);
+            live.insert(k, vec![v]);
+        }
+        std::thread::sleep(std::time::Duration::from_millis(300));
+        assert_eq!(
+            check(&db, "s", "idx", name).pending_records,
+            settled + 3,
+            "{name}"
+        );
+        assert_eq!(db.drain_hnsw_pending(None).unwrap(), settled + 3, "{name}");
+        check_connected(&db, "s", "idx", name);
+        assert_self_recall(&db, "s", "idx", &live, name);
+    }
+
+    // Upkeep on the caller's thread (a `Db` built with `Db::new`).
+    let db = crate::Db::new(crate::storage::mem::MemStorage::default()).unwrap();
+    db.initialize().unwrap();
+    db.run_script(
+        ":create s { id: Int => v: <F32; 4> }",
+        Default::default(),
+        ScriptMutability::Mutable,
+    )
+    .unwrap();
+    db.run_script(
+        "::hnsw create s:idx { dim: 4, dtype: F32, fields: [v], distance: L2, m: 8, ef_construction: 20, deferred_maintenance: true, pending_cap: 4 }",
+        Default::default(),
+        ScriptMutability::Mutable,
+    )
+    .unwrap();
+    db.hnsw_deferred.panic_next_drain.store(true, Ordering::Release);
+    for k in 0..2 {
+        let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            db.run_script(
+                &format!("?[id, v] <- [[{k}, vec([{k}.0, 1.0, 0.0, 0.0])]] :put s {{ id => v }}"),
+                Default::default(),
+                ScriptMutability::Mutable,
+            )
+        }));
+        assert!(
+            matches!(res, Ok(Ok(_))),
+            "a committed write reported the drain's panic"
+        );
+    }
+    assert!(!db.hnsw_deferred.panic_next_drain.load(Ordering::Acquire));
+    assert_eq!(db.drain_hnsw_pending(None).unwrap(), 2);
+}

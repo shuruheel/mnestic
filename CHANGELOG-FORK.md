@@ -46,9 +46,13 @@ provenance and licensing.
     transactions (at most 32 rows, 16 on transaction-time relations, and
     about 20 ms each), so a writer waits for at most one of them; a script
     never pays for a drain. `Db::set_hnsw_deferred_upkeep(false)` turns it
-    off; `Db::drain_hnsw_pending(max_rows)` drains synchronously on your
-    schedule. On wasm32, without threads, the drain runs after scripts on
-    the caller's thread once the list reaches half the cap.
+    off, and turning it back on resumes a drain it interrupted;
+    `Db::drain_hnsw_pending(max_rows)` drains synchronously on your
+    schedule, and the worker finishes whatever such a call leaves pending.
+    A drain that fails or panics is logged and backs that index off for
+    30 s; it never stops the worker or reaches a script. On wasm32, without threads, the
+    drain runs after scripts on the caller's thread once the list reaches
+    half the cap.
   - Only inserts are deferred. Deleting a row that is in the graph, or a row
     leaving the index's `filter`, removes it synchronously (the cost of a
     delete today). Replacing a row's vectors removes the old vectors
