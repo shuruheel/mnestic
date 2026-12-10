@@ -16,10 +16,15 @@ on:
 env:
   CARGO_TERM_COLOR: always
 
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
 jobs:
   test:
     name: test (mnestic, default/sqlite features)
     runs-on: ubuntu-24.04
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
@@ -41,6 +46,11 @@ jobs:
         run: python3 -m unittest discover -s scripts -p 'test_*timing*.py' -v && python3 -m unittest discover -s scripts -p 'test_*controls.py' -v && python3 -m unittest discover -s scripts -p test_recording_phase3.py -v
       - name: Test (columnar import contract)
         run: cargo test -p mnestic --features columnar-io,test-hooks --test columnar_import --verbose
+      - name: Test (rdf-io reader contract)
+        run: |
+          out=$(cargo test -p mnestic --features rdf-io --test rdf_reader --verbose)
+          echo "$out"
+          echo "$out" | grep -Eq 'test result: ok\. [1-9][0-9]* passed' || { echo "rdf_reader executed 0 tests" >&2; exit 1; }
 
   # The secondary backends are non-default features, so nothing above compiles
   # them. Both carried a silent transaction-contract bug until 0.12.1 (sled's
@@ -130,6 +140,7 @@ jobs:
   rocksdb:
     name: build (storage-rocksdb, C++ bridge)
     runs-on: ubuntu-24.04
+    timeout-minutes: 45
     steps:
       # The `runner` context is not available in a job-level `env:` block (a
       # workflow-file error that failed every run in 0s), so set the cache dir
@@ -192,6 +203,13 @@ jobs:
           --test columnar_import
           --verbose
           rocksdb_
+      - name: Test (RocksDB concurrency, snapshots and cross-instance memory)
+        run: |
+          for t in cross_instance_memory snapshot_reads write_conflict_errors; do
+            out=$(cargo test -p mnestic --features storage-rocksdb --test "$t" --verbose)
+            echo "$out"
+            echo "$out" | grep -Eq 'test result: ok\. [1-9][0-9]* passed' || { echo "$t executed 0 tests" >&2; exit 1; }
+          done
 
   # The `minimal` combination (no `graph-algo`, no `rayon`) is what a
   # `--no-default-features --features minimal` consumer gets — and until this
