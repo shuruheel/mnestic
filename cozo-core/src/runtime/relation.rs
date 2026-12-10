@@ -1372,12 +1372,20 @@ impl<'a> SessionTx<'a> {
 
         let is_temp = input_meta.name.is_temp_store_name();
 
-        if is_temp {
-            if self.store_tx.exists(&encoded, true)? {
+        // Check name conflicts in the store that owns this namespace, only
+        // when publishing an addressable relation name (`publish == false`
+        // reserves an internal id for a detached index rebuild whose name
+        // intentionally mirrors the live index). Checking `temp_store_tx` for
+        // `_`-prefixed ephemeral relations also avoids touching `store_tx`
+        // with `for_update = true` on read-only RocksDB snapshot transactions.
+        if publish {
+            if is_temp {
+                if self.temp_store_tx.exists(&encoded, true)? {
+                    bail!(RelNameConflictError(input_meta.name.to_string()))
+                };
+            } else if self.store_tx.exists(&encoded, true)? {
                 bail!(RelNameConflictError(input_meta.name.to_string()))
-            };
-        } else if self.temp_store_tx.exists(&encoded, true)? {
-            bail!(RelNameConflictError(input_meta.name.to_string()))
+            }
         }
 
         let metadata = input_meta.metadata.clone();
