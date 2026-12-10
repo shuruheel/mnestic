@@ -124,3 +124,64 @@ fn snapshot_view_is_stable_within_a_read_transaction() {
         .unwrap();
     assert_eq!(after.rows[0][0].get_int().unwrap(), 2);
 }
+
+#[test]
+fn readonly_imperative_ephemeral_loop_and_swap_run_on_rocksdb_snapshot() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = DbInstance::new("rocksdb", dir.path().to_str().unwrap(), "").unwrap();
+    db.run_script(
+        ":create kv { k: Int => v: Int }",
+        BTreeMap::new(),
+        ScriptMutability::Mutable,
+    )
+    .unwrap();
+    db.run_script(
+        "?[k, v] <- [[1, 10], [2, 20], [3, 30]] :put kv { k => v }",
+        BTreeMap::new(),
+        ScriptMutability::Mutable,
+    )
+    .unwrap();
+
+    // Hold an open uncommitted write transaction to prove an ephemeral-only
+    // imperative script stays on the non-blocking RocksDB snapshot path and
+    // never sees uncommitted mutations or triggers `for_update` errors on `_tmp`.
+    let writer = db.multi_transaction(true);
+    writer
+        .run_script(
+            "?[k, v] <- [[1, 999], [4, 40]] :put kv { k => v }",
+            BTreeMap::new(),
+        )
+        .unwrap();
+
+    let res = db
+        .run_script(
+            r#"
+            { ?[k, v] <- []; :create _basket { k: Int => v: Int } }
+            { ?[k] <- [[1]]; :create _cur { k: Int } }
+            { ?[k] <- []; :create _next { k: Int } }
+            %loop
+                { ?[k, v] := *_cur[k], *kv{k, v} } as _hit
+                %if_not _hit
+                %then
+                    %break
+                %end
+                { ?[k, v] := *_hit[k, v]; :put _basket { k => v } }
+                { ?[nk] := *_cur[k], nk = k + 1; :replace _next { nk } }
+                %swap _cur _next
+            %end
+            { ?[k, v] := *_basket{k, v} :order k }
+            "#,
+            BTreeMap::new(),
+            ScriptMutability::Immutable,
+        )
+        .unwrap();
+
+    let pairs: Vec<(i64, i64)> = res
+        .rows
+        .iter()
+        .map(|r| (r[0].get_int().unwrap(), r[1].get_int().unwrap()))
+        .collect();
+    assert_eq!(pairs, vec![(1, 10), (2, 20), (3, 30)]);
+
+    drop(writer);
+}

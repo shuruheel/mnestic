@@ -234,20 +234,28 @@ impl<'s, S: Storage<'s>> Db<S> {
                     }
                 }
                 ImperativeStmt::TempSwap { left, right, .. } => {
-                    tx.rename_temp_relation(
-                        Symbol::new(left.clone(), Default::default()),
-                        Symbol::new(SmartString::from("_*temp*"), Default::default()),
-                    )?;
-                    tx.rename_temp_relation(
-                        Symbol::new(right.clone(), Default::default()),
-                        Symbol::new(left.clone(), Default::default()),
-                    )?;
-                    tx.rename_temp_relation(
-                        Symbol::new(SmartString::from("_*temp*"), Default::default()),
-                        Symbol::new(right.clone(), Default::default()),
-                    )?;
+                    if !left.starts_with('_') || !right.starts_with('_') {
+                        bail!(
+                            "`%swap` only operates on temporary `_`-prefixed relations, got `{left}` and `{right}`"
+                        );
+                    }
+                    if left == right {
+                        tx.get_relation(left, false)?;
+                    } else {
+                        tx.rename_temp_relation(
+                            Symbol::new(left.clone(), Default::default()),
+                            Symbol::new(SmartString::from("_*temp*"), Default::default()),
+                        )?;
+                        tx.rename_temp_relation(
+                            Symbol::new(right.clone(), Default::default()),
+                            Symbol::new(left.clone(), Default::default()),
+                        )?;
+                        tx.rename_temp_relation(
+                            Symbol::new(SmartString::from("_*temp*"), Default::default()),
+                            Symbol::new(right.clone(), Default::default()),
+                        )?;
+                    }
                     ret = NamedRows::default();
-                    break;
                 }
             }
         }
