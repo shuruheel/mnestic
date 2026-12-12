@@ -1293,7 +1293,33 @@ impl DbInstance {
         write: bool,
         options: GovernedTransactionOptions,
     ) -> Result<(GovernedTransaction, GovernedTransactionWorker)> {
-        let options = match self {
+        let options = self.governed_limits(options);
+        GovernedTransactionWorker::pair(self.clone(), write, options)
+    }
+
+    /// Prepare a bounded write worker for a host-owned maintenance operation.
+    ///
+    /// The host supplies the maintenance deadline instead of the ordinary
+    /// query timeout. This is only for trusted, fixed maintenance scripts.
+    /// The worker still enforces the earlier of the supplied deadline and
+    /// 30 minutes, the database memory limit, idle timeout and cancellation.
+    /// The shared database defaults are never changed.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn governed_maintenance_transaction(
+        &self,
+        options: GovernedTransactionOptions,
+    ) -> Result<(GovernedTransaction, GovernedTransactionWorker)> {
+        let deadline = options.deadline.min(
+            std::time::Instant::now() + std::time::Duration::from_secs(30 * 60),
+        );
+        let mut limits = self.governed_limits(options);
+        limits.deadline = deadline;
+        GovernedTransactionWorker::pair(self.clone(), true, limits)
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn governed_limits(&self, options: GovernedTransactionOptions) -> GovernedTransactionOptions {
+        match self {
             DbInstance::Mem(db) => db.governed_limits(options),
             #[cfg(feature = "storage-sqlite")]
             DbInstance::Sqlite(db) => db.governed_limits(options),
@@ -1305,8 +1331,7 @@ impl DbInstance {
             DbInstance::Sled(db) => db.governed_limits(options),
             #[cfg(feature = "storage-tikv")]
             DbInstance::TiKv(db) => db.governed_limits(options),
-        };
-        GovernedTransactionWorker::pair(self.clone(), write, options)
+        }
     }
 
     /// A higher-level, blocking wrapper for [crate::Db::run_multi_transaction]. Runs the transaction on a dedicated thread.

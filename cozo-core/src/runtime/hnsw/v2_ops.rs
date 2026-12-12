@@ -13,6 +13,27 @@ use super::layout_v2::{self, V2CanaryRecord, V2NeighbourEntry, V2VertexRecord};
 use super::*;
 
 impl SessionTx<'_> {
+    fn check_removal_degree(
+        &self,
+        temporary: bool,
+        out_key: &[u8],
+        degree: usize,
+        cap: usize,
+        operation: &str,
+    ) -> Result<()> {
+        if degree <= cap {
+            return Ok(());
+        }
+        // Planning and applying a repair read OUT separately. A concurrent
+        // commit can consume the planned spare degree. Validate this exact
+        // key against the write snapshot as the skipped put would have done.
+        // A commit on an unrelated key must not hide an invalid plan.
+        if !temporary && self.store_tx.read_skew_possible() {
+            self.store_tx.get(out_key, true)?;
+        }
+        bail!("HNSW v2 internal error: {operation} produced degree {degree} > cap {cap}")
+    }
+
     /// Layout v2 neighbour selection heuristic (§3.4).
     ///
     /// `candidates` MUST be sorted ascending by `(OrderedFloat(dist), key_bytes)`
@@ -968,13 +989,13 @@ impl SessionTx<'_> {
                             u_rec.clear_diverse_prefix();
                         }
                     }
-                    if u_rec.entries.len() > cap {
-                        bail!(
-                            "HNSW v2 internal error: fused removal produced degree {} > cap {}",
-                            u_rec.entries.len(),
-                            cap
-                        );
-                    }
+                    self.check_removal_degree(
+                        idx_table.is_temp,
+                        u_out_key,
+                        u_rec.entries.len(),
+                        cap,
+                        "fused removal",
+                    )?;
                     self.idx_put(idx_table, u_out_key, &u_rec.encode()?)?;
                     let rev_del =
                         layout_v2::encode_rev_key_raw(idx_table.id, layer, &node_bytes, u_bytes);
@@ -1014,13 +1035,13 @@ impl SessionTx<'_> {
                 if !added_any {
                     continue;
                 }
-                if u_rec.entries.len() > cap {
-                    bail!(
-                        "HNSW v2 internal error: removal connectivity produced degree {} > cap {}",
-                        u_rec.entries.len(),
-                        cap
-                    );
-                }
+                self.check_removal_degree(
+                    idx_table.is_temp,
+                    &u_out_key,
+                    u_rec.entries.len(),
+                    cap,
+                    "removal connectivity",
+                )?;
                 u_rec.sort_entries();
                 u_rec.clear_diverse_prefix();
                 self.idx_put(idx_table, &u_out_key, &u_rec.encode()?)?;
@@ -2044,4 +2065,34 @@ impl SessionTx<'_> {
 
         Ok((batch_drained, has_more || batch_drained < batch_len))
     }
+}
+
+#[cfg(all(test, feature = "storage-rocksdb"))]
+#[test]
+fn removal_degree_overflow_checks_only_the_planned_vertex() -> Result<()> {
+    use crate::storage::rocks::new_cozo_rocksdb;
+    let dir = tempfile::tempdir().unwrap();
+    let db = new_cozo_rocksdb(dir.path())?;
+    let key = b"\xfemg-test-out";
+    let plan = db.transact_write()?;
+    assert!(plan.store_tx.get(key, false)?.is_none());
+    let mut other = db.transact_write()?;
+    other.store_tx.put(key, b"full")?;
+    other.commit_tx()?;
+    assert_eq!(
+        plan.store_tx.get(key, false)?.as_deref(),
+        Some(&b"full"[..])
+    );
+    plan.check_removal_degree(false, key, 16, 16, "fused removal")?;
+    let unrelated = plan
+        .check_removal_degree(false, b"\xfemg-test-other", 17, 16, "fused removal")
+        .unwrap_err();
+    let unrelated = plan.classify_failure(unrelated);
+    assert!(!crate::is_tx_conflict(&unrelated));
+    assert!(unrelated.to_string().contains("degree 17 > cap 16"));
+    let stale = plan
+        .check_removal_degree(false, key, 17, 16, "fused removal")
+        .unwrap_err();
+    assert!(crate::is_tx_conflict(&plan.classify_failure(stale)));
+    Ok(())
 }
