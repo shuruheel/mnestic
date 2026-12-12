@@ -206,7 +206,10 @@ jobs:
       - name: Test (RocksDB concurrency, snapshots and cross-instance memory)
         run: |
           for t in cross_instance_memory snapshot_reads write_conflict_errors; do
-            out=$(cargo test -p mnestic --features storage-rocksdb --test "$t" --verbose)
+            out=$(cargo test -p mnestic --features storage-rocksdb --test "$t" --verbose) || {
+              echo "$out"
+              exit 1
+            }
             echo "$out"
             echo "$out" | grep -Eq 'test result: ok\. [1-9][0-9]* passed' || { echo "$t executed 0 tests" >&2; exit 1; }
           done
