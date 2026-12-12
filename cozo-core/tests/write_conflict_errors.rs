@@ -317,6 +317,12 @@ fn busy_commit_surfaces_as_tx_conflict() {
     let db = DbInstance::new("rocksdb", dir.path().to_str().unwrap(), "").unwrap();
     run(&db, ":create kv { k: Int => v: Int }");
     let tx = db.multi_transaction(true);
+    // The worker opens its snapshot asynchronously. Wait for its first read
+    // before allowing the other writer to commit.
+    let before = tx
+        .run_script("?[v] := *kv{k: 1, v}", BTreeMap::new())
+        .unwrap();
+    assert!(before.rows.is_empty());
     // The key changes after the transaction's snapshot, so its write of the
     // same key fails validation.
     run(&db, "?[k, v] <- [[1, 2]] :put kv { k => v }");
