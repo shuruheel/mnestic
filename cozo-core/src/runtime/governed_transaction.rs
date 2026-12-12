@@ -20,7 +20,8 @@ use thiserror::Error;
 use crate::{DataValue, DbInstance, NamedRows, Poison, TransactionPayload};
 
 /// Limits for one entire multi-transaction, including time queued before its
-/// worker starts and time between queries. Db defaults can only tighten these.
+/// worker starts and time between queries. Ordinary transactions also inherit
+/// the database query timeout. Host maintenance has a separate time ceiling.
 /// Memory is estimated per statement, not a bound on total allocator RSS or
 /// data retained by the application across statements.
 #[derive(Clone, Copy, Debug)]
@@ -290,6 +291,27 @@ fn closed() -> Report {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn maintenance_deadline_is_bounded_and_does_not_change_ordinary_queries() {
+        let db = DbInstance::default();
+        db.set_default_query_timeout(Some(0.125));
+        db.set_default_query_mem_limit(Some(4_000_000));
+        let before = Instant::now();
+        let short = GovernedTransactionOptions::new(before + Duration::from_secs(30));
+        let (_, maintenance) = db.governed_maintenance_transaction(short).unwrap();
+        assert_eq!(maintenance.options.deadline, short.deadline);
+        assert!(maintenance.write);
+        assert_eq!(maintenance.options.mem_limit, Some(4_000_000));
+        assert_eq!(maintenance.options.idle_timeout, short.idle_timeout);
+        let mut long = GovernedTransactionOptions::new(before + Duration::from_secs(3600));
+        long.mem_limit = Some(2_000_000);
+        let (_, capped) = db.governed_maintenance_transaction(long).unwrap();
+        assert!(capped.options.deadline <= Instant::now() + Duration::from_secs(1800));
+        assert_eq!(capped.options.mem_limit, long.mem_limit);
+        let (_, ordinary) = db.governed_transaction(true, short).unwrap();
+        assert!(ordinary.options.deadline <= Instant::now() + Duration::from_millis(125));
+    }
 
     #[test]
     fn warnings_flush_on_success_parse_failure_and_evaluation_failure() {
