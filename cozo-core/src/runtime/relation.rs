@@ -1406,7 +1406,27 @@ impl<'a> SessionTx<'a> {
                 .unwrap_or(0);
             loop {
                 let local = self.relation_store_id.load(Ordering::SeqCst);
-                let last_id = local.max(persisted);
+                let mut last_id = local.max(persisted);
+                // A separately ingested SST may outlive its unsynced id
+                // reservation. A raw backup carries these keys even to a
+                // different backend. Check the first key in each candidate
+                // prefix while holding the allocation counter lock.
+                loop {
+                    let id = RelationId::new(last_id + 1);
+                    let mut occupied = false;
+                    self.store_tx.range_visit(
+                        &id.raw_encode(),
+                        &id.next().raw_encode(),
+                        &mut |_, _| {
+                            occupied = true;
+                            Ok(false)
+                        },
+                    )?;
+                    if !occupied {
+                        break;
+                    }
+                    last_id += 1;
+                }
                 if self
                     .relation_store_id
                     .compare_exchange(local, last_id + 1, Ordering::SeqCst, Ordering::SeqCst)
@@ -1921,10 +1941,12 @@ impl<'a> SessionTx<'a> {
     /// Validate an HNSW index config, create its (empty) index relation, and
     /// build the manifest + compiled filter (mnestic fork). Shared by the
     /// in-transaction build (`create_hnsw_index`) and the non-blocking off-lock
-    /// build orchestrated at the `Db` level. Does NOT scan/build/publish.
+    /// build orchestrated at the `Db` level. An off-lock build commits this
+    /// preparation before ingestion, so only reserve its id in that case.
     pub(crate) fn prepare_hnsw_index(
         &mut self,
         config: &HnswIndexConfig,
+        off_lock: bool,
     ) -> Result<(
         RelationHandle,
         RelationHandle,
@@ -2052,13 +2074,17 @@ impl<'a> SessionTx<'a> {
                 default_gen: None,
             },
         ];
-        // create index relation
-        let idx_handle = self.write_idx_relation(
+        let input = Self::index_relation_input(
             &config.base_relation,
             &config.index_name,
             idx_keys,
             non_idx_keys,
-        )?;
+        );
+        if off_lock {
+            self.check_new_index_name(&input.name.name)?;
+        }
+        let idx_handle =
+            self.create_relation_with_visibility(input, !off_lock && !self.preparing_tt_index)?;
 
         // add index to relation
         let (layout_version, pending_cap) = if config.deferred_maintenance {
@@ -2131,7 +2157,7 @@ impl<'a> SessionTx<'a> {
     /// and the `skip_locking` import/restore path; RocksDB uses the non-blocking
     /// off-lock build orchestrated at the `Db` level.
     pub(crate) fn create_hnsw_index(&mut self, config: &HnswIndexConfig) -> Result<RelationId> {
-        let (rel_handle, mut idx_handle, manifest, filter) = self.prepare_hnsw_index(config)?;
+        let (rel_handle, mut idx_handle, manifest, filter) = self.prepare_hnsw_index(config, false)?;
         if self.preparing_tt_index {
             let id = idx_handle.id;
             let mut rel_handle = rel_handle;
@@ -2254,6 +2280,20 @@ impl<'a> SessionTx<'a> {
         Ok(())
     }
 
+    /// Detached rebuilds of existing indexes may intentionally reuse their
+    /// names. A new off-lock index must respect any existing catalog entry,
+    /// both at reservation and again at publication.
+    pub(crate) fn check_new_index_name(&self, name: &str) -> Result<()> {
+        if name.starts_with('_') {
+            bail!("off-lock HNSW builds require a persistent relation");
+        }
+        let key = vec![DataValue::from(name)].encode_as_key(RelationId::SYSTEM);
+        if self.store_tx.exists(&key, true)? {
+            bail!(RelNameConflictError(name.to_string()));
+        }
+        Ok(())
+    }
+
     fn write_idx_relation(
         &mut self,
         base_name: &str,
@@ -2261,6 +2301,16 @@ impl<'a> SessionTx<'a> {
         idx_keys: Vec<ColumnDef>,
         non_idx_keys: Vec<ColumnDef>,
     ) -> Result<RelationHandle> {
+        let input = Self::index_relation_input(base_name, idx_name, idx_keys, non_idx_keys);
+        self.create_relation_with_visibility(input, !self.preparing_tt_index)
+    }
+
+    fn index_relation_input(
+        base_name: &str,
+        idx_name: &str,
+        idx_keys: Vec<ColumnDef>,
+        non_idx_keys: Vec<ColumnDef>,
+    ) -> InputRelationHandle {
         let key_bindings = idx_keys
             .iter()
             .map(|col| Symbol::new(col.name.clone(), Default::default()))
@@ -2269,7 +2319,7 @@ impl<'a> SessionTx<'a> {
             .iter()
             .map(|col| Symbol::new(col.name.clone(), Default::default()))
             .collect();
-        let idx_handle = InputRelationHandle {
+        InputRelationHandle {
             name: Symbol::new(format!("{}:{}", base_name, idx_name), Default::default()),
             metadata: StoredRelationMetadata {
                 keys: idx_keys,
@@ -2278,9 +2328,7 @@ impl<'a> SessionTx<'a> {
             key_bindings,
             dep_bindings,
             span: Default::default(),
-        };
-        let idx_handle = self.create_relation_with_visibility(idx_handle, !self.preparing_tt_index)?;
-        Ok(idx_handle)
+        }
     }
 
     pub(crate) fn reserve_detached_index(&mut self, old: &RelationHandle) -> Result<RelationHandle> {

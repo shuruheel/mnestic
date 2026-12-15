@@ -1251,14 +1251,6 @@ impl<'s, S: Storage<'s>> Db<S> {
         self.enable_factorize.load(Ordering::Relaxed)
     }
 
-    /// Request that write transactions **fsync on commit** (mnestic fork).
-    /// Returns `true` iff the storage backend honors the knob — see
-    /// `Storage::set_durable_writes` for the full per-backend contract. The
-    /// short version: RocksDB commits without syncing its WAL by default, so
-    /// an OS crash or power loss can lose the most recent acknowledged
-    /// commits; with the knob on, it cannot, at a per-commit fsync cost.
-    /// SQLite is already durable (`synchronous=FULL`), `mem` has nothing to
-    /// sync — both return `false`.
     /// Seed persisted BM25 totals for every full-text index whose records are
     /// missing or invalid (mnestic fork; see `fts/persist.rs`). Each index is
     /// scanned once in a read-only transaction; a short write transaction
@@ -1765,6 +1757,16 @@ impl<'s, S: Storage<'s>> Db<S> {
         crate::runtime::conflict::is_conflict_error(err, false)
     }
 
+    /// Request a WAL sync on each subsequent write transaction's commit.
+    ///
+    /// RocksDB honors this setting and defaults to asynchronous commits.
+    /// The destination transactions used by `import_relations` and
+    /// `import_from_backup` use the setting. Full `restore_backup` writes
+    /// raw rows. External SST ingestion and its metadata commit are separate
+    /// operations. The option only governs transactional commits.
+    ///
+    /// Returns whether the backend honors the request. SQLite and the
+    /// in-memory backend both return false. SQLite uses its own sync policy.
     pub fn set_durable_writes(&self, durable: bool) -> bool {
         self.db.set_durable_writes(durable)
     }
@@ -3954,16 +3956,24 @@ impl<'s, S: Storage<'s>> Db<S> {
             .pop()
             .unwrap();
 
-        // PHASE A — brief write lock: create the empty index relation and commit,
-        // so its relation id is durably consumed (never reused, even on crash).
-        let (idx_handle, manifest, filter) = {
+        // PHASE A — consume a fresh id. Publishing the name here would
+        // strand it on error or crash and block a subsequent build.
+        let (base_id, schema, idx_handle, manifest, filter) = {
             let admission = self.admit_relation_maintenance(&admission_poison)?;
             let _guard = rel_lock.write_with_poison(&admission_poison)?;
             drop(admission);
             let mut tx = self.transact_write()?;
-            let (_rel_handle, idx_handle, manifest, filter) = tx.prepare_hnsw_index(config)?;
+            let (base, idx_handle, manifest, filter) = tx.prepare_hnsw_index(config, true)?;
             tx.commit_tx()?;
-            (idx_handle, manifest, filter)
+            (base.id, base.metadata, idx_handle, manifest, filter)
+        };
+        // The name and its lock can survive a drop/recreate. Never apply
+        // offsets, compiled filters or graph keys to a replacement relation.
+        let check_base = |base: &RelationHandle| -> Result<()> {
+            if base.id != base_id || base.metadata != schema {
+                bail!("relation `{}` changed during HNSW build", config.base_relation);
+            }
+            Ok(())
         };
         let idx_id = idx_handle.id;
         let lower = Tuple::default().encode_as_key(idx_id);
@@ -3981,9 +3991,10 @@ impl<'s, S: Storage<'s>> Db<S> {
         // then bulk-publish it into the live store via SST ingest. Every vector
         // read uses this read transaction's single snapshot, so the graph is
         // self-consistent; mutations after this snapshot are caught in Phase D.
-        let snapshot_tuples: Vec<Tuple> = {
+        let (snapshot_tuples, ingested) = {
             let mut tx = self.transact()?;
             let base_handle = tx.get_relation(&config.base_relation, false)?;
+            check_base(&base_handle)?;
             let snapshot_tuples: Vec<Tuple> =
                 base_handle.scan_all(&tx).collect::<Result<Vec<_>>>()?;
             let mut idx_temp = idx_handle.clone();
@@ -3998,35 +4009,34 @@ impl<'s, S: Storage<'s>> Db<S> {
                 filter_ref,
                 &snapshot_tuples,
             )?;
-            self.db
-                .ingest_sorted(tx.temp_store_tx.range_scan(&lower, &upper))?;
-            snapshot_tuples
+            let ingested = self.db.ingest_sorted(tx.temp_store_tx.range_scan(&lower, &upper));
+            (snapshot_tuples, ingested)
         };
-        // Test seam: no lock held; the bulk graph is ingested but unpublished,
-        // so writes here must be folded in by the Phase-D reconcile.
-        #[cfg(feature = "test-hooks")]
-        self.run_tt_index_build_fence("hnsw_before_reconcile");
 
         // PHASE D — brief write lock: reconcile mutations from the unlocked
         // window, then publish the metadata. Data is already live (ingested);
         // metadata becomes visible at commit, strictly after the data.
-        {
+        let mut commit_attempted = false;
+        let result = (|| -> Result<()> {
+            ingested?;
+            // The snapshot is released. Writes while the ingested graph
+            // is unpublished must be folded in by the Phase-D reconcile.
+            #[cfg(feature = "test-hooks")]
+            self.run_tt_index_build_fence("hnsw_before_reconcile");
             let admission = self.admit_relation_maintenance(&admission_poison)?;
             let _guard = rel_lock.write_with_poison(&admission_poison)?;
             drop(admission);
             let mut tx = self.transact_write()?;
             let rel_handle = tx.get_relation(&config.base_relation, true)?;
+            check_base(&rel_handle)?;
             if rel_handle.has_index(&config.index_name) {
-                // Lost a race (or the relation was rebuilt): our ingested data is
-                // orphaned at idx_id — drop it and report the conflict.
-                tx.store_tx.del_range_from_persisted(&lower, &upper)?;
-                tx.commit_tx()?;
                 bail!(
                     "index `{}` already exists on relation `{}`",
                     config.index_name,
                     config.base_relation
                 );
             }
+            tx.check_new_index_name(&idx_handle.name)?;
             tx.reconcile_hnsw_index(
                 &manifest,
                 &rel_handle,
@@ -4034,10 +4044,61 @@ impl<'s, S: Storage<'s>> Db<S> {
                 filter_ref,
                 &snapshot_tuples,
             )?;
+            // The standalone name and the base relation's index entry
+            // become visible together with the reconciled data.
+            tx.publish_relation_metadata(&idx_handle)?;
             tx.insert_hnsw_index_meta(rel_handle, idx_handle, manifest, &config.index_name)?;
-            tx.commit_tx()?;
+            commit_attempted = true;
+            tx.commit_tx().map_err(|err| tx.classify_failure(err))
+        })();
+        drop(snapshot_tuples);
+        self.finish_hnsw_build(idx_id, commit_attempted, result)
+    }
+
+    fn finish_hnsw_build(
+        &'s self,
+        id: RelationId,
+        commit_attempted: bool,
+        result: Result<()>,
+    ) -> Result<()> {
+        // Before publication even a failed ingest can only affect this
+        // reserved range. After a commit attempt require a definite rollback.
+        // An I/O error may have left a live catalog entry pointing here.
+        if result.as_ref().is_err_and(|e| !commit_attempted || crate::is_tx_conflict(e))
+            && self.reclaim_unpublished_index(id).is_err()
+        {
+            log::warn!("unpublished HNSW data remains in a reserved range");
         }
-        Ok(())
+        result
+    }
+
+    /// The id belongs only to a failed, unpublished build. Release the base
+    /// lock first, then bound transaction point locks and staged key bytes.
+    fn reclaim_unpublished_index(&'s self, id: RelationId) -> Result<usize> {
+        let mut lower = id.raw_encode().to_vec();
+        let upper = id.next().raw_encode();
+        let mut batches = 0;
+        loop {
+            let _admission = self.admit_writer(true, &Poison::default())?;
+            let mut tx = self.transact_write()?;
+            let mut keys = Vec::new();
+            let mut bytes = 0;
+            tx.store_tx.range_visit(&lower, &upper, &mut |key, _| {
+                bytes += key.len();
+                keys.push(key.to_vec());
+                Ok(keys.len() < 128 && bytes < 1024 * 1024)
+            })?;
+            let Some(last) = keys.last() else {
+                return Ok(batches);
+            };
+            lower.clone_from(last);
+            lower.push(0);
+            for key in keys {
+                tx.store_tx.del(&key)?;
+            }
+            tx.commit_tx()?;
+            batches += 1;
+        }
     }
 
     /// The reserved eviction-audit relation (mnestic fork, bitemporality
@@ -5549,6 +5610,8 @@ impl<'s, S: Storage<'s>> Db<S> {
                     "extend_candidates": manifest.extend_candidates,
                     "keep_pruned_connections": manifest.keep_pruned_connections,
                     "layout_version": manifest.normalized_layout_version(),
+                    // Consumers can reject filtered indexes without reading filter text.
+                    "has_filter": manifest.index_filter.is_some(),
                     "deferred_maintenance": manifest.deferred_maintenance,
                     "pending_cap": manifest.pending_cap,
                 }),
@@ -6596,6 +6659,9 @@ pub(crate) fn seconds_since_the_epoch() -> Result<f64> {
     #[cfg(target_arch = "wasm32")]
     Ok(js_sys::Date::now())
 }
+
+#[cfg(all(test, feature = "storage-rocksdb"))]
+mod ingest_tests;
 
 #[cfg(all(test, not(target_arch = "wasm32")))]
 mod admission_order_tests {

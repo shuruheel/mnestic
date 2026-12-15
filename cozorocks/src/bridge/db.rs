@@ -32,6 +32,13 @@ fn path2buf(path: impl AsRef<Path>) -> Vec<u8> {
     }
 }
 
+// A diagnostic process opts in before opening any database or reservoir.
+// Keep ordinary opens free of ticker collection and cache callbacks.
+fn observe_storage() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| std::env::var_os("MNESTIC_ROCKSDB_COUNTERS").is_some_and(|s| s == "1"))
+}
+
 impl Default for DbOpts {
     fn default() -> Self {
         Self {
@@ -125,7 +132,7 @@ impl DbBuilder {
     pub fn build(self) -> Result<RocksDb, RocksDbStatus> {
         let mut status = RocksDbStatus::default();
 
-        let result = open_db(&self.opts, &mut status);
+        let result = open_db(&self.opts, observe_storage(), &mut status);
         if status.is_ok() {
             Ok(RocksDb { inner: result })
         } else {
@@ -252,10 +259,20 @@ pub struct RocksMemoryResources {
 }
 
 impl RocksMemoryResources {
+    /// One LRU snapshot across every participating database, if enabled.
+    pub fn cache_activity(&self) -> Option<CacheActivity> {
+        let v = self.inner.shared_cache_activity();
+        v.observed.then_some(v)
+    }
+
     /// Validates `config` and constructs the shared cache + WriteBufferManager.
     pub fn new(config: RocksMemoryConfig) -> Result<Self, RocksMemoryConfigError> {
         config.validate()?;
-        let inner = new_memory_resources(config.total_bytes, config.memtable_fraction);
+        let inner = new_memory_resources(
+            config.total_bytes,
+            config.memtable_fraction,
+            observe_storage(),
+        );
         Ok(Self { inner, config })
     }
 
@@ -319,6 +336,18 @@ pub struct RocksDb {
 }
 
 impl RocksDb {
+    /// Only private, observed LRUs have a per-database eviction count.
+    pub fn private_cache_activity(&self) -> Option<CacheActivity> {
+        let v = self.inner.private_cache_activity();
+        v.observed.then_some(v)
+    }
+
+    /// Per-database tickers. Never report disabled instrumentation as zero.
+    pub fn database_activity(&self) -> Option<DatabaseActivity> {
+        let v = self.inner.database_activity();
+        v.observed.then_some(v)
+    }
+
     pub fn db_path(&self) -> std::string::String {
         self.inner.get_db_path().to_string_lossy().to_string()
     }

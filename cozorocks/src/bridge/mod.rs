@@ -19,6 +19,33 @@ pub(crate) mod tx;
 
 #[cxx::bridge]
 pub(crate) mod ffi {
+    /// Lifetime counters for one observed LRU. Each cache owns one observer.
+    #[derive(Debug, Default, PartialEq, Eq, Clone, Copy)]
+    struct CacheActivity {
+        pub observed: bool,
+        pub pinned_bytes: u64,
+        pub evictions: u64,
+        pub evictions_without_hit: u64,
+    }
+
+    /// Per-instance RocksDB ticker readings since this database opened.
+    #[derive(Debug, Default, PartialEq, Eq, Clone, Copy)]
+    struct DatabaseActivity {
+        pub observed: bool,
+        pub cache_hits: u64,
+        pub cache_misses: u64,
+        pub cache_add_failures: u64,
+        pub stall_us: u64,
+        pub flush_bytes: u64,
+        pub compaction_read_bytes: u64,
+        pub compaction_write_bytes: u64,
+        pub tx_attempts: u64,
+        pub tx_failures: u64,
+        pub tx_batch_bytes: u64,
+        pub tx_max_batch_bytes: u64,
+        pub tx_max_tracked_keys: u64,
+    }
+
     #[derive(Debug, Clone)]
     struct DbOpts {
         pub db_path: Vec<u8>,
@@ -173,6 +200,7 @@ pub(crate) mod ffi {
         fn new_memory_resources(
             total_bytes: usize,
             memtable_fraction: f64,
+            observe: bool,
         ) -> SharedPtr<RocksMemoryResources>;
         fn wbm_memory_usage(self: &RocksMemoryResources) -> u64;
         fn wbm_mutable_memtable_memory_usage(self: &RocksMemoryResources) -> u64;
@@ -180,10 +208,17 @@ pub(crate) mod ffi {
         fn wbm_buffer_size(self: &RocksMemoryResources) -> u64;
         fn cache_capacity(self: &RocksMemoryResources) -> u64;
         fn cache_usage(self: &RocksMemoryResources) -> u64;
+        fn shared_cache_activity(self: &RocksMemoryResources) -> CacheActivity;
 
         type RocksDbBridge;
         fn get_db_path(self: &RocksDbBridge) -> &CxxString;
-        fn open_db(builder: &DbOpts, status: &mut RocksDbStatus) -> SharedPtr<RocksDbBridge>;
+        fn private_cache_activity(self: &RocksDbBridge) -> CacheActivity;
+        fn database_activity(self: &RocksDbBridge) -> DatabaseActivity;
+        fn open_db(
+            builder: &DbOpts,
+            observe: bool,
+            status: &mut RocksDbStatus,
+        ) -> SharedPtr<RocksDbBridge>;
         fn open_db_with_resources(
             builder: &DbOpts,
             resources: SharedPtr<RocksMemoryResources>,

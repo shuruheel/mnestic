@@ -11,6 +11,64 @@
 #include "mnestic-rocks/src/bridge/mod.rs.h"
 #include "rocksdb/utilities/options_util.h"
 
+// Only install on a fresh, directly owned LRU before publishing the cache.
+// A secondary cache can own a callback of its own. Never replace it.
+static shared_ptr<CacheEvictions> observe_lru(const shared_ptr<Cache> &cache) {
+    if (!cache || std::string(cache->Name()) != "LRUCache") {
+        return nullptr;
+    }
+    auto counters = make_shared<CacheEvictions>();
+    cache->SetEvictionCallback(
+        [counters](const Slice &, Cache::Handle *, bool hit) {
+            counters->total.fetch_add(1, std::memory_order_relaxed);
+            if (!hit) {
+                counters->without_hit.fetch_add(1, std::memory_order_relaxed);
+            }
+            return false; // RocksDB retains ownership of the evicted object.
+        });
+    return counters;
+}
+
+static CacheActivity cache_activity(const shared_ptr<Cache> &cache,
+                                    const shared_ptr<CacheEvictions> &counters) {
+    CacheActivity result{};
+    if (cache && counters) {
+        result.observed = true;
+        result.pinned_bytes = cache->GetPinnedUsage();
+        result.evictions_without_hit = counters->without_hit.load(std::memory_order_relaxed);
+        result.evictions = counters->total.load(std::memory_order_relaxed);
+    }
+    return result;
+}
+
+CacheActivity RocksMemoryResources::shared_cache_activity() const {
+    return cache_activity(cache, evictions);
+}
+
+CacheActivity RocksDbBridge::private_cache_activity() const {
+    return cache_activity(observed_private_cache, evictions);
+}
+
+DatabaseActivity RocksDbBridge::database_activity() const {
+    DatabaseActivity result{};
+    if (statistics) {
+        result.observed = true;
+        result.cache_hits = statistics->getTickerCount(BLOCK_CACHE_HIT);
+        result.cache_misses = statistics->getTickerCount(BLOCK_CACHE_MISS);
+        result.cache_add_failures = statistics->getTickerCount(BLOCK_CACHE_ADD_FAILURES);
+        result.stall_us = statistics->getTickerCount(STALL_MICROS);
+        result.flush_bytes = statistics->getTickerCount(FLUSH_WRITE_BYTES);
+        result.compaction_read_bytes = statistics->getTickerCount(COMPACT_READ_BYTES);
+        result.compaction_write_bytes = statistics->getTickerCount(COMPACT_WRITE_BYTES);
+        result.tx_attempts = observations->attempts.load(std::memory_order_relaxed);
+        result.tx_failures = observations->failures.load(std::memory_order_relaxed);
+        result.tx_batch_bytes = observations->bytes.load(std::memory_order_relaxed);
+        result.tx_max_batch_bytes = observations->max_bytes.load(std::memory_order_relaxed);
+        result.tx_max_tracked_keys = observations->max_keys.load(std::memory_order_relaxed);
+    }
+    return result;
+}
+
 Options default_db_options() {
     Options options = Options();
     options.bottommost_compression = kZSTD;
@@ -64,7 +122,7 @@ ColumnFamilyOptions default_cf_options() {
 // override recorded in `report` for the Rust side to log.
 static shared_ptr<RocksDbBridge>
 open_db_impl(const DbOpts &opts, const shared_ptr<RocksMemoryResources> &memory,
-             RocksDbStatus &status, DbOpenReport &report) {
+             bool observe, RocksDbStatus &status, DbOpenReport &report) {
     auto options = default_db_options();
 
     const bool use_shared = memory != nullptr;
@@ -220,6 +278,22 @@ open_db_impl(const DbOpts &opts, const shared_ptr<RocksMemoryResources> &memory,
 
     shared_ptr <RocksDbBridge> db = make_shared<RocksDbBridge>();
 
+    if (observe) {
+        // Tickers belong to one open instance. A shared cache is observed
+        // once, at resource construction, before its first open.
+        db->observations = make_shared<TransactionObservations>();
+        db->statistics = CreateDBStatistics();
+        db->statistics->set_stats_level(StatsLevel::kExceptDetailedTimers);
+        options.statistics = db->statistics;
+        if (!use_shared && options.table_factory) {
+            auto *table = options.table_factory->GetOptions<BlockBasedTableOptions>();
+            if (table && !table->no_block_cache) {
+                db->observed_private_cache = table->block_cache;
+                db->evictions = observe_lru(db->observed_private_cache);
+            }
+        }
+    }
+
     db->db_path = convert_vec_to_string(opts.db_path);
 
     TransactionDB *txn_db = nullptr;
@@ -233,22 +307,26 @@ open_db_impl(const DbOpts &opts, const shared_ptr<RocksMemoryResources> &memory,
     return db;
 }
 
-shared_ptr <RocksDbBridge> open_db(const DbOpts &opts, RocksDbStatus &status) {
+shared_ptr <RocksDbBridge> open_db(const DbOpts &opts, bool observe, RocksDbStatus &status) {
     // No memory handle: bit-identical to the pre-refactor body (the report is
     // written but discarded — nothing to override without a handle).
     DbOpenReport report{};
-    return open_db_impl(opts, nullptr, status, report);
+    return open_db_impl(opts, nullptr, observe, status, report);
 }
 
 shared_ptr <RocksDbBridge>
 open_db_with_resources(const DbOpts &opts, shared_ptr<RocksMemoryResources> resources,
                        RocksDbStatus &status, DbOpenReport &report) {
     report = DbOpenReport{};
-    return open_db_impl(opts, resources, status, report);
+    return open_db_impl(opts, resources, resources && resources->evictions, status, report);
 }
 
-shared_ptr <RocksMemoryResources> new_memory_resources(size_t total_bytes, double memtable_fraction) {
-    return make_shared<RocksMemoryResources>(total_bytes, memtable_fraction);
+shared_ptr <RocksMemoryResources> new_memory_resources(size_t total_bytes, double memtable_fraction, bool observe) {
+    auto resources = make_shared<RocksMemoryResources>(total_bytes, memtable_fraction);
+    if (observe) {
+        resources->evictions = observe_lru(resources->cache);
+    }
+    return resources;
 }
 
 RocksDbBridge::~RocksDbBridge() {

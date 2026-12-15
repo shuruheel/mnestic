@@ -7,12 +7,32 @@
 #ifndef COZOROCKS_TX_H
 #define COZOROCKS_TX_H
 
+#include <atomic>
 #include "common.h"
+#include "rocksdb/utilities/write_batch_with_index.h"
 #include "slice.h"
 #include "status.h"
 #include "iter.h"
 
+// Single-instance counters. Read before Commit clears the indexed batch.
+// Include failed commit attempts and omit reads, explicit rollbacks, raw puts
+// and bulk import, which have different durability contracts.
+struct TransactionObservations {
+    std::atomic<uint64_t> attempts{0};
+    std::atomic<uint64_t> failures{0};
+    std::atomic<uint64_t> bytes{0};
+    std::atomic<uint64_t> max_bytes{0};
+    std::atomic<uint64_t> max_keys{0};
+
+    static void update_max(std::atomic<uint64_t> &high, uint64_t value) {
+        auto previous = high.load(std::memory_order_relaxed);
+        while (value > previous &&
+               !high.compare_exchange_weak(previous, value, std::memory_order_relaxed)) {}
+    }
+};
+
 struct TxBridge {
+    shared_ptr<TransactionObservations> observations;
     OptimisticTransactionDB *odb;
     TransactionDB *tdb;
     unique_ptr<Transaction> tx;
@@ -160,7 +180,24 @@ struct TxBridge {
     }
 
     inline void commit(RocksDbStatus &status) {
-        write_status(tx->Commit(), status);
+        if (!observations) {
+            write_status(tx->Commit(), status);
+            return;
+        }
+        auto *batch = tx->GetWriteBatch()->GetWriteBatch();
+        const bool writing = batch->Count() != 0;
+        if (writing) {
+            const auto bytes = batch->GetDataSize();
+            observations->attempts.fetch_add(1, std::memory_order_relaxed);
+            observations->bytes.fetch_add(bytes, std::memory_order_relaxed);
+            TransactionObservations::update_max(observations->max_bytes, bytes);
+            TransactionObservations::update_max(observations->max_keys, tx->GetNumKeys());
+        }
+        auto result = tx->Commit();
+        if (writing && !result.ok()) {
+            observations->failures.fetch_add(1, std::memory_order_relaxed);
+        }
+        write_status(result, status);
     }
 
     inline void rollback(RocksDbStatus &status) {

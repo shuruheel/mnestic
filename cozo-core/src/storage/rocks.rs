@@ -254,6 +254,10 @@ pub fn process_default_rocks_memory(config: RocksMemoryConfig) -> Result<RocksMe
 /// other's bytes.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct RocksMemoryStats {
+    /// Lifetime of this open database. Absent when statistics are disabled.
+    pub activity: Option<cozorocks::DatabaseActivity>,
+    /// Private cache only. Read shared eviction counters off the envelope.
+    pub private_cache: Option<cozorocks::CacheActivity>,
     /// `rocksdb.block-cache-usage` — with a shared envelope this is the
     /// SHARED cache's usage (real blocks + WriteBufferManager dummy entries),
     /// so every participating instance reports the same value.
@@ -289,6 +293,8 @@ impl RocksDbStorage {
     /// RocksDB cannot answer for this instance.
     pub fn memory_stats(&self) -> RocksMemoryStats {
         RocksMemoryStats {
+            activity: self.db.database_activity(),
+            private_cache: self.db.private_cache_activity(),
             block_cache_usage: self.db.block_cache_usage().ok(),
             cur_size_all_mem_tables: self.db.cur_size_all_mem_tables().ok(),
             estimate_table_readers_mem: self.db.estimate_table_readers_mem().ok(),
@@ -864,6 +870,30 @@ impl<'s> StoreTx<'s> for RocksDbTx {
             }
         }
         Ok(())
+    }
+
+    fn count_keys_uncached(
+        &self,
+        lower: &[u8],
+        upper: &[u8],
+        progress: &mut dyn FnMut(&[u8]) -> bool,
+    ) -> Result<Option<u64>> {
+        let mut inner = self.iter_builder().upper_bound(upper).fill_cache(false).start();
+        inner.seek(lower);
+        let mut count = 0u64;
+        while let Some(k) = inner.key()? {
+            if k >= upper {
+                break;
+            }
+            count += 1;
+            // A vector row can span several KiB. Check the caller's
+            // cancellation and pacing budget frequently even for wide rows.
+            if count % 64 == 0 && !progress(k) {
+                break;
+            }
+            inner.next();
+        }
+        Ok(Some(count))
     }
 
     fn range_count<'a>(&'a self, lower: &[u8], upper: &[u8]) -> Result<usize>
