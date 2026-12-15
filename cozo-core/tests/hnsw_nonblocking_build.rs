@@ -231,9 +231,95 @@ fn concurrent_inserts_during_build_are_all_indexed() {
     assert_eq!(indexed_ids(&db), base_ids(&db));
 }
 
+/// A replacement with the same name and schema is a different relation.
+/// An old build must never publish an index on it, even with zero rows.
+#[cfg(feature = "test-hooks")]
+#[test]
+fn recreated_base_rejects_build_in_either_window() {
+    use std::sync::Arc;
+    const CREATE: &str = ":create pts { id: Int => emb: <F32; 2> }";
+    const INDEX: &str = "::hnsw create pts:idx { dim: 2, m: 16, dtype: F32, fields: [emb], distance: L2, ef_construction: 50 }";
+
+    for stage in ["hnsw_before_snapshot", "hnsw_before_reconcile"] {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Arc::new(
+            DbInstance::new("rocksdb", dir.path().join("db").to_str().unwrap(), "").unwrap(),
+        );
+        run(&db, CREATE);
+        put_line_points(&db, 32);
+        let DbInstance::RocksDb(inner) = &*db else {
+            unreachable!()
+        };
+        let fixture = Arc::downgrade(&db);
+        inner.set_tt_index_build_fence_for_tests(Some(Arc::new(move |at| {
+            if at == stage {
+                let db = fixture.upgrade().unwrap();
+                run(&db, "::remove pts");
+                run(&db, CREATE);
+                run(
+                    &db,
+                    "?[id, emb] <- [[71, [4.0, 0.0]]] :put pts { id => emb }",
+                );
+            }
+        })));
+        let failure = db
+            .run_script(INDEX, BTreeMap::new(), ScriptMutability::Mutable)
+            .unwrap_err();
+        inner.set_tt_index_build_fence_for_tests(None);
+        assert!(
+            failure.to_string().contains("changed during HNSW build"),
+            "{stage}: {failure:?}"
+        );
+        assert_eq!(base_ids(&db), vec![71]);
+        assert!(run(&db, "::indices pts").rows.is_empty());
+        assert_eq!(run(&db, "::relations").rows.len(), 1);
+        run(&db, INDEX);
+        assert_eq!(indexed_ids(&db), vec![71]);
+    }
+}
+
+/// A different index kind can win the catalog name before publication. Leave
+/// its metadata and data intact and make a deliberate later rebuild possible.
+#[cfg(feature = "test-hooks")]
+#[test]
+fn competing_index_publication_wins_without_being_overwritten() {
+    use std::sync::Arc;
+    let dir = tempfile::tempdir().unwrap();
+    let db =
+        Arc::new(DbInstance::new("rocksdb", dir.path().join("db").to_str().unwrap(), "").unwrap());
+    run(&db, ":create pts { id: Int => emb: <F32; 2> }");
+    put_line_points(&db, 32);
+    let DbInstance::RocksDb(inner) = &*db else {
+        unreachable!()
+    };
+    let fixture = Arc::downgrade(&db);
+    inner.set_tt_index_build_fence_for_tests(Some(Arc::new(move |at| {
+        if at == "hnsw_before_reconcile" {
+            let db = fixture.upgrade().unwrap();
+            run(&db, "::index create pts:idx {id}");
+        }
+    })));
+    let cmd = "::hnsw create pts:idx { dim: 2, m: 16, dtype: F32, fields: [emb], distance: L2, ef_construction: 50 }";
+    let failure = db
+        .run_script(cmd, BTreeMap::new(), ScriptMutability::Mutable)
+        .unwrap_err();
+    inner.set_tt_index_build_fence_for_tests(None);
+    assert!(
+        failure.to_string().contains("already exists"),
+        "{failure:?}"
+    );
+    let listed = run(&db, "::indices pts");
+    assert_eq!(listed.rows.len(), 1);
+    assert_eq!(listed.rows[0][1].get_str(), Some("normal"));
+    assert_eq!(run(&db, "?[id] := *pts:idx{id}").rows.len(), 32);
+    run(&db, "::index drop pts:idx");
+    run(&db, cmd);
+    assert_eq!(indexed_ids(&db), base_ids(&db));
+}
+
 /// The phase boundaries of the non-blocking build, made deterministic with the
-/// `test-hooks` fence. Rows inserted, updated, and deleted (a) after the empty
-/// index relation exists but before the bulk-build snapshot, and (b) after the
+/// `test-hooks` fence. Rows inserted, updated, and deleted (a) after the index
+/// id is reserved but before the bulk-build snapshot, and (b) after the
 /// bulk graph is ingested but before the Phase-D reconcile, must all leave the
 /// published index holding exactly the base relation's current vectors: no
 /// missing row, no deleted row, no stale vector.
@@ -284,6 +370,8 @@ fn writes_in_each_build_window_are_reconciled() {
                 .recv_timeout(Duration::from_secs(60))
                 .expect("build reached fence");
             assert_eq!(got, want);
+            assert!(run(&db, "::indices pts").rows.is_empty());
+            assert_eq!(run(&db, "::relations").rows.len(), 1);
         };
 
         // (a) Before the snapshot: the bulk build must see these.
@@ -308,6 +396,8 @@ fn writes_in_each_build_window_are_reconciled() {
         release.send(()).unwrap();
 
         build.join().unwrap().expect("index build failed");
+        assert_eq!(run(&db, "::indices pts").rows.len(), 1);
+        assert_eq!(run(&db, "::relations").rows.len(), 2);
     });
     {
         let DbInstance::RocksDb(inner) = &db else {
@@ -414,4 +504,26 @@ fn measure_reader_unblock() {
         "MEASURE n={n}: build={build_elapsed:.2}s, {reads} concurrent reads completed during it, \
          slowest concurrent read={max_read_ms:.1}ms"
     );
+}
+
+#[test]
+fn catalog_identifies_filtered_indexes_without_disclosing_expressions() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = DbInstance::new("rocksdb", dir.path().join("db").to_str().unwrap(), "").unwrap();
+    run(&db, ":create pts { id: Int => emb: <F32; 2> }");
+    for (name, extra) in [("all_points", ""), ("eligible", ", filter: id > 857351")] {
+        run(&db, &format!("::hnsw create pts:{name} {{ dim: 2, m: 16, dtype: F32, fields: [emb], distance: L2, ef_construction: 50{extra} }}"));
+    }
+    let indices = run(&db, "::indices pts");
+    assert_eq!(indices.rows.len(), 2);
+    for row in indices.rows {
+        let cozo::DataValue::Json(config) = &row[3] else {
+            panic!("missing catalog config")
+        };
+        assert_eq!(
+            config.0["has_filter"].as_bool(),
+            Some(row[0].get_str() == Some("eligible"))
+        );
+        assert!(!config.0.to_string().contains("857351"));
+    }
 }

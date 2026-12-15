@@ -68,27 +68,18 @@ pub trait Storage<'s>: Send + Sync + Clone {
         false
     }
 
-    /// Request that write transactions **fsync on commit** from now on (or stop
-    /// doing so, with `false`). Returns `true` iff this backend honors the
-    /// knob; the default implementation is a no-op returning `false`, so
-    /// third-party [`Storage`] impls keep compiling. (mnestic fork)
+    /// Request a WAL sync before acknowledging each subsequent write
+    /// transaction. Return whether the backend honors this request.
     ///
-    /// The contract this makes explicit: the **RocksDB backend commits without
-    /// syncing its WAL by default** — the log is written but not fsynced, so an
-    /// OS crash or power loss can lose the most recent commits (a mere process
-    /// crash cannot; the OS still has the pages). With `set_durable_writes
-    /// (true)` every subsequent write transaction's commit fsyncs first —
-    /// slower, but a power cut loses nothing acknowledged.
+    /// RocksDB sets `WriteOptions.sync` when a transaction starts. The
+    /// default is false, so a host failure can lose recent acknowledged
+    /// commits. Relation imports use write transactions, including selected
+    /// imports from a backup. Full restore uses `batch_put`, and bulk index
+    /// construction can use `ingest_sorted`. These raw operations have their
+    /// own persistence behavior, independent of this option.
     ///
-    /// Per-backend behavior:
-    /// - `rocksdb` — honored (returns `true`); flips per-transaction
-    ///   `WriteOptions.sync`. NOTE: the bulk paths (`batch_put`,
-    ///   `ingest_sorted`, i.e. `import_relations`/restore) are separate
-    ///   non-transactional channels and are **not** covered by the knob.
-    /// - `sqlite` — not honored (returns `false`), but writes are already
-    ///   durable: it runs with SQLite's default `synchronous=FULL`.
-    /// - `mem` — nothing to sync; not persistent. Returns `false`.
-    /// - `newrocksdb`, `sled`, `tikv` — not wired up (returns `false`).
+    /// Other backends use the default implementation and return false.
+    /// SQLite uses its own synchronization policy. Memory is ephemeral.
     fn set_durable_writes(&self, durable: bool) -> bool {
         let _ = durable;
         false
@@ -326,6 +317,18 @@ pub trait StoreTx<'s>: Sync {
     fn range_count<'a>(&'a self, lower: &[u8], upper: &[u8]) -> Result<usize>
     where
         's: 'a;
+
+    /// Optional streaming maintenance count. Backends may decline without
+    /// reading any rows. A false callback stops the scan after the supplied
+    /// key, which is included in the returned page count.
+    fn count_keys_uncached(
+        &self,
+        _lower: &[u8],
+        _upper: &[u8],
+        _progress: &mut dyn FnMut(&[u8]) -> bool,
+    ) -> Result<Option<u64>> {
+        Ok(None)
+    }
 
     /// Visit the rows of a range in ascending key order (mnestic fork).
     /// `lower` is inclusive, `upper` exclusive; `visit` returns `false` to

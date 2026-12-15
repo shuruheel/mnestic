@@ -176,6 +176,10 @@ pub(crate) mod runtime;
 pub mod measurement;
 pub(crate) mod counters;
 pub(crate) mod storage;
+#[cfg(feature = "storage-rocksdb")]
+mod maintenance_count;
+#[cfg(feature = "storage-rocksdb")]
+pub use maintenance_count::QuiescentRowCount;
 pub(crate) mod utils;
 
 /// A dispatcher for concrete storage implementations, wrapping [Db]. This is done so that

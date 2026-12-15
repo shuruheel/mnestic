@@ -7,6 +7,7 @@
 #ifndef COZOROCKS_DB_H
 #define COZOROCKS_DB_H
 
+#include <atomic>
 #include <utility>
 
 #include "iostream"
@@ -18,6 +19,7 @@
 // GetCapacity/GetUsage) lives in advanced_cache.h.
 #include "rocksdb/advanced_cache.h"
 #include "rocksdb/write_buffer_manager.h"
+#include "rocksdb/statistics.h"
 
 // Shared cross-instance memory resources (mnestic fork,
 // docs/specs/cross-instance-memory.md): one LRU block cache — THE cache is the
@@ -40,7 +42,19 @@ inline int lru_cache_shard_bits(size_t total_bytes) {
     return bits;
 }
 
+struct CacheActivity;
+struct DatabaseActivity;
+
+// The cache owns the callback, which owns these counters alone. Neither
+// database handles nor keys/values are retained by a cache observer.
+struct CacheEvictions {
+    std::atomic<uint64_t> total{0};
+    std::atomic<uint64_t> without_hit{0};
+};
+
 struct RocksMemoryResources {
+    shared_ptr<CacheEvictions> evictions;
+    CacheActivity shared_cache_activity() const;
     shared_ptr<Cache> cache;
     shared_ptr<WriteBufferManager> write_buffer_manager;
 
@@ -78,7 +92,7 @@ struct RocksMemoryResources {
     }
 };
 
-shared_ptr<RocksMemoryResources> new_memory_resources(size_t total_bytes, double memtable_fraction);
+shared_ptr<RocksMemoryResources> new_memory_resources(size_t total_bytes, double memtable_fraction, bool observe);
 
 struct SnapshotBridge {
     const Snapshot *snapshot;
@@ -184,6 +198,12 @@ struct SstFileWriterBridge {
 static WriteOptions DEFAULT_WRITE_OPTIONS = WriteOptions();
 
 struct RocksDbBridge {
+    shared_ptr<Statistics> statistics;
+    shared_ptr<TransactionObservations> observations;
+    shared_ptr<Cache> observed_private_cache;
+    shared_ptr<CacheEvictions> evictions;
+    CacheActivity private_cache_activity() const;
+    DatabaseActivity database_activity() const;
     unique_ptr<TransactionDB> db;
 
     bool destroy_on_exit;
@@ -215,6 +235,7 @@ struct RocksDbBridge {
 
     [[nodiscard]] inline unique_ptr<TxBridge> transact() const {
         auto ret = make_unique<TxBridge>(&*this->db, db->DefaultColumnFamily());
+        ret->observations = observations;
         return ret;
     }
 
@@ -291,7 +312,7 @@ struct RocksDbBridge {
 };
 
 shared_ptr<RocksDbBridge>
-open_db(const DbOpts &opts, RocksDbStatus &status);
+open_db(const DbOpts &opts, bool observe, RocksDbStatus &status);
 
 // Open with a shared cross-instance memory handle (mnestic fork,
 // docs/specs/cross-instance-memory.md §4): same body as `open_db` via a shared
